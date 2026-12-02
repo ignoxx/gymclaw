@@ -1,7 +1,8 @@
 //! Dashboard (`gymclaw dashboard`).
 //!
 //! Serves the frontend in `web/` (embedded, minified & pre-compressed in release builds with
-//! content-hashed immutable URLs and ETags), exercise SVGs, `/api/state` (full snapshot),
+//! content-hashed immutable URLs and ETags, plus `web/sw.js`, which opens the app from cache), exercise
+//! SVGs, `/api/state` (full snapshot; its slow parts are cached until the next commit, see `state`),
 //! `/api/today` (lightweight cold-boot snapshot), `/api/live` (3 s mid-workout poll),
 //! `/api/catalog` and `/export.csv` (every logged set, `import::export_csv`). The
 //! only writes are `DASHBOARD_TOOLS` (`POST /api/<tool>`), so the owner can edit what the agent
@@ -28,7 +29,7 @@ use sha2::{Digest, Sha256};
 use crate::error::Result;
 use crate::time::Ts;
 
-const ASSETS: [(&str, &[u8], &str); 7] = [
+const ASSETS: [(&str, &[u8], &str); 8] = [
     ("/", include_bytes!("../../web/index.html"), "text/html"),
     ("/styles.css", include_bytes!("../../web/styles.css"), "text/css"),
     ("/app.js", include_bytes!("../../web/app.js"), "text/javascript"),
@@ -41,6 +42,8 @@ const ASSETS: [(&str, &[u8], &str); 7] = [
         "font/woff2",
     ),
     ("/fonts/DM-Sans.woff2", include_bytes!("../../web/fonts/DM-Sans.woff2"), "font/woff2"),
+    // Release builds only (`public_response`): a debug build caching the shell would hide edits to web/.
+    ("/sw.js", include_bytes!("../../web/sw.js"), "text/javascript"),
 ];
 
 /// Tools the dashboard may call: note edits and turning the agent's extensions off, on or back
@@ -444,14 +447,13 @@ fn reply_cached(
     response
 }
 
-/// Strip the volatile `"captured_at":"…"` timestamp when hashing API JSON so unchanged polls
-/// return 0-byte `304 Not Modified` instead of resending the whole snapshot.
-fn stable_json_hash(snapshot: &serde_json::Value) -> Vec<u8> {
-    let mut clone = snapshot.clone();
-    if let Some(obj) = clone.as_object_mut() {
-        obj.remove("captured_at");
+/// What a snapshot's ETag hashes: its JSON after the leading `"captured_at"` (snapshots put it first),
+/// so an unchanged poll is a 0-byte `304 Not Modified` instead of the whole snapshot again.
+fn etag_seed(body: &[u8]) -> &[u8] {
+    match body.strip_prefix(b"{\"captured_at\":") {
+        Some(rest) => rest.iter().position(|&b| b == b',').map_or(rest, |i| &rest[i..]),
+        None => body,
     }
-    serde_json::to_vec(&clone).unwrap_or_default()
 }
 
 fn error(status: StatusCode) -> Response {
@@ -603,71 +605,32 @@ pub async fn handle_request(
     {
         return error(StatusCode::UNAUTHORIZED);
     }
-    if path == "/api/live" {
+    type Build = fn(&crate::db::Connection, Ts) -> crate::error::Result<Vec<u8>>;
+    let build: Option<(&str, Build)> = match path {
+        "/api/state" => Some(("state", state::snapshot)),
+        "/api/today" => Some(("today", |db, now| Ok(serde_json::to_vec(&state::today_snapshot(db, now)?)?))),
+        "/api/live" => Some(("live", |db, now| Ok(serde_json::to_vec(&state::live_snapshot(db, now)?)?))),
+        _ => None,
+    };
+    if let Some((name, build)) = build {
         let req_headers = headers.clone();
         let result = tokio::task::spawn_blocking(move || {
             let db = crate::db::open_readonly(&db_path)?;
-            let snapshot = state::live_snapshot(&db, Ts::now())?;
-            let seed = stable_json_hash(&snapshot);
-            Ok::<_, crate::error::Error>((serde_json::to_vec(&snapshot)?, seed))
+            let body = build(&db, Ts::now())?;
+            let tag = short_hash(etag_seed(&body));
+            Ok::<_, crate::error::Error>((body, tag))
         })
         .await;
         return match result {
-            Ok(Ok((body, seed))) => {
-                reply_cached(&req_headers, body, None, "application/json", "private, no-cache", Some(&seed))
+            Ok(Ok((body, tag))) => {
+                reply_cached(&req_headers, body, None, "application/json", "private, no-cache", Some(tag.as_bytes()))
             }
             Ok(Err(e)) => {
-                tracing::warn!("dashboard live: {} {e}", e.code());
+                tracing::warn!("dashboard {name}: {} {e}", e.code());
                 error(StatusCode::SERVICE_UNAVAILABLE)
             }
             Err(e) => {
-                tracing::warn!("dashboard live panicked: {e}");
-                error(StatusCode::SERVICE_UNAVAILABLE)
-            }
-        };
-    }
-    if path == "/api/today" {
-        let req_headers = headers.clone();
-        let result = tokio::task::spawn_blocking(move || {
-            let db = crate::db::open_readonly(&db_path)?;
-            let snapshot = state::today_snapshot(&db, Ts::now())?;
-            let seed = stable_json_hash(&snapshot);
-            Ok::<_, crate::error::Error>((serde_json::to_vec(&snapshot)?, seed))
-        })
-        .await;
-        return match result {
-            Ok(Ok((body, seed))) => {
-                reply_cached(&req_headers, body, None, "application/json", "private, no-cache", Some(&seed))
-            }
-            Ok(Err(e)) => {
-                tracing::warn!("dashboard today: {} {e}", e.code());
-                error(StatusCode::SERVICE_UNAVAILABLE)
-            }
-            Err(e) => {
-                tracing::warn!("dashboard today panicked: {e}");
-                error(StatusCode::SERVICE_UNAVAILABLE)
-            }
-        };
-    }
-    if path == "/api/state" {
-        let req_headers = headers.clone();
-        let result = tokio::task::spawn_blocking(move || {
-            let db = crate::db::open_readonly(&db_path)?;
-            let snapshot = state::snapshot(&db, Ts::now())?;
-            let seed = stable_json_hash(&snapshot);
-            Ok::<_, crate::error::Error>((serde_json::to_vec(&snapshot)?, seed))
-        })
-        .await;
-        return match result {
-            Ok(Ok((body, seed))) => {
-                reply_cached(&req_headers, body, None, "application/json", "private, no-cache", Some(&seed))
-            }
-            Ok(Err(e)) => {
-                tracing::warn!("dashboard state: {} {e}", e.code());
-                error(StatusCode::SERVICE_UNAVAILABLE)
-            }
-            Err(e) => {
-                tracing::warn!("dashboard state panicked: {e}");
+                tracing::warn!("dashboard {name} panicked: {e}");
                 error(StatusCode::SERVICE_UNAVAILABLE)
             }
         };
@@ -788,6 +751,9 @@ fn public_response(path: &str, query: Option<&str>, req_headers: &HeaderMap) -> 
         reply_cached(req_headers, a.body.clone(), a.gzip.as_deref(), a.mime, cc, None)
     };
     if cfg!(debug_assertions) {
+        if path == "/sw.js" {
+            return Some(error(StatusCode::NOT_FOUND));
+        }
         let map = build_assets();
         map.get(path).map(serve_prepared)
     } else {
