@@ -1,9 +1,12 @@
 //! Read-only projection for the dashboard: the JSON `web/app.js` renders.
 use std::collections::{BTreeMap, HashMap};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use jiff::civil::{Date, DateTime};
 use jiff::tz::TimeZone;
 use jiff::{SignedDuration, ToSpan};
+use serde::Serialize;
+use serde_json::value::{RawValue, to_raw_value};
 use serde_json::{Value, json};
 
 use crate::db::Connection;
@@ -232,23 +235,28 @@ fn local_minutes(at: Ts, tz: &TimeZone) -> i64 {
     local.duration_since(epoch).as_secs().div_euclid(60)
 }
 
-fn crowd_state_days(db: &Connection, tz: &TimeZone, now: Ts, polling: bool, lookback_days: i64) -> Result<Value> {
+/// Gym readings of the last `lookback_days` as `[local minutes, count]`, oldest first.
+fn crowd_series(db: &Connection, tz: &TimeZone, now: Ts, lookback_days: i64) -> Result<Value> {
     let rows = CrowdObservation::select(
         db,
         "WHERE source = 'GYM_API' AND observed_at <= ?1 AND observed_at >= ?2 ORDER BY observed_at",
         [now, now - SignedDuration::from_hours(24 * lookback_days)],
     )?;
-    let latest = rows
-        .last()
-        .map(|r| json!({"count": r.raw_value, "at": r.observed_at, "time": fmt(r.observed_at, tz, "%H:%M")}));
-    Ok(
-        json!({"now": latest, "local_now": local_minutes(now, tz), "series": rows.iter().map(|r| json!([local_minutes(r.observed_at, tz), r.raw_value])).collect::<Vec<_>>(),
-        "polling": polling, "health": crowd::polling_health(db, now)?}),
-    )
+    Ok(json!(rows.iter().map(|r| json!([local_minutes(r.observed_at, tz), r.raw_value])).collect::<Vec<_>>()))
 }
 
-fn crowd_state(db: &Connection, tz: &TimeZone, now: Ts, polling: bool) -> Result<Value> {
-    crowd_state_days(db, tz, now, polling, 400)
+/// The gym panel without its `series` (`crowd_series`): the latest reading within `lookback_days`
+/// and polling health.
+fn crowd_state(db: &Connection, tz: &TimeZone, now: Ts, polling: bool, lookback_days: i64) -> Result<Value> {
+    let latest = CrowdObservation::select(
+        db,
+        "WHERE source = 'GYM_API' AND observed_at <= ?1 AND observed_at >= ?2 ORDER BY observed_at DESC LIMIT 1",
+        [now, now - SignedDuration::from_hours(24 * lookback_days)],
+    )?
+    .pop()
+    .map(|r| json!({"count": r.raw_value, "at": r.observed_at, "time": fmt(r.observed_at, tz, "%H:%M")}));
+    Ok(json!({"now": latest, "local_now": local_minutes(now, tz), "polling": polling,
+        "health": crowd::polling_health(db, now)?}))
 }
 
 fn crowd_sessions_window(
@@ -555,24 +563,101 @@ fn week_range(today: Date) -> Result<String> {
     Ok(format!("{} – {}", today.strftime("%-d %b"), today.checked_add(6.days())?.strftime("%-d %b")))
 }
 
-/// The whole dashboard state.
-pub fn snapshot(db: &Connection, now: Ts) -> Result<Value> {
+/// How far back the gym chart reaches.
+const CROWD_DAYS: i64 = 400;
+
+/// `snapshot`'s slow parts, ~95% of its time with a year of data: workout history, insights and the
+/// crowd series, kept serialized. They change only with the data or the date.
+struct Heavy {
+    history: Box<RawValue>,
+    insights: Box<RawValue>,
+    series: Box<RawValue>,
+    /// `collect_previews` of the history.
+    previews: BTreeMap<String, String>,
+}
+
+/// The last `Heavy`, kept until another connection commits or the local date changes. SQLite's
+/// `PRAGMA data_version`, read on a connection of our own (`probe`), moves with every commit.
+struct HeavyCache {
+    path: String,
+    probe: Connection,
+    key: (i64, Date),
+    heavy: Arc<Heavy>,
+}
+
+static HEAVY: Mutex<Option<HeavyCache>> = Mutex::new(None);
+
+/// `Heavy` for `db`, from the cache when nothing was committed since. Rolling windows (90-day heat map,
+/// 400-day series) move on with the next commit (crowd polling writes every 15 min) or day.
+fn heavy(db: &Connection, tz: &TimeZone, now: Ts, profile: &Profile) -> Result<Arc<Heavy>> {
+    let compute = || -> Result<Arc<Heavy>> {
+        let done = history(db, tz, profile.weight_unit)?;
+        let mut insights = insights(db, tz, now, profile, &done)?;
+        insights["weight"] = json!(body_weight(db, tz, now)?);
+        let history = json!(done);
+        Ok(Arc::new(Heavy {
+            previews: collect_previews(&[&history]),
+            history: to_raw_value(&history)?,
+            insights: to_raw_value(&insights)?,
+            series: to_raw_value(&crowd_series(db, tz, now, CROWD_DAYS)?)?,
+        }))
+    };
+    // In-memory DBs have no other connection to probe; inside a transaction `db` sees writes the probe can't.
+    let Some(path) = db.path().filter(|p| !p.is_empty() && db.is_autocommit()) else { return compute() };
+    let mut slot = HEAVY.lock().unwrap_or_else(PoisonError::into_inner);
+    let probe = match slot.take().filter(|c| c.path == path) {
+        Some(cache) => {
+            let version = cache.probe.query_row("PRAGMA data_version", [], |r| r.get(0))?;
+            if cache.key == (version, now.local(tz).date()) {
+                let heavy = cache.heavy.clone();
+                *slot = Some(cache);
+                return Ok(heavy);
+            }
+            cache.probe
+        }
+        None => crate::db::open_readonly(std::path::Path::new(path))?,
+    };
+    // Read the version before computing: a commit midway makes the next request recompute.
+    let version = probe.query_row("PRAGMA data_version", [], |r| r.get(0))?;
+    let heavy = compute()?;
+    *slot =
+        Some(HeavyCache { path: path.to_string(), probe, key: (version, now.local(tz).date()), heavy: heavy.clone() });
+    Ok(heavy)
+}
+
+/// The state's JSON: `head`, then the `Heavy` parts copied in as they were serialized.
+#[derive(Serialize)]
+struct Body<'a> {
+    #[serde(flatten)]
+    head: Value,
+    crowd: Crowd<'a>,
+    history: &'a RawValue,
+    insights: &'a RawValue,
+}
+
+#[derive(Serialize)]
+struct Crowd<'a> {
+    #[serde(flatten)]
+    head: Value,
+    series: &'a RawValue,
+}
+
+/// The whole dashboard state, as JSON.
+pub fn snapshot(db: &Connection, now: Ts) -> Result<Vec<u8>> {
     let profile = if UserProfile::get(db, 1)?.is_some() { get_profile(db)? } else { Profile::default() };
     let tz = profile.tz();
     let today = now.local(&tz).date();
     let settings = RuntimeSettings::get(db, 1)?;
-    let done = history(db, &tz, profile.weight_unit)?;
-    let mut insights = insights(db, &tz, now, &profile, &done)?;
-    insights["weight"] = json!(body_weight(db, &tz, now)?);
+    let heavy = heavy(db, &tz, now, &profile)?;
     let polling = settings.as_ref().is_some_and(|s| s.enabled && s.crowd_polling_enabled);
-    let mut crowd = crowd_state(db, &tz, now, polling)?;
+    let mut crowd = crowd_state(db, &tz, now, polling, CROWD_DAYS)?;
     crowd["sessions"] = json!(crowd_sessions(db, &tz, now)?);
     let next = next_session(db, &tz, now, profile.weight_unit)?;
     let workout = active_workout(db, &tz, now)?;
     let plans_val = json!(plans(db, profile.weight_unit)?);
-    let history_val = json!(done);
-    let previews = collect_previews(&[&next, &workout, &plans_val, &history_val]);
-    Ok(json!({
+    let mut previews = heavy.previews.clone();
+    previews.extend(collect_previews(&[&next, &workout, &plans_val]));
+    let head = json!({
         "captured_at": now.iso(), "timezone": profile.timezone, "unit": profile.weight_unit,
         "setup_done": crate::domain::onboarding::finished(db)?,
         "ics_path": crate::domain::profile::ics_token(db)?.map(|t| format!("/calendar/{t}.ics")),
@@ -589,10 +674,17 @@ pub fn snapshot(db: &Connection, now: Ts) -> Result<Value> {
         },
         "range": week_range(today)?,
         "days": days(db, &tz, today)?, "next": next, "workout": workout,
-        "crowd": crowd, "history": history_val, "insights": insights, "memory": memory(db)?, "extensions": extensions(db, &tz)?, "plans": plans_val,
+        "memory": memory(db)?, "extensions": extensions(db, &tz)?, "plans": plans_val,
         "previews": previews,
         "activity": recent_activity(db, &tz)?,
-    }))
+    });
+    let body = Body {
+        head,
+        crowd: Crowd { head: crowd, series: &heavy.series },
+        history: &heavy.history,
+        insights: &heavy.insights,
+    };
+    Ok(serde_json::to_vec(&body)?)
 }
 
 /// Fast initial snapshot for cold loads on the Today tab: skips 400-day crowd history, full workout
@@ -603,7 +695,8 @@ pub fn today_snapshot(db: &Connection, now: Ts) -> Result<Value> {
     let today = now.local(&tz).date();
     let settings = RuntimeSettings::get(db, 1)?;
     let polling = settings.as_ref().is_some_and(|s| s.enabled && s.crowd_polling_enabled);
-    let mut crowd = crowd_state_days(db, &tz, now, polling, 7)?;
+    let mut crowd = crowd_state(db, &tz, now, polling, 7)?;
+    crowd["series"] = crowd_series(db, &tz, now, 7)?;
     crowd["sessions"] = json!(crowd_sessions_window(db, &tz, now, 7, 7)?);
     let next = next_session(db, &tz, now, profile.weight_unit)?;
     let workout = active_workout(db, &tz, now)?;
@@ -635,6 +728,22 @@ pub fn live_snapshot(db: &Connection, now: Ts) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cached_parts_follow_commits_from_other_connections() {
+        let (path, db) = crate::db::test::file();
+        let reader = crate::db::open_readonly(&path).unwrap();
+        let now = Ts::now();
+        let weigh_ins = || {
+            let state: Value = serde_json::from_slice(&snapshot(&reader, now).unwrap()).unwrap();
+            state["insights"]["weight"].as_array().unwrap().len()
+        };
+        assert_eq!(weigh_ins(), 0);
+        let at = (now - SignedDuration::from_hours(1)).db();
+        db.execute("INSERT INTO body_weight VALUES ('w1', ?1, 80, ?1)", [&at]).unwrap();
+        assert_eq!(weigh_ins(), 1);
+        assert_eq!(weigh_ins(), 1);
+    }
 
     #[test]
     fn one_rep_max_makes_different_rep_counts_comparable() {

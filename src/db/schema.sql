@@ -1,4 +1,4 @@
--- Generated from baseline.sql plus every migration (user_version 15); don't edit. When a
+-- Generated from baseline.sql plus every migration (user_version 16); don't edit. When a
 -- migration changes the schema, `cargo test schema_snapshot` rewrites this file: review and
 -- commit it. Fresh databases are created from this file.
 
@@ -176,6 +176,9 @@ CREATE TABLE "crowd_observation" (
 	metadata_json JSON NOT NULL, 
 	PRIMARY KEY (id)
 );
+
+CREATE INDEX ix_crowd_observation_source_observed_at
+    ON crowd_observation (source, observed_at);
 
 CREATE TABLE crowd_source_state (
 	source VARCHAR NOT NULL, 

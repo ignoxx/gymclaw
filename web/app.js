@@ -2268,16 +2268,23 @@ function showTab() {
 }
 
 let rendered = '';
-function render(data, checkedAt = null) {
+let stateTag = null; // ETag of the full /api/state on screen; null once anything else is merged in
+function render(data, checkedAt = null, tag = null) {
   mergePreviews(data.previews);
   const zone = { timeZone: data.timezone, hour: '2-digit', minute: '2-digit', hour12: false };
   const stamp = checkedAt ? new Date(checkedAt) : new Date(data.captured_at);
   document.getElementById('updated').textContent = `Updated ${stamp.toLocaleTimeString('en-GB', zone)}`;
   // Auto-refresh mostly returns the same data: then only the time changes, and open rows, the
-  // tooltip and the scroll position stay as they are.
-  const content = JSON.stringify({ ...data, captured_at: null });
-  if (content === rendered) return;
-  rendered = content;
+  // tooltip and the scroll position stay as they are. A full state compares by ETag, others by content.
+  if (tag) {
+    if (tag === stateTag) return;
+    rendered = '';
+  } else {
+    const content = JSON.stringify({ ...data, captured_at: null });
+    if (content === rendered) return;
+    rendered = content;
+  }
+  stateTag = tag;
   state = data;
   showTab();
 }
@@ -2289,9 +2296,13 @@ async function refresh() {
     const response = await fetch('/api/state', { headers: apiHeaders() });
     if (!response.ok) throw new Error('State unavailable');
     const checkedAt = response.headers.get('Date') || Date.now();
-    const data = await response.json();
+    const tag = response.headers.get('ETag');
+    // The usual poll changed nothing: skip parsing and saving ~1 MB of JSON.
+    const same = Boolean(tag) && tag === stateTag;
+    const text = same ? null : await response.text();
+    const data = same ? state : JSON.parse(text);
     freshState = true;
-    render(data, checkedAt);
+    render(data, checkedAt, tag);
     if (pendingSwapRef) {
       const swap = data.workout?.live?.swap;
       const matches = swap?.ref === pendingSwapRef;
@@ -2305,7 +2316,14 @@ async function refresh() {
     }
     failures = 0;
     document.getElementById('load-error').hidden = true;
-    try { localStorage.setItem('state', JSON.stringify(data)); } catch { /* private mode: no instant paint next time */ }
+    if (!same) {
+      try {
+        // The tag goes last, so a half-finished save never pairs it with other data.
+        localStorage.removeItem('stateTag');
+        localStorage.setItem('state', text);
+        if (tag) localStorage.setItem('stateTag', tag);
+      } catch { /* private mode: no instant paint next time */ }
+    }
     return true;
   } catch {
     // One missed poll is noise (a lift, a lift's dead zone); two in a row are worth saying.
@@ -2317,7 +2335,7 @@ async function refresh() {
 // Paint the last state at once, then refresh: opening the app in a basement shows something right away.
 try {
   const cached = JSON.parse(localStorage.getItem('state') || 'null');
-  if (cached) render(cached);
+  if (cached) render(cached, null, localStorage.getItem('stateTag'));
 } catch { /* nothing cached */ }
 if (!state) showTab();
 
@@ -2386,6 +2404,11 @@ if (!state && activeTab() === 'today') {
     .catch(() => {});
 } else {
   refresh();
+}
+// The service worker (web/sw.js) opens the app from cache with no network wait next time. Release
+// builds serve it; debug builds answer 404, so edits to web/ still show on refresh.
+if ('serviceWorker' in navigator) {
+  window.addEventListener('load', () => navigator.serviceWorker.register('/sw.js').catch(() => {}));
 }
 // Live state refreshes itself every 10 s while the page is visible (a refresh is ~70 ms server-side),
 // and at once when you come back to the tab. Telegram keeps a minimized Mini App's page running and
