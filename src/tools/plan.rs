@@ -38,25 +38,11 @@ pub fn tools() -> Vec<ToolDef> {
     ]
 }
 
-fn local(cx: &Ctx, text: &str) -> Result<Ts> {
-    Ts::parse(text, Some(&get_profile(cx.db)?.tz()))
-}
-
-fn local_opt(cx: &Ctx, text: &Option<String>) -> Result<Option<Ts>> {
-    text.as_deref().map(|t| local(cx, t)).transpose()
-}
-
-fn date(text: &str) -> Result<Date> {
-    text.trim()
-        .parse()
-        .map_err(|_| crate::error::Error::domain("INVALID_DATE", format!("Not a date (YYYY-MM-DD): {text}")))
-}
-
 /// The Monday of the week containing `day` (default: today, owner-local).
 fn monday_of(cx: &Ctx, day: &Option<String>) -> Result<Date> {
     let tz = get_profile(cx.db)?.tz();
     Ok(match day {
-        Some(d) => week_of(Ts(date(d)?.to_zoned(tz.clone())?.timestamp()), &tz),
+        Some(d) => week_of(Ts(super::date(d)?.to_zoned(tz.clone())?.timestamp()), &tz),
         None => week_of(cx.now, &tz),
     })
 }
@@ -112,8 +98,8 @@ pub struct SessionFields {
 impl SessionFields {
     fn patch(self, cx: &Ctx) -> Result<replanning::SessionPatch> {
         Ok(replanning::SessionPatch {
-            start: local_opt(cx, &self.start)?,
-            end: local_opt(cx, &self.end)?,
+            start: cx.local_opt(&self.start)?,
+            end: cx.local_opt(&self.end)?,
             template_id: self.template_id,
             status: self.status,
         })
@@ -273,13 +259,13 @@ impl Tool for AvailabilityAdd {
         let tz = get_profile(cx.db)?.tz();
         let midnight = |d: Date| -> Result<Ts> { Ok(Ts(d.to_zoned(tz.clone())?.timestamp())) };
         let start = match (&self.start, &self.from_date) {
-            (Some(s), _) => local(cx, s)?,
-            (None, Some(d)) => midnight(date(d)?)?,
+            (Some(s), _) => cx.local(s)?,
+            (None, Some(d)) => midnight(super::date(d)?)?,
             (None, None) => cx.now,
         };
         let end = match (&self.end, &self.through) {
-            (Some(e), _) => local(cx, e)?,
-            (None, Some(d)) => midnight(date(d)?.tomorrow()?)?,
+            (Some(e), _) => cx.local(e)?,
+            (None, Some(d)) => midnight(super::date(d)?.tomorrow()?)?,
             (None, None) => crate::bail!("INVALID_ARGUMENTS", "Missing end or inclusive through"),
         };
         availability::add(cx.db, start, end, self.kind, cx.now, &cx.request_id)
@@ -360,7 +346,7 @@ impl Tool for CrowdForecast {
     const DESCRIPTION: &'static str = "Expected crowd at a time: typical check-ins and the owner's felt crowd (Empty/A few/Busy/Packed) with confidence.";
 
     fn run(self, cx: &mut Ctx) -> Result<Value> {
-        let at = local_opt(cx, &self.at)?.unwrap_or(cx.now);
+        let at = cx.local_opt(&self.at)?.unwrap_or(cx.now);
         let model = crowd::CrowdModel::new(cx.db, cx.now)?;
         Ok(json!({"forecast": model.forecast(at), "prediction": model.predict(at).json}))
     }
@@ -443,67 +429,26 @@ impl Tool for PersonalCalendarDisconnect {
     }
 }
 
-#[derive(Deserialize, JsonSchema)]
-#[serde(tag = "action", rename_all = "snake_case")]
-pub enum Availability {
-    Add(AvailabilityAdd),
-    Remove(AvailabilityRemove),
-}
+super::action_tool!(
+    pub enum Availability,
+    "availability",
+    "Add or remove an away, sick or busy block (suppresses reminders; conflicting sessions are returned as warnings for session_update).",
+    { Add(AvailabilityAdd), Remove(AvailabilityRemove) }
+);
 
-impl Tool for Availability {
-    const NAME: &'static str = "availability";
-    const DESCRIPTION: &'static str = "Add or remove an away, sick or busy block (suppresses reminders; conflicting sessions are returned as warnings for session_update).";
+super::action_tool!(
+    pub enum Crowd,
+    "crowd",
+    "Record felt crowd feedback, check gym check-in polling health, or forecast expected crowd at a time.",
+    { Feedback(CrowdFeedback), Status(CrowdStatus), Forecast(CrowdForecast) }
+);
 
-    fn run(self, cx: &mut Ctx) -> Result<Value> {
-        match self {
-            Availability::Add(t) => t.run(cx),
-            Availability::Remove(t) => t.run(cx),
-        }
-    }
-}
-
-#[derive(Deserialize, JsonSchema)]
-#[serde(tag = "action", rename_all = "snake_case")]
-pub enum Crowd {
-    Feedback(CrowdFeedback),
-    Status(CrowdStatus),
-    Forecast(CrowdForecast),
-}
-
-impl Tool for Crowd {
-    const NAME: &'static str = "crowd";
-    const DESCRIPTION: &'static str =
-        "Record felt crowd feedback, check gym check-in polling health, or forecast expected crowd at a time.";
-
-    fn run(self, cx: &mut Ctx) -> Result<Value> {
-        match self {
-            Crowd::Feedback(t) => t.run(cx),
-            Crowd::Status(t) => t.run(cx),
-            Crowd::Forecast(t) => t.run(cx),
-        }
-    }
-}
-
-#[derive(Deserialize, JsonSchema)]
-#[serde(tag = "action", rename_all = "snake_case")]
-pub enum PersonalCalendar {
-    Connect(PersonalCalendarConnect),
-    Status(PersonalCalendarStatus),
-    Disconnect(PersonalCalendarDisconnect),
-}
-
-impl Tool for PersonalCalendar {
-    const NAME: &'static str = "personal_calendar";
-    const DESCRIPTION: &'static str = "Connect, inspect or disconnect the owner's read-only personal ICS calendar feed (busy time only; never repeat the URL back).";
-
-    fn run(self, cx: &mut Ctx) -> Result<Value> {
-        match self {
-            PersonalCalendar::Connect(t) => t.run(cx),
-            PersonalCalendar::Status(t) => t.run(cx),
-            PersonalCalendar::Disconnect(t) => t.run(cx),
-        }
-    }
-}
+super::action_tool!(
+    pub enum PersonalCalendar,
+    "personal_calendar",
+    "Connect, inspect or disconnect the owner's read-only personal ICS calendar feed (busy time only; never repeat the URL back).",
+    { Connect(PersonalCalendarConnect), Status(PersonalCalendarStatus), Disconnect(PersonalCalendarDisconnect) }
+);
 
 #[cfg(test)]
 mod tests {
@@ -536,8 +481,7 @@ mod tests {
     /// One tool call, like `gymclaw call <tool> '<json>' --now <now> --request-id <id>` minus the transaction.
     fn call(db: &Connection, tool: &str, args: Value, now: Ts, request_id: &str) -> Result<Value> {
         let dir = std::env::temp_dir();
-        let mut cx = Ctx { db, now, request_id: request_id.into(), data_dir: &dir, recipient: None, effects: vec![] };
-        crate::tools::call(&mut cx, tool, args)
+        crate::tools::call(&mut Ctx::test(db, now, request_id, &dir), tool, args)
     }
 
     fn week_start_ids(db: &Connection) -> Vec<Value> {

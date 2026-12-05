@@ -256,7 +256,7 @@ pub fn edit_session(
         if let Some(template) = &patch.template_id {
             get_template(db, template)?;
             session.workout_template_id = Some(template.clone());
-            session.workout_plan_json.0 = session.crowd_keys(true);
+            session.workout_plan_json.0 = session.crowd_keys();
         }
         if id.is_none() && session.workout_template_id.is_none() {
             crate::bail!(

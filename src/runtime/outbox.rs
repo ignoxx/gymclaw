@@ -446,31 +446,12 @@ pub async fn deliver(db_path: &Path, tg: &dyn Telegram, delivery_id: &str, now: 
                 .await?;
                 Err(error)
             }
-            Some(403) => {
-                tracing::warn!("delivery {delivery_id} blocked (403): {error}");
-                let err_msg = error.to_string();
-                in_tx(db_path, move |db| {
-                    if let Some(mut row) = NotificationDelivery::get(db, &id)?
-                        && row.status == DeliveryStatus::Sending
-                    {
-                        row.status = DeliveryStatus::Cancelled;
-                        row.handled_at = Some(now);
-                        row.update(db)?;
-                        acknowledge_delivery_event(db, &row, now)?;
-                        emit(
-                            db,
-                            "notifications.delivery_blocked",
-                            now,
-                            json!({"delivery_id": row.id, "status": 403, "error": err_msg}),
-                        )?;
-                    }
-                    Ok(())
-                })
-                .await?;
-                Err(error)
-            }
             Some(status) if (400..500).contains(&status) => {
-                tracing::warn!("delivery {delivery_id} rejected ({status}): {error}");
+                let blocked = status == 403;
+                tracing::warn!(
+                    "delivery {delivery_id} {} ({status}): {error}",
+                    if blocked { "blocked" } else { "rejected" }
+                );
                 let err_msg = error.to_string();
                 in_tx(db_path, move |db| {
                     if let Some(mut row) = NotificationDelivery::get(db, &id)?
@@ -479,13 +460,13 @@ pub async fn deliver(db_path: &Path, tg: &dyn Telegram, delivery_id: &str, now: 
                         row.status = DeliveryStatus::Cancelled;
                         row.handled_at = Some(now);
                         row.update(db)?;
-                        // Do not acknowledge the source event: the owner never saw this message.
-                        emit(
-                            db,
-                            "notifications.delivery_failed",
-                            now,
-                            json!({"delivery_id": row.id, "status": status, "error": err_msg}),
-                        )?;
+                        // Only acknowledge on 403; for other 4xx the owner never saw the message.
+                        if blocked {
+                            acknowledge_delivery_event(db, &row, now)?;
+                        }
+                        let event =
+                            if blocked { "notifications.delivery_blocked" } else { "notifications.delivery_failed" };
+                        emit(db, event, now, json!({"delivery_id": row.id, "status": status, "error": err_msg}))?;
                     }
                     Ok(())
                 })

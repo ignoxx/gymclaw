@@ -113,6 +113,57 @@ function el(tag, className, text) {
   return node;
 }
 
+function btn(className, text, onClick, attrs) {
+  const b = el('button', className, text);
+  b.type = 'button';
+  if (attrs) Object.entries(attrs).forEach(([k, v]) => b.setAttribute(k, String(v)));
+  if (onClick) b.addEventListener('click', onClick);
+  return b;
+}
+
+function holdToRepeat(button, bump, delay = 450, interval = 110) {
+  let hold, held = false, startY = 0;
+  const stop = () => { clearTimeout(hold); clearInterval(hold); };
+  button.addEventListener('pointerdown', event => {
+    if (event.button) return;
+    held = false;
+    startY = event.clientY;
+    hold = setTimeout(() => { held = true; bump(); hold = setInterval(bump, interval); }, delay);
+  });
+  button.addEventListener('pointermove', event => { if (Math.abs(event.clientY - startY) > 10) stop(); });
+  ['pointerup', 'pointerleave', 'pointercancel'].forEach(type => button.addEventListener(type, stop));
+  button.addEventListener('click', () => { if (!held) bump(); held = false; });
+  return stop;
+}
+
+function openSheet(extraClass = '') {
+  const dialog = document.getElementById('ex-detail');
+  const sheet = el('div', extraClass ? `ex-sheet ${extraClass}` : 'ex-sheet');
+  dialog.replaceChildren(sheet);
+  sheet.append(btn('ex-close', '×', closeSheet, { 'aria-label': 'Close' }));
+  return { dialog, sheet };
+}
+
+function showSheet(dialog, clear = true) {
+  if (!dialog.open) dialog.showModal();
+  syncBack();
+  if (clear) clearDirty();
+}
+
+async function runTool(name, payload, okMsg, onDone) {
+  try {
+    await toolCall(name, payload);
+    haptic.done();
+    if (onDone) onDone();
+    if (okMsg) toast(okMsg);
+    return true;
+  } catch (e) {
+    haptic.done(false);
+    toast(e.message, true);
+    return false;
+  }
+}
+
 function svgEl(tag, attributes) {
   const node = document.createElementNS(SVG, tag);
   Object.entries(attributes).forEach(([key, value]) => node.setAttribute(key, String(value)));
@@ -594,29 +645,16 @@ function stepper(label, value, { step = 1, min = 0, unit = '', base = 90, nullab
     return Number.isFinite(number) ? number : undefined;
   };
   const button = (text, delta, name) => {
-    const b = el('button', 'step', text);
-    b.type = 'button';
-    b.setAttribute('aria-label', `${name} ${label.toLowerCase()}`);
-    const bump = () => {
+    const b = btn('step', text, null, { 'aria-label': `${name} ${label.toLowerCase()}` });
+    // Tap: one step (on click, so a thumb that lands here to scroll changes nothing). Hold: keeps stepping,
+    // so 100 → 120 kg is one press, not eight; moving the finger (a scroll) cancels it.
+    holdToRepeat(b, () => {
       haptic.select();
       // A blank (the server's default) steps from `base`; going under the minimum of a nullable one blanks it.
       const next = value === null || value === undefined ? base : Number(value) + delta;
       commit(nullable && next < Math.max(min, step) ? null : next);
       show(value);
-    };
-    // Tap: one step (on click, so a thumb that lands here to scroll changes nothing). Hold: keeps stepping,
-    // so 100 → 120 kg is one press, not eight; moving the finger (a scroll) cancels it.
-    let hold, held = false, startY = 0;
-    const stop = () => { clearTimeout(hold); clearInterval(hold); };
-    b.addEventListener('pointerdown', event => {
-      if (event.button) return;
-      held = false;
-      startY = event.clientY;
-      hold = setTimeout(() => { held = true; bump(); hold = setInterval(bump, 110); }, 450);
     });
-    b.addEventListener('pointermove', event => { if (Math.abs(event.clientY - startY) > 10) stop(); });
-    ['pointerup', 'pointerleave', 'pointercancel'].forEach(type => b.addEventListener(type, stop));
-    b.addEventListener('click', () => { if (!held) bump(); held = false; });
     return b;
   };
   // Select on the next frame: select() right in focus pops iOS's cut/copy/paste bubble over the number.
@@ -981,14 +1019,11 @@ let closeAfterSwap = Boolean(pendingSwapRef);
 
 function renderSwap(focus, swap, waitingOnly) {
   const row = el('div', 'live-actions swap-bar');
-  const open = el('button', 'chip swap-open', waitingOnly ? 'Swap for another exercise' : 'Swap exercise');
-  open.type = 'button';
-  open.addEventListener('click', () => {
+  row.append(btn('chip swap-open', waitingOnly ? 'Swap for another exercise' : 'Swap exercise', () => {
     haptic.select();
     closeAfterSwap = false;
     openSwapPicker(swap);
-  });
-  row.append(open);
+  }));
   if (!waitingOnly) {
     if (swap.later) row.append(actionButton({ text: 'Do it later', data: swap.later }));
     else if (swap.skip) row.append(actionButton({ text: 'Skip', data: swap.skip }));
@@ -998,21 +1033,14 @@ function renderSwap(focus, swap, waitingOnly) {
 
 /* Tiered swap picker sheet: top picks → same primary muscle → broader/related → full catalog search. */
 function openSwapPicker(swap) {
-  const dialog = document.getElementById('ex-detail');
-  const sheet = el('div', 'ex-sheet swap-sheet');
-  dialog.replaceChildren(sheet);
-  const close = el('button', 'ex-close', '×');
-  close.type = 'button';
-  close.setAttribute('aria-label', 'Close');
-  close.addEventListener('click', closeSheet);
-
+  const { dialog, sheet } = openSheet('swap-sheet');
   const head = el('div', 'swap-head');
   const title = el('h2', 'title', `Swap ${swap.exercise || 'exercise'}`);
   title.id = 'ex-detail-title';
   head.append(title);
   const meta = [swap.muscle, swap.equipment].filter(Boolean).join(' · ');
   if (meta) head.append(el('p', 'subtitle', meta));
-  sheet.append(close, head);
+  sheet.append(head);
 
   const pick = async data => {
     haptic.select();
@@ -1025,18 +1053,8 @@ function openSwapPicker(swap) {
 
   if (swap.later || swap.skip) {
     const quick = el('div', 'live-actions swap-quick');
-    if (swap.later) {
-      const b = el('button', 'chip', 'Do it later');
-      b.type = 'button';
-      b.addEventListener('click', () => pick(swap.later));
-      quick.append(b);
-    }
-    if (swap.skip) {
-      const b = el('button', 'chip', 'Skip exercise');
-      b.type = 'button';
-      b.addEventListener('click', () => pick(swap.skip));
-      quick.append(b);
-    }
+    if (swap.later) quick.append(btn('chip', 'Do it later', () => pick(swap.later)));
+    if (swap.skip) quick.append(btn('chip', 'Skip exercise', () => pick(swap.skip)));
     sheet.append(quick);
   }
 
@@ -1060,18 +1078,13 @@ function openSwapPicker(swap) {
   const kind = eq => (EQUIPMENT.includes(eq) ? eq : 'Other');
 
   function renderChips() {
-    chips.replaceChildren(...[null, ...EQUIPMENT, 'Other'].map(value => {
-      const chip = el('button', 'chip', value || 'All');
-      chip.type = 'button';
-      chip.setAttribute('aria-pressed', String(equipment === value));
-      chip.addEventListener('click', () => {
+    chips.replaceChildren(...[null, ...EQUIPMENT, 'Other'].map(value =>
+      btn('chip', value || 'All', () => {
         haptic.select();
         equipment = value;
         renderChips();
         renderBody();
-      });
-      return chip;
-    }));
+      }, { 'aria-pressed': equipment === value })));
   }
 
   function makeTile(option, showMuscle) {
@@ -1137,14 +1150,11 @@ function openSwapPicker(swap) {
         }));
       renderTier('All other exercises', `${other.length}`, other, true);
     } else {
-      const more = el('button', 'link swap-more', 'Browse all exercises');
-      more.type = 'button';
-      more.addEventListener('click', () => {
+      body.append(btn('link swap-more', 'Browse all exercises', () => {
         haptic.select();
         showAll = true;
         renderBody();
-      });
-      body.append(more);
+      }));
     }
 
     if (!body.querySelector('.ex-tile')) {
@@ -1159,8 +1169,7 @@ function openSwapPicker(swap) {
 
   renderChips();
   renderBody();
-  if (!dialog.open) dialog.showModal();
-  syncBack();
+  showSheet(dialog, false);
   syncMain();
 }
 
@@ -1872,14 +1881,8 @@ function openExercise(of) {
     if (yours.length === 1) return openExercise({ id: yours[0].e.id });
   }
   detailOf = of;
-  const dialog = document.getElementById('ex-detail');
   // The sheet holds the content, so a tap on the dialog itself is a tap on the backdrop.
-  const sheet = el('div', 'ex-sheet');
-  dialog.replaceChildren(sheet);
-  const close = el('button', 'ex-close', '×');
-  close.type = 'button';
-  close.setAttribute('aria-label', 'Close');
-  close.addEventListener('click', closeSheet);
+  const { dialog, sheet } = openSheet();
   const occurrences = of.id ? (state?.plans || []).flatMap(plan => plan.exercises.filter(e => e.id === of.id).map(exercise => ({ plan, exercise }))) : [];
   const logged = of.id ? loggedExercises().get(of.id) : null;
   // An exercise swapped in mid-workout may be in no plan and have no history yet: its queue tile names it.
@@ -1892,14 +1895,11 @@ function openExercise(of) {
   titles.append(el('h2', 'title', item.name), el('p', 'subtitle', [item.muscle, item.equipment || of.guide?.equipment].filter(Boolean).join(' · ')));
   titles.querySelector('h2').id = 'ex-detail-title';
   head.append(pose, titles);
-  sheet.append(close, head);
+  sheet.append(head);
   if (of.now) {
     // Mid-workout, still to do: switch to it right away (the chat's card follows).
     // Its own button, also in Telegram: the sheet's main button is for saving plan edits.
-    const now = el('button', 'save log-button in-sheet', `Do ${item.name} now`);
-    now.type = 'button';
-    now.addEventListener('click', () => { dialog.close(); coachTap(of.now); });
-    sheet.append(now);
+    sheet.append(btn('save log-button in-sheet', `Do ${item.name} now`, () => { dialog.close(); coachTap(of.now); }));
     // Switching ends a half-done exercise where it is (its sets stay logged): say so before the tap.
     const current = state.workout?.exercises.find(e => e.id === state.workout.active?.id);
     if (current && current.done > 0 && current.done < current.sets) sheet.append(el('p', 'subtitle', `${current.name} ends at ${current.done} of ${current.sets} sets.`));
@@ -1944,25 +1944,17 @@ function openExercise(of) {
     }
     sheet.append(sessions);
   }
-  if (!dialog.open) dialog.showModal();
-  syncBack();
   // The sheet has its own main action (saving a plan edit): the live set's "Log" isn't armed underneath.
-  clearDirty();
+  showSheet(dialog);
   if (points.length > 1) drawProgress(chart, points);
 }
 
 /* Edit any logged set's numbers (never delete/retype) via set_edit. */
 function openSetEditor(exercise, set) {
-  const dialog = document.getElementById('ex-detail');
-  const sheet = el('div', 'ex-sheet');
-  dialog.replaceChildren(sheet);
-  const close = el('button', 'ex-close', '×');
-  close.type = 'button';
-  close.setAttribute('aria-label', 'Close');
-  close.addEventListener('click', closeSheet);
+  const { dialog, sheet } = openSheet();
   const title = el('h2', 'title', `Edit ${exercise.name}`);
   title.id = 'ex-detail-title';
-  sheet.append(close, title, el('p', 'subtitle', `Currently ${set.text}`));
+  sheet.append(title, el('p', 'subtitle', `Currently ${set.text}`));
   const form = el('form', 'ex-edit');
   const grid = el('div', 'ex-fields');
   const draft = { weight: toDisplay(set.weight), reps: set.reps, seconds: set.seconds, meters: set.meters };
@@ -2008,36 +2000,19 @@ function openSetEditor(exercise, set) {
       payload.reps = draft.reps;
     }
     save.disabled = true;
-    try {
-      await toolCall('set_edit', payload);
-      clearDirty();
-      haptic.done();
-      dialog.close();
-      toast('Set updated');
-    } catch (error) {
-      save.disabled = false;
-      haptic.done(false);
-      toast(error.message, true);
-    }
+    const ok = await runTool('set_edit', payload, 'Set updated', () => { clearDirty(); dialog.close(); });
+    if (!ok) save.disabled = false;
   });
   sheet.append(form);
-  if (!dialog.open) dialog.showModal();
-  syncBack();
-  clearDirty();
+  showSheet(dialog);
 }
 
 /* Edit profile timezone in a sheet with device-zone shortcut and IANA autocomplete. */
 function openTimezoneEditor(current, browserTz) {
-  const dialog = document.getElementById('ex-detail');
-  const sheet = el('div', 'ex-sheet');
-  dialog.replaceChildren(sheet);
-  const close = el('button', 'ex-close', '×');
-  close.type = 'button';
-  close.setAttribute('aria-label', 'Close');
-  close.addEventListener('click', closeSheet);
+  const { dialog, sheet } = openSheet();
   const title = el('h2', 'title', 'Timezone');
   title.id = 'ex-detail-title';
-  sheet.append(close, title, el('p', 'subtitle', `Currently ${current}`));
+  sheet.append(title, el('p', 'subtitle', `Currently ${current}`));
 
   const form = el('form', 'ex-edit');
   const input = document.createElement('input');
@@ -2063,12 +2038,7 @@ function openTimezoneEditor(current, browserTz) {
   form.append(input);
 
   const actions = el('div', 'ex-actions');
-  if (browserTz && browserTz !== current) {
-    const useDevice = el('button', 'chip sm', `Use ${browserTz}`);
-    useDevice.type = 'button';
-    useDevice.addEventListener('click', () => { input.value = browserTz; });
-    actions.append(useDevice);
-  }
+  if (browserTz && browserTz !== current) actions.append(btn('chip sm', `Use ${browserTz}`, () => { input.value = browserTz; }));
   const save = el('button', 'save log-button in-sheet', 'Save timezone');
   save.type = 'submit';
   actions.append(save);
@@ -2079,21 +2049,11 @@ function openTimezoneEditor(current, browserTz) {
     const tz = input.value.trim();
     if (!tz) { toast('Enter an IANA timezone', true); return; }
     save.disabled = true;
-    try {
-      await toolCall('profile_update', { changes: { timezone: tz } });
-      haptic.done();
-      dialog.close();
-      toast(`Timezone set to ${tz}`);
-    } catch (error) {
-      save.disabled = false;
-      haptic.done(false);
-      toast(error.message, true);
-    }
+    const ok = await runTool('profile_update', { changes: { timezone: tz } }, `Timezone set to ${tz}`, () => dialog.close());
+    if (!ok) save.disabled = false;
   });
   sheet.append(form);
-  if (!dialog.open) dialog.showModal();
-  syncBack();
-  clearDirty();
+  showSheet(dialog);
 }
 
 /* Settings panel on the rebranded Settings + Memory tab. */
@@ -2120,16 +2080,11 @@ function renderSettings(data) {
   // 1. Weight unit
   const unitSeg = el('div', 'segmented');
   for (const u of ['kg', 'lb']) {
-    const b = el('button', '', u);
-    b.type = 'button';
-    b.setAttribute('aria-pressed', String(data.profile.weight_unit === u));
-    b.addEventListener('click', async () => {
+    unitSeg.append(btn('', u, () => {
       if (data.profile.weight_unit === u) return;
       haptic.select();
-      try { await toolCall('profile_update', { changes: { weight_unit: u } }); haptic.done(); toast(`Weights set to ${u}`); }
-      catch (e) { haptic.done(false); toast(e.message, true); }
-    });
-    unitSeg.append(b);
+      runTool('profile_update', { changes: { weight_unit: u } }, `Weights set to ${u}`);
+    }, { 'aria-pressed': data.profile.weight_unit === u }));
   }
   rows.append(row('Weight unit', null, unitSeg));
 
@@ -2138,12 +2093,8 @@ function renderSettings(data) {
   const restCtrl = el('div', 'mini-stepper');
   const valNode = el('span', '', `${restVal}s`);
   const stepBtn = (label, delta, aria) => {
-    const b = el('button', '', label);
-    b.type = 'button';
-    b.setAttribute('aria-label', aria);
-    let hold, held = false, startY = 0;
-    const stop = () => { clearTimeout(hold); clearInterval(hold); };
-    const bump = () => {
+    const b = btn('', label, null, { 'aria-label': aria });
+    const stop = holdToRepeat(b, () => {
       const next = Math.max(15, Math.min(600, restVal + delta));
       if (next === restVal) { stop(); return; }
       haptic.select();
@@ -2155,20 +2106,10 @@ function renderSettings(data) {
       restSaveTimer = setTimeout(async () => {
         restSaveTimer = null;
         restSaving = true;
-        try { await toolCall('profile_update', { changes: { rest_seconds: restVal } }); haptic.done(); toast(`Default rest ${restVal}s`); }
-        catch (e) { haptic.done(false); toast(e.message, true); }
-        finally { restSaving = false; }
+        await runTool('profile_update', { changes: { rest_seconds: restVal } }, `Default rest ${restVal}s`);
+        restSaving = false;
       }, 450);
-    };
-    b.addEventListener('pointerdown', event => {
-      if (event.button) return;
-      held = false;
-      startY = event.clientY;
-      hold = setTimeout(() => { held = true; bump(); hold = setInterval(bump, 120); }, 420);
-    });
-    b.addEventListener('pointermove', event => { if (Math.abs(event.clientY - startY) > 10) stop(); });
-    ['pointerup', 'pointerleave', 'pointercancel'].forEach(t => b.addEventListener(t, stop));
-    b.addEventListener('click', () => { if (!held) bump(); held = false; });
+    }, 420, 120);
     return b;
   };
   const minus = stepBtn('−', -15, 'Less rest');
@@ -2181,20 +2122,11 @@ function renderSettings(data) {
   // 3. Reminders & weekly plan (On | Paused segmented control)
   const remSeg = el('div', 'segmented');
   for (const [label, want] of [['On', true], ['Paused', false]]) {
-    const b = el('button', '', label);
-    b.type = 'button';
-    b.setAttribute('aria-pressed', String(on === want));
-    b.addEventListener('click', async () => {
+    remSeg.append(btn('', label, () => {
       if (on === want) return;
       haptic.select();
-      try {
-        if (want) await toolCall('runtime_resume', { owner_asked: true });
-        else await toolCall('runtime_pause', {});
-        haptic.done();
-        toast(want ? 'Reminders on' : 'Reminders paused');
-      } catch (e) { haptic.done(false); toast(e.message, true); }
-    });
-    remSeg.append(b);
+      runTool(want ? 'runtime_resume' : 'runtime_pause', want ? { owner_asked: true } : {}, want ? 'Reminders on' : 'Reminders paused');
+    }, { 'aria-pressed': on === want }));
   }
   rows.append(row('Reminders & plan', `${data.profile.weekly_target_sessions}/wk · ${data.profile.earliest_workout_start}–${data.profile.latest_workout_finish}`, remSeg));
 
@@ -2202,26 +2134,17 @@ function renderSettings(data) {
   const browserTz = (() => { try { return Intl.DateTimeFormat().resolvedOptions().timeZone || ''; } catch { return ''; } })();
   const tzCtrl = document.createDocumentFragment();
   if (browserTz && browserTz !== data.profile.timezone) {
-    const sync = el('button', 'chip sm', 'Use device');
-    sync.type = 'button';
-    sync.addEventListener('click', async () => {
+    tzCtrl.append(btn('chip sm', 'Use device', () => {
       haptic.select();
-      try { await toolCall('profile_update', { changes: { timezone: browserTz } }); haptic.done(); toast(`Timezone set to ${browserTz}`); }
-      catch (e) { haptic.done(false); toast(e.message, true); }
-    });
-    tzCtrl.append(sync);
+      runTool('profile_update', { changes: { timezone: browserTz } }, `Timezone set to ${browserTz}`);
+    }));
   }
-  const tzEdit = el('button', 'chip sm', 'Change');
-  tzEdit.type = 'button';
-  tzEdit.addEventListener('click', () => openTimezoneEditor(data.profile.timezone, browserTz));
-  tzCtrl.append(tzEdit);
+  tzCtrl.append(btn('chip sm', 'Change', () => openTimezoneEditor(data.profile.timezone, browserTz)));
   rows.append(row('Timezone', data.profile.timezone, tzCtrl));
 
   // 5. Calendar ICS subscription URL
   if (data.ics_path) {
-    const copy = el('button', 'chip sm', 'Copy');
-    copy.type = 'button';
-    copy.addEventListener('click', async () => {
+    const copy = btn('chip sm', 'Copy', async () => {
       const url = new URL(data.ics_path, location.href).href;
       try {
         await navigator.clipboard.writeText(url);

@@ -32,7 +32,7 @@ pub fn allocation(db: &Connection, session: &mut PlannedSession) -> Result<()> {
     };
     template.set_duration_seconds = historical_set_duration(db, template.set_duration_seconds as f64)?.ceil() as i64;
     let budget = (session.planned_end_at - session.planned_start_at).as_secs();
-    let crowd = session.crowd_keys(true);
+    let crowd = session.crowd_keys();
     session.workout_plan_json.0 = match compress_template(&template, &get_profile(db)?, budget) {
         Ok(plan) => plan,
         Err(error @ Error::Domain { .. }) => {

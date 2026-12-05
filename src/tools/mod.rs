@@ -43,7 +43,59 @@ impl Ctx<'_> {
     pub fn local(&self, text: &str) -> Result<Ts> {
         Ts::parse(text, Some(&crate::domain::profile::get_profile(self.db)?.tz()))
     }
+
+    pub fn local_opt(&self, text: &Option<String>) -> Result<Option<Ts>> {
+        text.as_deref().map(|t| self.local(t)).transpose()
+    }
+
+    /// Resolve a user-supplied path confined to `data_dir/<subdir>`.
+    pub fn confined_path(
+        &self,
+        subdir: &str,
+        path: &Path,
+        code: &'static str,
+        kind: &str,
+    ) -> Result<std::path::PathBuf> {
+        let dir = self.data_dir.join(subdir).canonicalize().ok();
+        let resolved = path.canonicalize().ok().filter(|p| dir.as_ref().is_some_and(|d| p.starts_with(d)));
+        resolved.ok_or_else(|| {
+            Error::domain(
+                code,
+                format!("Pass the path of a {kind} the owner sent ({}/{subdir}/…)", self.data_dir.display()),
+            )
+        })
+    }
 }
+
+#[cfg(test)]
+impl<'a> Ctx<'a> {
+    pub fn test(db: &'a Connection, now: Ts, request_id: &str, data_dir: &'a Path) -> Self {
+        Ctx { db, now, request_id: request_id.into(), data_dir, recipient: None, effects: vec![] }
+    }
+}
+
+/// Declare a consolidated action tool whose `"action"` tag dispatches to inner `Tool` structs.
+macro_rules! action_tool {
+    ($vis:vis enum $name:ident, $tool_name:literal, $desc:literal, { $($variant:ident($inner:ty)),+ $(,)? }) => {
+        #[derive(serde::Deserialize, schemars::JsonSchema)]
+        #[serde(tag = "action", rename_all = "snake_case")]
+        $vis enum $name {
+            $($variant($inner)),+
+        }
+
+        impl crate::tools::Tool for $name {
+            const NAME: &'static str = $tool_name;
+            const DESCRIPTION: &'static str = $desc;
+
+            fn run(self, cx: &mut crate::tools::Ctx) -> crate::error::Result<serde_json::Value> {
+                match self {
+                    $(Self::$variant(t) => t.run(cx)),+
+                }
+            }
+        }
+    };
+}
+pub(crate) use action_tool;
 
 /// A `YYYY-MM-DD` date argument.
 pub fn date(text: &str) -> Result<jiff::civil::Date> {
@@ -398,8 +450,7 @@ mod tests {
         // Smoke-test serde tag dispatch on structs that live behind consolidated enums.
         let db = crate::db::test::with_short_template();
         let dir = std::env::temp_dir();
-        let mut cx =
-            Ctx { db: &db, now: Ts::now(), request_id: "t1".into(), data_dir: &dir, recipient: None, effects: vec![] };
+        let mut cx = Ctx::test(&db, Ts::now(), "t1", &dir);
         assert!(call(&mut cx, "template", serde_json::json!({"action": "get", "template_id": "short"})).is_ok());
         assert!(call(&mut cx, "body", serde_json::json!({"action": "log", "entries": [{"kg": 80.0}]})).is_ok());
         assert!(call(&mut cx, "note", serde_json::json!({"action": "add", "kind": "owner", "text": "test"})).is_ok());

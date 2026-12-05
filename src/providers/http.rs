@@ -63,6 +63,7 @@ impl Request {
         self
     }
 
+    #[cfg(test)]
     pub fn header_value(&self, name: &str) -> Option<&str> {
         self.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str())
     }
