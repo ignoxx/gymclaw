@@ -167,45 +167,19 @@ impl Tool for RuntimeResume {
     }
 }
 
-#[derive(Deserialize, JsonSchema)]
-#[serde(tag = "action", rename_all = "snake_case")]
-pub enum Delivery {
-    List(Deliveries),
-    Resolve(DeliveryResolve),
-}
+super::action_tool!(
+    pub enum Delivery,
+    "delivery",
+    "Inspect proactive Telegram sends or settle an UNKNOWN delivery after the owner checked Telegram.",
+    { List(Deliveries), Resolve(DeliveryResolve) }
+);
 
-impl Tool for Delivery {
-    const NAME: &'static str = "delivery";
-    const DESCRIPTION: &'static str =
-        "Inspect proactive Telegram sends or settle an UNKNOWN delivery after the owner checked Telegram.";
-
-    fn run(self, cx: &mut Ctx) -> Result<Value> {
-        match self {
-            Delivery::List(t) => t.run(cx),
-            Delivery::Resolve(t) => t.run(cx),
-        }
-    }
-}
-
-#[derive(Deserialize, JsonSchema)]
-#[serde(tag = "action", rename_all = "snake_case")]
-pub enum Runtime {
-    Pause(RuntimePause),
-    Resume(RuntimeResume),
-}
-
-impl Tool for Runtime {
-    const NAME: &'static str = "runtime";
-    const DESCRIPTION: &'static str =
-        "Pause reminders/planning ticks, or resume them (and toggle crowd polling with owner_asked: true).";
-
-    fn run(self, cx: &mut Ctx) -> Result<Value> {
-        match self {
-            Runtime::Pause(t) => t.run(cx),
-            Runtime::Resume(t) => t.run(cx),
-        }
-    }
-}
+super::action_tool!(
+    pub enum Runtime,
+    "runtime",
+    "Pause reminders/planning ticks, or resume them (and toggle crowd polling with owner_asked: true).",
+    { Pause(RuntimePause), Resume(RuntimeResume) }
+);
 
 #[cfg(test)]
 mod tests {

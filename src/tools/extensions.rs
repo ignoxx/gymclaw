@@ -155,40 +155,16 @@ then offer the owner the closest thing you can do.";
     }
 }
 
-#[derive(Deserialize, JsonSchema)]
-#[serde(tag = "action", rename_all = "snake_case")]
-pub enum ExtensionTool {
-    Save(ExtensionSave),
-    Edit(ExtensionEdit),
-}
+super::action_tool!(
+    pub enum ExtensionTool,
+    "extension",
+    "Save a playbook, collection or trigger (daily/weekly/once/session/workout_finished), or edit an extension to toggle or roll back versions.",
+    { Save(ExtensionSave), Edit(ExtensionEdit) }
+);
 
-impl Tool for ExtensionTool {
-    const NAME: &'static str = "extension";
-    const DESCRIPTION: &'static str = "Save a playbook, collection or trigger (daily/weekly/once/session/workout_finished), or edit an extension to toggle or roll back versions.";
-
-    fn run(self, cx: &mut Ctx) -> Result<Value> {
-        match self {
-            ExtensionTool::Save(t) => t.run(cx),
-            ExtensionTool::Edit(t) => t.run(cx),
-        }
-    }
-}
-
-#[derive(Deserialize, JsonSchema)]
-#[serde(tag = "action", rename_all = "snake_case")]
-pub enum DataTool {
-    Add(DataAdd),
-    Delete(DataDelete),
-}
-
-impl Tool for DataTool {
-    const NAME: &'static str = "data";
-    const DESCRIPTION: &'static str = "Log a row into one of your collections or delete a row logged by mistake.";
-
-    fn run(self, cx: &mut Ctx) -> Result<Value> {
-        match self {
-            DataTool::Add(t) => t.run(cx),
-            DataTool::Delete(t) => t.run(cx),
-        }
-    }
-}
+super::action_tool!(
+    pub enum DataTool,
+    "data",
+    "Log a row into one of your collections or delete a row logged by mistake.",
+    { Add(DataAdd), Delete(DataDelete) }
+);

@@ -70,7 +70,7 @@ button:focus-visible, a:focus-visible, summary:focus-visible { outline: 2px soli
 .brand > span { color: var(--brand-dot); }
 .updated { margin-left: auto; color: var(--muted); font-size: 11px; white-space: nowrap; }
 
-.page-heading { display: flex; justify-content: space-between; align-items: baseline; padding: 26px 0 20px; }
+.page-heading { display: flex; justify-content: space-between; align-items: center; padding: 26px 0 20px; }
 h1 { font-family: 'Barlow Condensed', sans-serif; font-size: 40px; font-weight: 600; line-height: 1; margin: 0; }
 .page-heading > span { color: var(--muted); font-size: 12px; }
 h2 { font-size: 14px; font-weight: 600; margin: 0; }
@@ -149,10 +149,6 @@ h2 { font-size: 14px; font-weight: 600; margin: 0; }
 .pose img, .queue img, .plan img, .ex-row img, .ex-tile img, .ex-pose img { filter: var(--art); object-fit: contain; transition: filter .16s ease-out; }
 .pose img.img-lqip, .queue img.img-lqip, .plan img.img-lqip, .ex-row img.img-lqip, .ex-tile img.img-lqip, .ex-pose img.img-lqip { filter: var(--art) blur(3px); }
 .pose img { width: 240px; height: 240px; }
-.target { display: flex; align-items: baseline; justify-content: center; gap: 7px; margin: 4px 0 18px; }
-.target strong { font-family: 'Barlow Condensed', sans-serif; font-weight: 600; font-size: 54px; line-height: 1; }
-.target > span { font-size: 11px; color: var(--muted); }
-.target .times { font-size: 22px; margin: 0 8px; }
 .status { display: flex; align-items: center; justify-content: space-between; padding: 14px 16px; border-radius: 8px; background: var(--soft); }
 .status.resting { background: var(--lime); color: var(--on-lime); }
 .status.resting span { color: var(--on-lime); opacity: .7; }
@@ -175,7 +171,6 @@ h2 { font-size: 14px; font-weight: 600; margin: 0; }
 .plan div span, .plan em { font-size: 12px; color: var(--muted); font-style: normal; }
 
 /* Tabs and alerts */
-.page-heading { align-items: center; }
 .tabs { display: flex; gap: 4px; padding: 3px; background: var(--track); border-radius: 99px; max-width: 100%; overflow-x: auto; scrollbar-width: none; }
 .tabs button { border: 0; background: none; white-space: nowrap; padding: 6px 14px; border-radius: 99px; font-size: 12px; color: var(--muted); }
 .tabs button[aria-current] { background: var(--white); color: var(--ink); font-weight: 600; box-shadow: 0 1px 2px var(--shadow); }
@@ -254,8 +249,8 @@ h2 { font-size: 14px; font-weight: 600; margin: 0; }
   .gym-panel { order: 2; }
   .week-panel { order: 3; }
   .activity { order: 4; }
-  /* Mid-workout the page is the workout: the week and activity can wait. */
-  .layout.live .week-panel, .layout.live .activity { display: none; }
+  /* Mid-workout the page is the workout: the week, gym check-ins and activity can wait. */
+  .layout.live .week-panel, .layout.live .gym-panel, .layout.live .activity { display: none; }
 }
 @media (max-width: 760px) {
   .kpis { grid-template-columns: 1fr 1fr; }
@@ -285,11 +280,9 @@ h2 { font-size: 14px; font-weight: 600; margin: 0; }
   .title { font-size: 34px; }
   .pose { height: 180px; }
   .pose img { width: 190px; height: 190px; }
-  .target strong { font-size: 50px; }
   .status { padding: 14px; border-radius: 12px; }
   .status.resting strong { font-family: 'Barlow Condensed', sans-serif; font-size: 32px; line-height: 1; }
   .plan img { width: 44px; height: 44px; }
-  .plan li { grid-template-columns: 44px 1fr auto; }
 }
 
 /* Memory: one editable line per note */
@@ -328,7 +321,7 @@ text.workout-mark { stroke: none; fill: var(--mark-text); font-size: 10px; font-
 .ex-row div span, .ex-row em { font-size: 11px; color: var(--muted); font-style: normal; }
 .ex-row em { font-variant-numeric: tabular-nums; white-space: nowrap; }
 .ex-tiles { display: grid; grid-template-columns: repeat(auto-fill, minmax(96px, 1fr)); gap: 8px; }
-.ex-tile { position: relative; display: flex; flex-direction: column; align-items: center; gap: 3px; padding: 8px 6px 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--white); color: var(--ink); }
+.ex-tile { position: relative; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 3px; padding: 8px 6px 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--white); color: var(--ink); }
 .ex-tile.yours { border-color: var(--accent-line); background: var(--accent-soft); }
 .ex-tile img { width: 100%; height: 78px; }
 .ex-tile span { font-size: 11px; font-weight: 600; text-align: center; line-height: 1.25; }
@@ -387,12 +380,12 @@ text.workout-mark { stroke: none; fill: var(--mark-text); font-size: 10px; font-
 .tg-full body::before { content: ''; position: fixed; top: 0; left: 0; right: 0; z-index: 25; height: var(--safe-top);
   background: var(--paper); pointer-events: none; }
 .tg .ex-actions .save { display: none; }
-@media (max-width: 760px) { .tg .page-heading { padding: 0; } }
 @media (min-width: 761px) { .tg .page-heading { padding: 4px 0 18px; } }
 
 /* Tabs: pills on wide screens, a bottom bar within thumb reach on phones (and Telegram on a phone). */
 .tabs svg { display: none; width: 22px; height: 22px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
 @media (max-width: 760px) {
+  .tg .page-heading { padding: 0; }
   .tabs { position: fixed; left: 0; right: 0; bottom: 0; z-index: 20; max-width: none; gap: 0; border-radius: 0;
     padding: 4px 4px calc(4px + var(--safe-bottom)); background: var(--white); border-top: 1px solid var(--line); user-select: none; }
   .tabs button { flex: 1; display: flex; flex-direction: column; align-items: center; gap: 2px; padding: 6px 0 4px; font-size: 10.5px; }
@@ -421,10 +414,8 @@ text.workout-mark { stroke: none; fill: var(--mark-text); font-size: 10px; font-
 /* Columns that line every row's − and + up whatever the unit, and give way on narrow phones. */
 .stepper { display: grid; grid-template-columns: minmax(56px, 1fr) 48px minmax(88px, 124px) 48px; align-items: center; gap: 8px; }
 .step-label { font-size: 13px; color: var(--muted); }
-.step { width: 48px; height: 48px; border: 1px solid var(--line); border-radius: 12px; background: var(--white); color: var(--ink); font-size: 22px; line-height: 1; touch-action: manipulation; }
+.step { width: 48px; height: 48px; border: 1px solid var(--line); border-radius: 12px; background: var(--white); color: var(--ink); font-size: 22px; line-height: 1; touch-action: manipulation; -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; }
 .step:active { background: var(--track); }
-/* Holding a step button repeats; no text selection or callout on the long press. */
-.step { -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; }
 .step-value { display: grid; grid-template-columns: 1fr auto; align-items: baseline; gap: 4px; font-family: 'Barlow Condensed', sans-serif; font-weight: 600; }
 .step-value input { width: 100%; min-width: 0; border: 0; border-bottom: 2px solid transparent; background: none; color: var(--ink); font: inherit; font-size: 30px; text-align: right; padding: 0; }
 .step-value input:focus { outline: 0; border-bottom-color: var(--lime); }
@@ -458,7 +449,7 @@ text.workout-mark { stroke: none; fill: var(--mark-text); font-size: 10px; font-
 /* Round 2: live workout details. */
 .live-head .pose { border: 0; background: none; padding: 0; cursor: pointer; }
 .live-head .subtitle.last { display: flex; align-items: baseline; gap: 6px; }
-.link { border: 0; background: none; padding: 6px 2px; color: var(--olive); font: inherit; font-weight: 600; text-decoration: underline; text-underline-offset: 3px; }
+.link { border: 0; background: none; min-height: 36px; padding: 8px 6px; color: var(--olive); font: inherit; font-weight: 600; text-decoration: underline; text-underline-offset: 3px; }
 #load-error .link { color: inherit; }
 /* Fixing: the same logger, tinted, with "Fixing …" above it; no alarm-coloured outline. */
 .logger.fixing { background: var(--accent-soft); box-shadow: inset 3px 0 0 var(--accent-line); }
@@ -490,10 +481,13 @@ text.workout-mark { stroke: none; fill: var(--mark-text); font-size: 10px; font-
 .records { margin: 8px 0 0; font-weight: 600; color: var(--olive); }
 .ask { margin: 18px 0 8px; font-size: 13px; }
 .live-more { display: none; gap: 16px; justify-content: center; margin-top: 14px; font-size: 13px; }
-@media (max-width: 900px) {
-  /* Mid-workout the gym's check-ins can wait too: you're there. */
-  .layout.live .gym-panel { display: none; }
-}
+/* A missing picture: invisible in a fixed slot (queue), gone where the name can take its place (tiles). */
+img[data-missing] { visibility: hidden; }
+.ex-tile img[data-missing] { display: none; }
+.logger .link { align-self: center; }
+.set-name { border: 0; background: none; padding: 4px 0; color: inherit; font: inherit; text-align: left; text-decoration: underline; text-decoration-color: var(--line); text-underline-offset: 3px; }
+.focus.next .log-button { margin-top: 14px; }
+.ex-sheet > .log-button { margin: 14px 0 4px; }
 @media (max-width: 760px) {
   /* Telegram on a phone mid-workout: the tab bar steps aside so the main button below it can't be missed
      for a tab; the live card links to the other tabs instead. */
@@ -508,19 +502,6 @@ text.workout-mark { stroke: none; fill: var(--mark-text); font-size: 10px; font-
   .set-list { white-space: pre-wrap; }
   .ex-detail { max-height: min(92vh, var(--tg-viewport-stable-height, 100dvh)); }
   .tg-full .ex-detail { max-height: min(92vh, calc(100dvh - var(--safe-top))); }
-}
-
-/* Round 3. */
-/* A missing picture: invisible in a fixed slot (queue), gone where the name can take its place (tiles). */
-img[data-missing] { visibility: hidden; }
-.ex-tile img[data-missing] { display: none; }
-.ex-tile { justify-content: center; }
-.link { min-height: 36px; padding: 8px 6px; }
-.logger .link { align-self: center; }
-.set-name { border: 0; background: none; padding: 4px 0; color: inherit; font: inherit; text-align: left; text-decoration: underline; text-decoration-color: var(--line); text-underline-offset: 3px; }
-.focus.next .log-button { margin-top: 14px; }
-.ex-sheet > .log-button { margin: 14px 0 4px; }
-@media (max-width: 760px) {
   .ex-close { width: 44px; height: 44px; top: 8px; right: 8px; }
   .ex-head { padding-right: 44px; }
   /* Live mode: toast sits at the top, clear of the footer links and Telegram MainButton. */

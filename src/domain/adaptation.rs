@@ -228,15 +228,16 @@ pub struct SwapOption {
     pub illustration: Option<Entry>,
 }
 
-/// Read-only swap options: exercises swapped away from this slot first ("back to A"), then saved template
-/// alternatives, then same-muscle catalog exercises. Never the exercise being swapped (or the same movement
-/// under another name) or one still in the workout.
-pub fn alternatives(
-    db: &Connection,
-    workout_id: &str,
-    exercise_id: Option<&str>,
-    limit: usize,
-) -> Result<Vec<SwapOption>> {
+struct SwapContext {
+    exercise: WorkoutExercise,
+    pictures: HashSet<String>,
+    top: Vec<SwapOption>,
+    history: HashSet<String>,
+    exclude: HashSet<String>,
+    picture: Option<crate::domain::illustrations::Entry>,
+}
+
+fn swap_context(db: &Connection, workout_id: &str, exercise_id: Option<&str>) -> Result<SwapContext> {
     let workout = load_workout(db, workout_id, None)?;
     let exercise = find_exercise(db, workout_id, exercise_id)?;
     let earlier = swapped_away(db, workout_id)?;
@@ -246,77 +247,6 @@ pub fn alternatives(
         rows.iter().flat_map(|e| std::iter::once(e.exercise_id.clone()).chain(guide_id(e).map(String::from))).collect();
     let pictures: HashSet<String> = used.iter().filter(|s| catalog().contains_key(*s)).map(|s| artwork(s)).collect();
     // exercise_id → row, first-seen order; a later duplicate replaces the row.
-    let mut back: Vec<(String, &WorkoutExercise)> = vec![];
-    for e in earlier.iter().filter(|e| e.position == exercise.position && !used.contains(&e.exercise_id)) {
-        match back.iter_mut().find(|(k, _)| *k == e.exercise_id) {
-            Some(slot) => slot.1 = e,
-            None => back.push((e.exercise_id.clone(), e)),
-        }
-    }
-    let mut options: Vec<SwapOption> = back
-        .iter()
-        .map(|(_, e)| SwapOption {
-            substitute_id: e.exercise_id.clone(),
-            name: name(e).into(),
-            source: "workout",
-            illustration: for_exercise(name(e), guide_id(e)),
-        })
-        .collect();
-    used.extend(back.iter().filter_map(|(_, e)| guide_id(e).map(String::from)));
-    let allowed: Vec<String> = field(&exercise, "substitutes");
-    for spec in snapshot(&workout)?.alternatives {
-        let guide = spec.guide_id.as_deref();
-        let taken = guide.is_some_and(|g| used.contains(g) || pictures.contains(&artwork(g)));
-        if allowed.contains(&spec.id) && !used.contains(&spec.id) && !taken {
-            options.push(SwapOption {
-                substitute_id: spec.id.clone(),
-                name: spec.name.clone(),
-                source: "template",
-                illustration: for_exercise(&spec.name, guide),
-            });
-        }
-    }
-    // Exercises the owner has logged before rank first among catalog options.
-    let history = logged_exercise_ids(db)?;
-    let mut exclude = used.clone();
-    exclude.extend(back.iter().map(|(k, _)| k.clone()));
-    exclude.extend(options.iter().filter_map(|o| o.illustration.as_ref().map(|i| i.guide_id.clone())));
-    // An exercise without a picture of its own swaps like its stand-in picture.
-    if let Some(picture) = for_exercise(name(&exercise), guide_id(&exercise)) {
-        for item in similar(&picture.guide_id, &exclude, &history, limit) {
-            options.push(SwapOption {
-                substitute_id: item.guide_id.clone(),
-                name: item.name.clone(),
-                source: "catalog",
-                illustration: Some(item),
-            });
-        }
-    }
-    options.truncate(limit);
-    Ok(options)
-}
-
-pub struct SwapTiers {
-    pub muscle: Option<String>,
-    pub equipment: Option<String>,
-    pub used: Vec<String>,
-    pub top: Vec<SwapOption>,
-    pub same: Vec<SwapOption>,
-    pub related: Vec<SwapOption>,
-}
-
-/// Tiered swap options for the Mini App picker: top picks (swapped away earlier, saved template
-/// alternatives, and previously logged same-muscle catalog exercises), then the rest of the same
-/// primary muscle, then broader/related muscles.
-pub fn tiered_alternatives(db: &Connection, workout_id: &str, exercise_id: Option<&str>) -> Result<SwapTiers> {
-    let workout = load_workout(db, workout_id, None)?;
-    let exercise = find_exercise(db, workout_id, exercise_id)?;
-    let earlier = swapped_away(db, workout_id)?;
-    let rows: Vec<WorkoutExercise> =
-        exercises(db, workout_id)?.into_iter().filter(|e| !earlier.iter().any(|x| x.id == e.id)).collect();
-    let mut used: HashSet<String> =
-        rows.iter().flat_map(|e| std::iter::once(e.exercise_id.clone()).chain(guide_id(e).map(String::from))).collect();
-    let pictures: HashSet<String> = used.iter().filter(|s| catalog().contains_key(*s)).map(|s| artwork(s)).collect();
     let mut back: Vec<(String, &WorkoutExercise)> = vec![];
     for e in earlier.iter().filter(|e| e.position == exercise.position && !used.contains(&e.exercise_id)) {
         match back.iter_mut().find(|(k, _)| *k == e.exercise_id) {
@@ -347,52 +277,84 @@ pub fn tiered_alternatives(db: &Connection, workout_id: &str, exercise_id: Optio
             });
         }
     }
+    // Exercises the owner has logged before rank first among catalog options.
     let history = logged_exercise_ids(db)?;
-    let mut exclude = used.clone();
+    let mut exclude = used;
     exclude.extend(back.iter().map(|(k, _)| k.clone()));
     exclude.extend(top.iter().filter_map(|o| o.illustration.as_ref().map(|i| i.guide_id.clone())));
-
     let picture = for_exercise(name(&exercise), guide_id(&exercise));
+    Ok(SwapContext { exercise, pictures, top, history, exclude, picture })
+}
+
+fn catalog_option(item: crate::domain::illustrations::Entry) -> SwapOption {
+    SwapOption {
+        substitute_id: item.guide_id.clone(),
+        name: item.name.clone(),
+        source: "catalog",
+        illustration: Some(item),
+    }
+}
+
+/// Read-only swap options: exercises swapped away from this slot first ("back to A"), then saved template
+/// alternatives, then same-muscle catalog exercises. Never the exercise being swapped (or the same movement
+/// under another name) or one still in the workout.
+pub fn alternatives(
+    db: &Connection,
+    workout_id: &str,
+    exercise_id: Option<&str>,
+    limit: usize,
+) -> Result<Vec<SwapOption>> {
+    let SwapContext { mut top, history, exclude, picture, .. } = swap_context(db, workout_id, exercise_id)?;
+    // An exercise without a picture of its own swaps like its stand-in picture.
+    if let Some(picture) = picture {
+        top.extend(similar(&picture.guide_id, &exclude, &history, limit).into_iter().map(catalog_option));
+    }
+    top.truncate(limit);
+    Ok(top)
+}
+
+pub struct SwapTiers {
+    pub muscle: Option<String>,
+    pub equipment: Option<String>,
+    pub used: Vec<String>,
+    pub top: Vec<SwapOption>,
+    pub same: Vec<SwapOption>,
+    pub related: Vec<SwapOption>,
+}
+
+/// Tiered swap options for the Mini App picker: top picks (swapped away earlier, saved template
+/// alternatives, and previously logged same-muscle catalog exercises), then the rest of the same
+/// primary muscle, then broader/related muscles.
+pub fn tiered_alternatives(db: &Connection, workout_id: &str, exercise_id: Option<&str>) -> Result<SwapTiers> {
+    let SwapContext { exercise, pictures, mut top, history, mut exclude, picture } =
+        swap_context(db, workout_id, exercise_id)?;
     let mut same = vec![];
     let mut broader = vec![];
     if let Some(pic) = &picture {
         for item in similar(&pic.guide_id, &exclude, &history, usize::MAX) {
             exclude.insert(item.guide_id.clone());
-            let option = SwapOption {
-                substitute_id: item.guide_id.clone(),
-                name: item.name.clone(),
-                source: "catalog",
-                illustration: Some(item),
-            };
+            let option = catalog_option(item);
             if history.contains(&option.substitute_id) && top.len() < 6 {
                 top.push(option);
             } else {
                 same.push(option);
             }
         }
-        for item in related(&pic.guide_id, &exclude, &history, 30) {
-            broader.push(SwapOption {
-                substitute_id: item.guide_id.clone(),
-                name: item.name.clone(),
-                source: "catalog",
-                illustration: Some(item),
-            });
-        }
+        broader.extend(related(&pic.guide_id, &exclude, &history, 30).into_iter().map(catalog_option));
     }
     // Exclude already-in-workout exercises, "back to it" rows, and duplicate-artwork catalog slugs so
     // the Mini App's full-catalog search never shows duplicates.
-    let mut used_set = exclude;
     for slug in catalog().keys() {
         if pictures.contains(&artwork(slug)) {
-            used_set.insert(slug.clone());
+            exclude.insert(slug.clone());
         }
     }
-    let mut used_ids: Vec<String> = used_set.into_iter().collect();
-    used_ids.sort();
+    let mut used: Vec<String> = exclude.into_iter().collect();
+    used.sort();
     Ok(SwapTiers {
         muscle: muscle(&exercise).or_else(|| picture.as_ref().map(|p| p.primary_muscle.clone())),
         equipment: picture.map(|p| p.equipment),
-        used: used_ids,
+        used,
         top,
         same,
         related: broader,
