@@ -16,6 +16,7 @@ pub fn tools() -> Vec<ToolDef> {
         def::<DataAdd>(),
         def::<DataDelete>(),
         def::<CapabilityGapLog>(),
+        def::<CapabilityGapDelete>(),
     ]
 }
 
@@ -46,6 +47,7 @@ impl Tool for ExtensionSave {
 a playbook (steps for a request that keeps coming back), a collection (your own log) or a trigger (wakes you with an instruction daily/weekly \
 at a local time, once at a local date and time, or some minutes before or after a session's planned start, a workout's start or \
 its end; you decide then, and stay silent when nothing needs saying). \
+Triggers wait until a running workout finishes by default; set mid_workout: true only when the owner wants that reminder during a workout. \
 \"Track my creatine and nag me if I forget\" = a creatine collection + a daily 09:00 trigger that asks only if nothing was logged today. \
 \"Remind me tomorrow at 9 to buy chalk\" = a once trigger. \"Before leg day, remind me to bring the belt\" = a session trigger at -60 for that workout. \
 \"Vitamins an hour after my workout\" = workout_finished at 60. \"Nudge me if I haven't started 15 min in\" = session at 15. \
@@ -152,6 +154,23 @@ then offer the owner the closest thing you can do.";
     fn run(self, cx: &mut Ctx) -> Result<Value> {
         let id = ext::log_gap(cx.db, GapSource::Agent, &self.asked, &self.tried, &self.why, None, cx.now)?;
         Ok(json!({"id": id}))
+    }
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct CapabilityGapDelete {
+    /// capability_gap.id of an entry that is now resolved.
+    pub id: i64,
+}
+
+impl Tool for CapabilityGapDelete {
+    const NAME: &'static str = "capability_gap_delete";
+    const DESCRIPTION: &'static str =
+        "Delete a capability_gap entry that your current tools or extensions can now handle.";
+
+    fn run(self, cx: &mut Ctx) -> Result<Value> {
+        let deleted = cx.db.execute("DELETE FROM capability_gap WHERE id = ?1", [self.id])?;
+        Ok(json!({"deleted": deleted == 1}))
     }
 }
 

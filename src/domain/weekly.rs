@@ -9,8 +9,8 @@ use sha2::{Digest, Sha256};
 
 use crate::db::Connection;
 use crate::db::models::{
-    AgentEvent, CrowdFeedback, OnboardingState, PlannedSession, SessionStatus, SetLog, SetType, WorkoutExercise,
-    WorkoutSession, WorkoutTemplate,
+    AgentEvent, CrowdFeedback, OnboardingState, PlannedSession, SessionReminder, SessionStatus, SetLog, SetType,
+    WorkoutExercise, WorkoutSession, WorkoutTemplate,
 };
 use crate::domain::availability::session_blocked;
 use crate::domain::calendar::{allocation, get_week, week_of};
@@ -77,13 +77,16 @@ pub fn audit_week(db: &Connection, week_start: Date, now: Ts) -> Result<Value> {
     )
 }
 
-/// Elapsed slot is missed, never fabricated completion; calendar history stays.
+/// Unstarted slot is missed once its local day is over (and its planned window has ended); never
+/// fabricated completion. Calendar history stays.
 pub fn mark_missed(db: &Connection, now: Ts) -> Result<Vec<String>> {
+    let tz = get_profile(db)?.tz();
+    let today_midnight = Ts(now.local(&tz).date().to_zoned(tz)?.timestamp());
     let mut ids = Vec::new();
     for mut plan in PlannedSession::select(
         db,
-        "WHERE status IN ('TENTATIVE', 'COMMITTED') AND planned_end_at < ?1 ORDER BY rowid",
-        [now],
+        "WHERE status IN ('TENTATIVE', 'COMMITTED') AND planned_start_at < ?1 AND planned_end_at < ?2 ORDER BY rowid",
+        (today_midnight, now),
     )? {
         retire_session(db, &mut plan, SessionStatus::Missed, now)?;
         emit(
@@ -100,7 +103,11 @@ pub fn mark_missed(db: &Connection, now: Ts) -> Result<Vec<String>> {
 /// 30 min into an unstarted committed slot: one event, sent as the session's last reminder with Start,
 /// Skip and Move buttons (skip and move go to the agent). An elapsed slot still ends as MISSED.
 pub fn no_show_nudges(db: &Connection, now: Ts) -> Result<Vec<(String, String, String)>> {
-    let tz = get_profile(db)?.tz();
+    let profile = get_profile(db)?;
+    if !profile.session_reminders.contains(&SessionReminder::NoShow) {
+        return Ok(vec![]);
+    }
+    let tz = profile.tz();
     let mut nudges = Vec::new();
     for session in PlannedSession::select(
         db,
@@ -442,29 +449,87 @@ pub fn release_recap(db: &Connection, recipient: &str, now: Ts, reviewed: bool) 
     Ok(delivery["id"].as_str().map(String::from))
 }
 
+/// After the weekly briefing and recap have gone out, wake the agent in a separate turn to audit
+/// its stored memory (notes, preferences, plan, goals, extensions, capability gaps) against recent
+/// sessions, once per week.
+pub fn announce_memory_review(db: &Connection, now: Ts) -> Result<Option<String>> {
+    let Some(briefing) =
+        AgentEvent::first(db, "WHERE type = 'planning.weekly_briefing' ORDER BY created_at DESC, rowid DESC", [])?
+    else {
+        return Ok(None);
+    };
+    if briefing.handled_at.is_none() || now - briefing.created_at > DAY {
+        return Ok(None);
+    }
+    let Some(week) = briefing.payload_json["week_start"].as_str() else { return Ok(None) };
+    let recap_sent =
+        AgentEvent::first(db, "WHERE type = 'planning.weekly_recap' AND payload_json ->> 'week_start' = ?1", [week])?;
+    if recap_sent.is_none() {
+        return Ok(None);
+    }
+    let key = format!("memory-review:{week}");
+    if AgentEvent::first(db, "WHERE correlation_id = ?1", [&key])?.is_some() {
+        return Ok(None);
+    }
+    let tz = get_profile(db)?.tz();
+    let next_week: Date = week.parse()?;
+    let previous = next_week.checked_sub(days(7))?;
+    let recent = recent_sessions(db, previous.checked_sub(days(7 * (REVIEW_WEEKS - 1)))?, next_week, &tz)?;
+    let gaps: Vec<Value> = crate::domain::extensions::CapabilityGap::select(db, "ORDER BY id", [])?
+        .into_iter()
+        .map(|g| json!({"id": g.id, "at": g.at, "asked": g.asked, "why": g.why}))
+        .collect();
+    let mut payload = json!({
+        "week_start": week,
+        "recent_sessions": recent,
+        "instruction": MEMORY_REVIEW,
+    });
+    if !gaps.is_empty() {
+        payload["capability_gaps"] = json!(gaps);
+    }
+    let mut event = emit(db, "planning.memory_review", now, payload)?;
+    event.correlation_id = Some(key);
+    event.update(db)?;
+    Ok(Some(event.id))
+}
+
 /// How the agent answers the weekly briefing. It rides on the event, so the guidance costs context once a
 /// week instead of on every call.
 const WEEKLY_REVIEW: &str = "Weekly briefing: code drafted next week from a plain rotation that knows none of the \
-    owner's rules. Right after this turn the owner gets the recap with next week as you leave it. Work through every step:\n\
+    owner's rules. Right after this turn the owner gets the pinned recap with next week as you leave it.\n\
     1. Week vs plan: check next week's sessions against the training plan and your notes: which workouts (the mix \
     and count the plan asks for), and on which days and slots (ones they usually miss). Fix it with session_update.\n\
-    2. Notes: compare recent_sessions with your notes. Save learned notes on patterns that held for at least two weeks \
-    (when the owner really trains, which slots they miss or move). Then go through every note, owner and learned: delete \
-    expired exceptions, merge duplicates, rewrite or delete any that a newer note contradicts.\n\
-    3. Trends, goals and activities, when this event has them: plan next week around them (a deload where a lift stalls \
+    2. Trends, goals and activities, when this event has them: plan next week around them (a deload where a lift stalls \
     and grinds, lighter legs after a long run) and keep each goal's block current (goal update).\n\
-    4. Your take, sent after the recap, up to five short lines: how the week really went (patterns and effort, not the \
-    recap's numbers), what next week asks of the owner, and what you changed. Your changes stand: don't offer to undo \
-    them. Mention a learning only when it changes next week's plan. Ask only what is the owner's call. Reply with no \
-    fields when you have nothing to add.";
+    3. Reply: stay silent by default (reply with no fields) — the pinned recap already shows the week's numbers and \
+    next week's schedule, and a separate memory review runs right after. Speak ONLY if something is genuinely the \
+    owner's call (a concise question). Never repeat the plan, the numbers, or a week summary.";
+
+/// How the agent runs the separate Sunday memory audit, after the recap has gone out.
+const MEMORY_REVIEW: &str = "Weekly memory review (separate from next week's plan, which was already sent): audit \
+    everything stored about the owner — Owner notes, Learned notes, Profile/Preferences, Training plan, Goals, \
+    Extensions, and capability_gaps — against recent_sessions (including actual start times vs planned times).\n\
+    1. Fix your own items directly: save learned notes for patterns that held for at least two weeks, delete expired \
+    exceptions, merge duplicate or contradicting learned notes, update stale goal blocks, disable obsolete triggers, \
+    and delete resolved capability_gaps with capability_gap_delete (anything your current tools or extensions can now do).\n\
+    2. Owner notes and preferences are the owner's words: never silently rewrite them when behaviour disagrees (e.g. a \
+    note says \"avoid 13:00+\" while recent_sessions show they actually start around 13:45). Ask in one short line \
+    whether to update them.\n\
+    3. Reply: send one concise message ONLY if you have a question for the owner or changed a learned note/rule they \
+    should know about. Otherwise reply with no fields (stay silent). Never repeat the week's plan or recap.";
 
 /// Weeks of sessions the Sunday review looks back on.
 const REVIEW_WEEKS: i64 = 4;
 
 /// Sessions from `from` until `until` for the agent's weekly review, one line each in local time:
-/// "Thu Oct 22 12:45 legs MISSED (owner's pick)". Cancelled slots were moved or dropped, so they're left out.
+/// "Mon Nov 30 12:45 legs COMPLETED, started 13:47". Cancelled slots were moved or dropped, so they're left out.
 fn recent_sessions(db: &Connection, from: Date, until: Date, tz: &TimeZone) -> Result<Vec<String>> {
     let sessions = PlannedSession::select(db, "WHERE status != 'CANCELLED' ORDER BY planned_start_at", [])?;
+    let started: HashMap<String, Ts> =
+        WorkoutSession::select(db, "WHERE planned_session_id IS NOT NULL AND started_at IS NOT NULL", [])?
+            .into_iter()
+            .filter_map(|w| Some((w.planned_session_id?, w.started_at?)))
+            .collect();
     let when = |s: &PlannedSession| {
         format!(
             "{} {}",
@@ -477,9 +542,13 @@ fn recent_sessions(db: &Connection, from: Date, until: Date, tz: &TimeZone) -> R
         .filter(|s| (from..until).contains(&s.planned_start_at.local(tz).date()))
         .map(|s| {
             let pick = if s.user_locked { " (owner's pick)" } else { "" };
+            let actual = started
+                .get(&s.id)
+                .map(|at| format!(", started {}", at.local(tz).strftime("%H:%M")))
+                .unwrap_or_default();
             let original = s.follows_session_id.as_ref().and_then(|id| sessions.iter().find(|o| &o.id == id));
             let follows = original.map(|o| format!(", make-up for {}", when(o))).unwrap_or_default();
-            format!("{} {}{pick}{follows}", when(s), s.status.as_str())
+            format!("{} {}{pick}{actual}{follows}", when(s), s.status.as_str())
         })
         .collect())
 }
@@ -928,20 +997,110 @@ mod tests {
     fn rolling_watch_marks_elapsed_unstarted_session_missed_not_completed() {
         let db = db();
         weekly_plan(&db, "short", sunday(0)).unwrap();
-        let later = sunday(26 * 60);
-        let result = rolling_plan(&db, "short", later).unwrap();
+        // Same local day after planned_end_at: not missed yet (owner may just be late).
+        let same_day = sunday(26 * 60);
+        assert!(rolling_plan(&db, "short", same_day).unwrap()["missed"].as_array().unwrap().is_empty());
+        // After local midnight: now marked missed.
+        let next_day = sunday(36 * 60);
+        let result = rolling_plan(&db, "short", next_day).unwrap();
         let missed = result["missed"].as_array().unwrap();
         assert_eq!(missed.len(), 1);
         let missed = PlannedSession::get(&db, missed[0].as_str().unwrap()).unwrap().unwrap();
         assert_eq!(missed.status, SessionStatus::Missed);
-        let report = audit_week(&db, Date::constant(2026, 10, 12), later).unwrap();
+        let report = audit_week(&db, Date::constant(2026, 10, 12), next_day).unwrap();
         assert_eq!(
             (&report["workouts"][0], &report["completed_workouts"]),
             (&json!({"workout": "short", "outcome": "missed"}), &json!(0))
         );
         let before = count(&db, "SELECT count(*) FROM agent_event WHERE type = 'workout.missed'");
-        rolling_plan(&db, "short", later.mins(1)).unwrap();
+        rolling_plan(&db, "short", next_day.mins(1)).unwrap();
         assert_eq!(count(&db, "SELECT count(*) FROM agent_event WHERE type = 'workout.missed'"), before);
+    }
+
+    #[test]
+    fn session_reminders_follow_profile_defaults_and_updates() {
+        use crate::db::models::{JobKind, JobStatus, NotificationJob};
+        use crate::domain::profile::update_profile;
+        let db = db();
+        weekly_plan(&db, "short", sunday(0)).unwrap();
+        let first = sessions(&db).remove(0);
+        let pending_kinds = |db: &Connection| -> Vec<JobKind> {
+            NotificationJob::select(
+                db,
+                "WHERE planned_session_id = ?1 AND status = 'PENDING' ORDER BY due_at",
+                [&first.id],
+            )
+            .unwrap()
+            .into_iter()
+            .map(|j| j.kind)
+            .collect()
+        };
+        // Default: only LEAVE job (plus no_show_nudges).
+        assert_eq!(pending_kinds(&db), [JobKind::Leave]);
+        // Turn on get_ready and start, turn off leave and no_show.
+        let changes = json!({"session_reminders": ["get_ready", "start"]}).as_object().unwrap().clone();
+        update_profile(&db, &changes).unwrap();
+        crate::domain::replanning::commit_upcoming(&db, sunday(0)).unwrap();
+        assert_eq!(pending_kinds(&db), [JobKind::GetReady, JobKind::SessionStart]);
+        assert!(no_show_nudges(&db, first.planned_start_at.mins(30)).unwrap().is_empty());
+        // Old LEAVE job was cancelled.
+        let leave = NotificationJob::first(&db, "WHERE planned_session_id = ?1 AND kind = 'LEAVE'", [&first.id])
+            .unwrap()
+            .unwrap();
+        assert_eq!(leave.status, JobStatus::Cancelled);
+    }
+
+    #[test]
+    fn memory_review_follows_briefing_with_actual_starts_and_gaps() {
+        let db = db();
+        weekly_plan(&db, "short", sunday(0)).unwrap();
+        let mut first = sessions(&db).remove(0);
+        // Simulate starting 62 minutes after planned start.
+        let actual_start = first.planned_start_at.mins(62);
+        crate::domain::workout::start(&db, Some("short"), Some(&first.id), false, actual_start, "start").unwrap();
+        first.status = SessionStatus::Completed;
+        first.save(&db).unwrap();
+        db.execute(
+            "UPDATE workout_session SET status = 'PLAN_UPDATED', completed_at = ?1 WHERE planned_session_id = ?2",
+            (actual_start.mins(40), &first.id),
+        )
+        .unwrap();
+        let gap_id = crate::domain::extensions::log_gap(
+            &db,
+            crate::domain::extensions::GapSource::Agent,
+            "1h after workout",
+            "tried",
+            "no delay",
+            None,
+            sunday(0),
+        )
+        .unwrap();
+        let next_sunday = sunday(7 * 24 * 60);
+        let brief_id = announce(&db, next_sunday).unwrap()["event_id"].as_str().unwrap().to_string();
+        // Not queued while briefing is unhandled.
+        assert!(announce_memory_review(&db, next_sunday).unwrap().is_none());
+        release_recap(&db, "42", next_sunday, true).unwrap();
+        crate::domain::events::ack(&db, &brief_id, next_sunday).unwrap();
+        let review_id = announce_memory_review(&db, next_sunday).unwrap().expect("memory review emitted");
+        // Idempotent for the same week.
+        assert!(announce_memory_review(&db, next_sunday).unwrap().is_none());
+        let event = AgentEvent::get(&db, &review_id).unwrap().unwrap();
+        let recent = event.payload_json["recent_sessions"].as_array().unwrap();
+        let expected_start =
+            format!("started {}", actual_start.local(&get_profile(&db).unwrap().tz()).strftime("%H:%M"));
+        assert!(recent.iter().any(|l| l.as_str().is_some_and(|s| s.contains(&expected_start))), "{recent:?}");
+        assert_eq!(event.payload_json["capability_gaps"][0]["id"], gap_id);
+        // Agent can delete the resolved gap.
+        let mut cx = crate::tools::Ctx {
+            db: &db,
+            data_dir: std::path::Path::new("."),
+            now: next_sunday,
+            request_id: "r1".into(),
+            recipient: None,
+            effects: vec![],
+        };
+        let res = crate::tools::call(&mut cx, "capability_gap_delete", json!({"id": gap_id})).unwrap();
+        assert_eq!(res["deleted"], true);
     }
 
     #[test]
