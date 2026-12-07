@@ -47,10 +47,6 @@ GYMCLAW_IMAGE_TAG=local docker compose up -d --pull never
 
 Roll back by setting `GYMCLAW_IMAGE_TAG` to an older commit sha and redeploying.
 
-Note for PaaS / Compose orchestrators that attach every service to a shared default network:
-make sure `gymclaw` stays on an `--internal` network so it cannot bypass `egress` (otherwise
-`entrypoint.sh` refuses to start).
-
 ## Moving hosts
 
 Only one instance may run at a time. Two pollers on one bot token conflict, and

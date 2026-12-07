@@ -69,7 +69,7 @@ enum Command {
         /// The database copy to rewind; never the bot's own.
         #[arg(long, env = "GYMCLAW_DB")]
         db: PathBuf,
-        /// A local copy of the turn log (`scripts/pull-turns`).
+        /// A local copy of the turn log.
         #[arg(long, env = "GYMCLAW_TURN_LOG_DIR")]
         turns: PathBuf,
     },

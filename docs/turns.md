@@ -7,16 +7,6 @@ Every agent turn is logged in full when `GYMCLAW_TURN_LOG_DIR` is set (the image
 The files hold full prompts (chat, notes, calendar), so they're owner-only (0600). Keep copies that
 way and never commit them.
 
-## Copy them off the host
-
-```bash
-scripts/pull-turns <ssh host> ~/gymclaw-turns            # turn log → ~/gymclaw-turns/turns
-scripts/pull-turns <ssh host> ~/gymclaw-turns --with-db  # plus a consistent DB snapshot
-```
-
-It reads the running container over `ssh … docker exec` and replaces the local copy atomically;
-run it nightly from cron (example in the script's header).
-
 ## Query with DuckDB
 
 ```sql
