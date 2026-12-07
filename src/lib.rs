@@ -28,8 +28,20 @@ mod architecture_tests {
         }
     }
 
+    /// Production code preceding the file's trailing `#[cfg(test)] mod ... {` block.
+    /// Does not truncate at top-level `#[cfg(test)] mod foo;` declarations.
     fn prod_part(source: &str) -> &str {
-        source.split("#[cfg(test)]").next().unwrap_or(source)
+        for (idx, _) in source.match_indices("#[cfg(test)]") {
+            let after = &source[idx + "#[cfg(test)]".len()..];
+            let trimmed = after.trim_start();
+            if let Some(rest) = trimmed.strip_prefix("mod ") {
+                let header = rest.lines().next().unwrap_or("");
+                if header.contains('{') {
+                    return &source[..idx];
+                }
+            }
+        }
+        source
     }
 
     #[test]
@@ -71,7 +83,7 @@ mod architecture_tests {
     }
 
     #[test]
-    fn subprocesses_are_restricted_to_crowd_provider() {
+    fn subprocesses_are_restricted_to_allowed_modules() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
         let mut files = Vec::new();
         collect_rs(&root, &mut files);
