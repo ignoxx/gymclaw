@@ -87,6 +87,20 @@ enum Command {
         #[arg(long)]
         git: Option<PathBuf>,
     },
+    /// Run the built-in agent eval suite against a live model on isolated temp DBs.
+    Eval {
+        #[arg(long, env = "OPENROUTER_API_KEY", hide_env_values = true)]
+        key: String,
+        /// Default: GYMCLAW_MODEL, else the bot's default.
+        #[arg(long)]
+        model: Option<String>,
+        /// Default: GYMCLAW_PROVIDER.
+        #[arg(long)]
+        provider: Option<String>,
+        /// Run only cases whose name contains this substring.
+        #[arg(long)]
+        filter: Option<String>,
+    },
     /// Every logged set as CSV in Strong's format (Hevy and others import it); to stdout, or `path`.
     Export { path: Option<PathBuf> },
     /// Exercise pictures. `missing`: exercises with no picture of their own (plans first, then by
@@ -329,6 +343,27 @@ async fn main() -> ExitCode {
             let count = |source: &str| records.iter().filter(|r| r["source"] == source).count();
             Ok(Some(json!({"ok": true, "out": out, "captured": count("capture"), "backfilled": count("backfill")})))
         })(),
+        Command::Eval { key, model, provider, filter } => {
+            let (model, provider) = (model.unwrap_or_else(config::model), provider.or_else(config::provider));
+            let client: Result<Arc<dyn ChatModel>> =
+                OpenRouter::new(&key, provider).map(|c| Arc::new(c) as Arc<dyn ChatModel>);
+            match client {
+                Ok(client) => match gymclaw::agent::eval::run_suite(client, &model, filter.as_deref()).await {
+                    Ok(results) => {
+                        let passed = results.iter().filter(|r| r.passed).count();
+                        let total = results.len();
+                        let cost_usd: f64 = results.iter().map(|r| r.cost_usd).sum();
+                        let ok = passed == total;
+                        print(
+                            &json!({ "ok": ok, "passed": passed, "total": total, "cost_usd": cost_usd, "results": results }),
+                        );
+                        return if ok { ExitCode::SUCCESS } else { ExitCode::FAILURE };
+                    }
+                    Err(e) => Err(e),
+                },
+                Err(e) => Err(e),
+            }
+        }
         Command::Export { path } => {
             let csv = db::open(&Config::paths().1).and_then(|conn| gymclaw::domain::import::export_csv(&conn));
             match (csv, path) {

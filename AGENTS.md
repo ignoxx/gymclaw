@@ -2,7 +2,8 @@
 
 One Rust binary: Telegram bot, agent loop, scheduler and training domain over one SQLite DB.
 
-- **Code map**: `docs/architecture.md` (map, cross-module rules); per-module detail: `rg '^//!' src`.
+- **Code map**: `docs/architecture.md` (map, cross-module rules); `docs/feature-map.md` (every
+  feature and its deterministic proof); per-module detail: `rg '^//!' src`.
   Self-hosting, local runs and every env var: `docs/self-hosting.md`.
 - **New migration**: `src/db/migrations/<NNN>_<name>.sql` + `MIGRATIONS` in `src/db/mod.rs`;
   `cargo test schema_snapshot` regenerates `src/db/schema.sql` (fresh DBs are created from it).

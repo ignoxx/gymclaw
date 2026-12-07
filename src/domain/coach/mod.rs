@@ -2153,4 +2153,151 @@ mod tests {
         handle_text(&db, "10x8", at(3300), "r4b").unwrap();
         assert_eq!(ExerciseProgression::get(&db, "row").unwrap().unwrap().next_weight, 75.0);
     }
+
+    mod prop_tests {
+        use proptest::prelude::*;
+
+        use super::*;
+
+        #[derive(Clone, Debug)]
+        enum Action {
+            /// Tap one of the current card's buttons.
+            TapLive(usize),
+            /// Replay a button seen earlier (including retired buttons from previous cards).
+            TapRetired(usize),
+            /// Type a valid set or bodyweight set.
+            TypedSet { reps: u8, weight: u8, bw: bool },
+            /// Type normal chat text that should fall through to the agent.
+            Chat,
+            /// Rest timer expires.
+            RestOver,
+        }
+
+        fn action_strategy() -> impl Strategy<Value = Action> {
+            prop_oneof![
+                3 => (0usize..8).prop_map(Action::TapLive),
+                2 => (0usize..16).prop_map(Action::TapRetired),
+                3 => (1u8..=15, 10u8..=120, any::<bool>()).prop_map(|(reps, weight, bw)| Action::TypedSet { reps, weight, bw }),
+                1 => Just(Action::Chat),
+                2 => Just(Action::RestOver),
+            ]
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(32))]
+
+            #[test]
+            fn coach_state_machine_handles_arbitrary_taps_retired_buttons_and_sets(
+                actions in prop::collection::vec(action_strategy(), 1..25)
+            ) {
+                let db = db();
+                push(&db);
+                let mut seen_buttons: Vec<String> = Vec::new();
+                let mut t: i64 = 1;
+
+                let record_buttons = |cards: &[Card], seen: &mut Vec<String>| -> std::result::Result<(), TestCaseError> {
+                    for c in cards {
+                        for row in &c.buttons {
+                            for b in row {
+                                prop_assert!(b.data.len() <= 64, "Telegram callback data > 64 bytes: {}", b.data);
+                                if let Some(payload) = b.data.strip_prefix("gc:") {
+                                    seen.push(payload.to_string());
+                                }
+                            }
+                        }
+                    }
+                    Ok(())
+                };
+
+                if let Some(w) = active_workout(&db).unwrap()
+                    && let Ok(c) = exercise_card(&db, &w.id, at(0))
+                {
+                    record_buttons(&[c], &mut seen_buttons)?;
+                }
+
+                for (i, act) in actions.into_iter().enumerate() {
+                    t += 20;
+                    let req = format!("step-{i}");
+                    let view = match act {
+                        Action::TapLive(idx) => {
+                            let Some(w) = active_workout(&db).unwrap() else { continue };
+                            let Ok(c) = exercise_card(&db, &w.id, at(t)) else { continue };
+                            record_buttons(std::slice::from_ref(&c), &mut seen_buttons)?;
+                            let live_btns = buttons(&c);
+                            if live_btns.is_empty() {
+                                continue;
+                            }
+                            let payload = &live_btns[idx % live_btns.len()].1;
+                            let res = handle_tap(&db, payload, at(t), &req);
+                            prop_assert!(
+                                res.is_ok() || res.as_ref().is_err_and(|e| e.code() == "NOTHING_LOGGED"),
+                                "live tap {:?} failed unexpectedly: {:?}",
+                                payload,
+                                res
+                            );
+                            res
+                        }
+                        Action::TapRetired(idx) => {
+                            if seen_buttons.is_empty() {
+                                continue;
+                            }
+                            let payload = seen_buttons[idx % seen_buttons.len()].clone();
+                            handle_tap(&db, &payload, at(t), &req)
+                        }
+                        Action::TypedSet { reps, weight, bw } => {
+                            let text = if bw { format!("{reps} bw") } else { format!("{reps}x{weight}kg") };
+                            let res = handle_text(&db, &text, at(t), &req);
+                            // When a set was logged, replaying the exact same request_id must be idempotent.
+                            if let Ok(ref v) = res
+                                && v.handled
+                                && v.ack.is_some()
+                                && let Some(w) = active_workout(&db).unwrap()
+                            {
+                                let count_before: usize = exercises(&db, &w.id)
+                                    .unwrap()
+                                    .iter()
+                                    .map(|e| logs(&db, &e.id, None).unwrap().len())
+                                    .sum();
+                                let _ = handle_text(&db, &text, at(t), &req);
+                                let count_after: usize = exercises(&db, &w.id)
+                                    .unwrap()
+                                    .iter()
+                                    .map(|e| logs(&db, &e.id, None).unwrap().len())
+                                    .sum();
+                                prop_assert_eq!(count_before, count_after, "duplicate request_id logged twice");
+                            }
+                            res
+                        }
+                        Action::Chat => {
+                            let v = handle_text(&db, "how was my week?", at(t), &req).unwrap();
+                            prop_assert!(!v.handled, "plain chat must fall through to the agent");
+                            Ok(v)
+                        }
+                        Action::RestOver => {
+                            let res = handle_rest_over(&db, at(t));
+                            prop_assert!(
+                                res.is_ok() || res.as_ref().is_err_and(|e| e.code() == "NOTHING_LOGGED"),
+                                "handle_rest_over failed unexpectedly: {:?}",
+                                res
+                            );
+                            res
+                        }
+                    };
+
+                    if let Ok(v) = view {
+                        record_buttons(&v.cards, &mut seen_buttons)?;
+                    }
+                }
+
+                // Finishing (or discarding if nothing was logged) must always leave no active workout behind.
+                if let Some(w) = active_workout(&db).unwrap() {
+                    if let Err(e) = end_workout(&db, &w, at(t + 10), "finish-prop") {
+                        prop_assert_eq!(e.code(), "NOTHING_LOGGED", "unexpected end_workout error: {}", e);
+                        let _ = discard_workout(&db, Some(&w.id), at(t + 10), "discard-prop").unwrap();
+                    }
+                    prop_assert!(active_workout(&db).unwrap().is_none());
+                }
+            }
+        }
+    }
 }
