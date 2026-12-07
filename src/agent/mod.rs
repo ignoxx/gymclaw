@@ -6,6 +6,7 @@
 //! the model as `Error::to_json()`. Coach views a tool produced are rendered after the commit.
 pub mod backfill;
 pub mod context;
+pub mod eval;
 pub mod failure;
 pub mod media;
 pub mod openrouter;

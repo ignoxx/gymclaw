@@ -15,4 +15,4 @@ deterministically.
 | **Outbox & reminders** | Proactive notifications & timed reminders (`notification_delivery`, `notification_job`) | `cargo test --no-default-features --lib runtime::outbox` + `domain::ticks` |
 | **Web UI / Telegram Mini App** | Bot "Gym" menu button or `cargo run --no-default-features -- dashboard` on `:8766` | `node --check web/app.js && node --check web/sw.js` + `scripts/shot http://127.0.0.1:8766 /tmp/ui-390.png 390 844` (also check `320 568`) |
 | **DB migrations & schema snapshot** | `gymclaw migrate` | `cargo test --no-default-features --lib schema_snapshot` |
-| **Agent turn diagnosis & replay** | `gymclaw backfill`, `gymclaw rewind`, `gymclaw replay` (see `docs/turns.md`) | `cargo test --no-default-features --lib agent::` |
+| **Agent turn diagnosis & evals** | `gymclaw backfill`, `gymclaw rewind`, `gymclaw replay`, `gymclaw eval` (see `docs/turns.md`) | `cargo test --no-default-features --lib agent::` + `gymclaw eval` |
