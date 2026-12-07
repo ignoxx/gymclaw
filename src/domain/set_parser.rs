@@ -193,8 +193,16 @@ pub fn parse_set(
         return set(0.0, reps);
     }
     if let Some(m) = AT.captures(&clean) {
+        let Ok(reps) = m[1].parse::<i64>() else { return ambiguous() };
+        if reps <= 0 {
+            return ambiguous();
+        }
+        let weight = number(&m[2]);
+        if !weight.is_finite() {
+            return ambiguous();
+        }
         let unit = explicit_unit(m.get(3).map(|u| u.as_str())).unwrap_or(default_unit);
-        return set(unit.to_kg(number(&m[2])), m[1].parse().unwrap_or(0));
+        return set(unit.to_kg(weight), reps);
     }
     let Some(m) = PAIR.captures(&clean) else { return ambiguous() };
     let (a, b) = (number(&m[2]), number(&m[5]));
@@ -370,12 +378,13 @@ mod tests {
                 s in "\\PC{0,64}",
                 bw in any::<bool>(),
                 lb in any::<bool>(),
+                has_expected in any::<bool>(),
             ) {
                 let unit = if lb { WeightUnit::Lb } else { WeightUnit::Kg };
+                let expected = has_expected.then_some(60.0);
                 let _ = looks_like_set(&s);
-                if let Ok(parsed) = parse_set(&s, Some(60.0), bw, unit) {
-                    prop_assert!(parsed.weight.is_finite() && parsed.weight >= 0.0);
-                    prop_assert!(parsed.reps >= 0);
+                if let Ok(parsed) = parse_set(&s, expected, bw, unit) {
+                    prop_assert!(parsed.validate().is_ok(), "parsed invalid set {:?} from {:?}", parsed, s);
                 }
                 for m in [Measure::Reps, Measure::Time, Measure::Distance] {
                     if let Some(block) = parse_block(&s, m) {

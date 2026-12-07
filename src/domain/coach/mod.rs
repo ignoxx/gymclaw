@@ -2228,7 +2228,14 @@ mod tests {
                                 continue;
                             }
                             let payload = &live_btns[idx % live_btns.len()].1;
-                            handle_tap(&db, payload, at(t), &req)
+                            let res = handle_tap(&db, payload, at(t), &req);
+                            prop_assert!(
+                                res.is_ok() || res.as_ref().is_err_and(|e| e.code() == "NOTHING_LOGGED"),
+                                "live tap {:?} failed unexpectedly: {:?}",
+                                payload,
+                                res
+                            );
+                            res
                         }
                         Action::TapRetired(idx) => {
                             if seen_buttons.is_empty() {
@@ -2240,8 +2247,10 @@ mod tests {
                         Action::TypedSet { reps, weight, bw } => {
                             let text = if bw { format!("{reps} bw") } else { format!("{reps}x{weight}kg") };
                             let res = handle_text(&db, &text, at(t), &req);
-                            // Replaying the exact same request_id must be idempotent (never duplicate the logged set).
-                            if res.is_ok()
+                            // When a set was logged, replaying the exact same request_id must be idempotent.
+                            if let Ok(ref v) = res
+                                && v.handled
+                                && v.ack.is_some()
                                 && let Some(w) = active_workout(&db).unwrap()
                             {
                                 let count_before: usize = exercises(&db, &w.id)
@@ -2264,7 +2273,15 @@ mod tests {
                             prop_assert!(!v.handled, "plain chat must fall through to the agent");
                             Ok(v)
                         }
-                        Action::RestOver => handle_rest_over(&db, at(t)),
+                        Action::RestOver => {
+                            let res = handle_rest_over(&db, at(t));
+                            prop_assert!(
+                                res.is_ok() || res.as_ref().is_err_and(|e| e.code() == "NOTHING_LOGGED"),
+                                "handle_rest_over failed unexpectedly: {:?}",
+                                res
+                            );
+                            res
+                        }
                     };
 
                     if let Ok(v) = view {

@@ -15,6 +15,7 @@ config/gymclaw-*-policy.yaml
 *.jsonl
 *.bak
 /target
+/proptest-regressions/
 .claude
 
 docker-compose.override.yaml
