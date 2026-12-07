@@ -1,20 +1,10 @@
 //! Durable session reminders. The runtime scheduler fires them.
-use serde_json::{Value, json};
+use serde_json::json;
 
 use crate::db::models::{JobKind, JobStatus, NotificationJob, PlannedSession, SessionStatus};
 use crate::db::{Connection, Json, new_id};
 use crate::error::Result;
 use crate::time::Ts;
-
-pub fn pending_jobs(db: &Connection) -> Result<Vec<Value>> {
-    Ok(NotificationJob::select(db, "WHERE status = 'PENDING' ORDER BY due_at, id", [])?
-        .into_iter()
-        .map(|job| {
-            json!({"id": job.id, "kind": job.kind, "due_at": job.due_at, "workout_id": job.workout_session_id,
-            "planned_session_id": job.planned_session_id, "payload": job.payload_json})
-        })
-        .collect())
-}
 
 /// Cancel a planned session's pending reminders.
 pub fn cancel_session_jobs(db: &Connection, session_id: &str, now: Ts) -> Result<()> {

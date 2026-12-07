@@ -663,21 +663,9 @@ impl Tool for BodyLog {
         The same time twice is skipped as a duplicate. Echo the number back so a misread scale gets caught.";
 
     fn run(mut self, cx: &mut Ctx) -> Result<Value> {
-        if self.entries.iter().any(|e| e.photo.is_some()) {
-            // Only photos the bot saved under data/media (mirrors history_import's data/imports check).
-            let dir = cx.data_dir.join("media").canonicalize().ok();
-            for entry in &mut self.entries {
-                if let Some(photo) = &entry.photo {
-                    let path = photo.canonicalize().ok();
-                    let Some(path) = path.filter(|p| dir.as_ref().is_some_and(|d| p.starts_with(d))) else {
-                        crate::bail!(
-                            "MEDIA_FILE",
-                            "Pass the path of a photo the owner sent ({}/media/…)",
-                            cx.data_dir.display()
-                        );
-                    };
-                    entry.photo = Some(path);
-                }
+        for entry in &mut self.entries {
+            if let Some(photo) = &entry.photo {
+                entry.photo = Some(cx.confined_path("media", photo, "MEDIA_FILE", "photo")?);
             }
         }
         body::log(cx.db, &self.entries, cx.now, &cx.request_id)
@@ -715,49 +703,25 @@ impl Tool for BodyDelete {
     }
 }
 
-#[derive(Deserialize, JsonSchema)]
-#[serde(tag = "action", rename_all = "snake_case")]
-pub enum TemplateTool {
-    Get(TemplateGet),
-    Import(TemplateImport),
-    EditExercise(TemplateEditExercise),
-    AddExercise(TemplateAddExercise),
-    RemoveExercise(TemplateRemoveExercise),
-}
-
-impl Tool for TemplateTool {
-    const NAME: &'static str = "template";
-    const DESCRIPTION: &'static str = "Read, import, or edit saved workout templates (get, import, edit_exercise, add_exercise, remove_exercise). History follows the exercise id.";
-
-    fn run(self, cx: &mut Ctx) -> Result<Value> {
-        match self {
-            TemplateTool::Get(t) => t.run(cx),
-            TemplateTool::Import(t) => t.run(cx),
-            TemplateTool::EditExercise(t) => t.run(cx),
-            TemplateTool::AddExercise(t) => t.run(cx),
-            TemplateTool::RemoveExercise(t) => t.run(cx),
-        }
+super::action_tool!(
+    pub enum TemplateTool,
+    "template",
+    "Read, import, or edit saved workout templates (get, import, edit_exercise, add_exercise, remove_exercise). History follows the exercise id.",
+    {
+        Get(TemplateGet),
+        Import(TemplateImport),
+        EditExercise(TemplateEditExercise),
+        AddExercise(TemplateAddExercise),
+        RemoveExercise(TemplateRemoveExercise),
     }
-}
+);
 
-#[derive(Deserialize, JsonSchema)]
-#[serde(tag = "action", rename_all = "snake_case")]
-pub enum Body {
-    Log(BodyLog),
-    Delete(BodyDelete),
-}
-
-impl Tool for Body {
-    const NAME: &'static str = "body";
-    const DESCRIPTION: &'static str = "Log weigh-ins (from scale photos or typed) or delete a misread weigh-in.";
-
-    fn run(self, cx: &mut Ctx) -> Result<Value> {
-        match self {
-            Body::Log(t) => t.run(cx),
-            Body::Delete(t) => t.run(cx),
-        }
-    }
-}
+super::action_tool!(
+    pub enum Body,
+    "body",
+    "Log weigh-ins (from scale photos or typed) or delete a misread weigh-in.",
+    { Log(BodyLog), Delete(BodyDelete) }
+);
 
 #[cfg(test)]
 mod tests {

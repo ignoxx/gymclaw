@@ -282,32 +282,14 @@ fn gzip_bytes(bytes: &[u8], level: Compression) -> Option<Vec<u8>> {
     enc.finish().ok()
 }
 
-/// Strip `/* … */` block comments and leading/trailing line whitespace from CSS.
-fn minify_css(input: &str) -> String {
-    let mut no_comments = String::with_capacity(input.len());
-    let mut rest = input;
-    while let Some(start) = rest.find("/*") {
-        no_comments.push_str(&rest[..start]);
-        match rest[start + 2..].find("*/") {
-            Some(end) => rest = &rest[start + 2 + end + 2..],
-            None => {
-                rest = "";
-                break;
-            }
-        }
-    }
-    no_comments.push_str(rest);
-    no_comments.lines().map(str::trim).filter(|l| !l.is_empty()).collect::<Vec<_>>().join("\n")
-}
-
-/// Strip `<!-- … -->` comments and leading/trailing line whitespace from HTML.
-fn minify_html(input: &str) -> String {
+/// Strip delimited block comments (`/* … */` or `<!-- … -->`) and leading/trailing line whitespace.
+fn strip_block_comments(input: &str, open: &str, close: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let mut rest = input;
-    while let Some(start) = rest.find("<!--") {
+    while let Some(start) = rest.find(open) {
         out.push_str(&rest[..start]);
-        match rest[start + 4..].find("-->") {
-            Some(end) => rest = &rest[start + 4 + end + 3..],
+        match rest[start + open.len()..].find(close) {
+            Some(end) => rest = &rest[start + open.len() + end + close.len()..],
             None => {
                 rest = "";
                 break;
@@ -316,6 +298,14 @@ fn minify_html(input: &str) -> String {
     }
     out.push_str(rest);
     out.lines().map(str::trim).filter(|l| !l.is_empty()).collect::<Vec<_>>().join("\n")
+}
+
+fn minify_css(input: &str) -> String {
+    strip_block_comments(input, "/*", "*/")
+}
+
+fn minify_html(input: &str) -> String {
+    strip_block_comments(input, "<!--", "-->")
 }
 
 /// Strip full-line `//` comments, top-level `/* … */` comment blocks, and line indentation from JS
@@ -410,31 +400,26 @@ fn reply_cached(
     etag_seed: Option<&[u8]>,
 ) -> Response {
     let etag = weak_etag(&short_hash(etag_seed.unwrap_or(&body)));
-    if etag_matches(req_headers, &etag) {
-        let mut response = Response::new(Body::empty());
-        *response.status_mut() = StatusCode::NOT_MODIFIED;
-        let headers = response.headers_mut();
-        headers.insert(header::CACHE_CONTROL, HeaderValue::from_static(cache_control));
-        headers.insert(header::ETAG, HeaderValue::from_str(&etag).expect("etag"));
-        if is_compressible(mime) {
-            headers.insert(header::VARY, HeaderValue::from_static("Accept-Encoding"));
-        }
-        set_security_headers(headers);
-        return response;
-    }
-    let want_gz = is_compressible(mime) && body.len() >= 256 && accepts_gzip(req_headers);
-    let (payload, encoded) = if want_gz {
-        if let Some(gz) = precompressed {
-            (gz.to_vec(), true)
-        } else if let Some(gz) = gzip_bytes(&body, Compression::default()) {
-            (gz, true)
+    let (mut response, encoded) = if etag_matches(req_headers, &etag) {
+        let mut r = Response::new(Body::empty());
+        *r.status_mut() = StatusCode::NOT_MODIFIED;
+        set_security_headers(r.headers_mut());
+        (r, false)
+    } else {
+        let want_gz = is_compressible(mime) && body.len() >= 256 && accepts_gzip(req_headers);
+        let (payload, encoded) = if want_gz {
+            if let Some(gz) = precompressed {
+                (gz.to_vec(), true)
+            } else if let Some(gz) = gzip_bytes(&body, Compression::default()) {
+                (gz, true)
+            } else {
+                (body, false)
+            }
         } else {
             (body, false)
-        }
-    } else {
-        (body, false)
+        };
+        (reply(StatusCode::OK, payload, mime), encoded)
     };
-    let mut response = reply(StatusCode::OK, payload, mime);
     let headers = response.headers_mut();
     headers.insert(header::CACHE_CONTROL, HeaderValue::from_static(cache_control));
     headers.insert(header::ETAG, HeaderValue::from_str(&etag).expect("etag"));

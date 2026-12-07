@@ -82,9 +82,6 @@ pub struct OpenOptions {
 pub struct Runtime {
     pub bot: Arc<bot::Bot>,
     pub scheduler: Arc<scheduler::Scheduler>,
-    pub coach: Arc<Coach>,
-    pub wake: Arc<Notify>,
-    pub health: Arc<Mutex<Health>>,
 }
 
 /// Wire `Coach`, `Agent`, `Scheduler`, and `Bot` without starting polling or scheduler loops.
@@ -152,8 +149,8 @@ pub fn open(opts: OpenOptions) -> Runtime {
         wake.clone(),
         health.clone(),
     ));
-    let bot = bot::Bot::start(opts.owner_id, opts.tg, coach.clone(), agent, log, wake.clone(), health.clone());
-    Runtime { bot, scheduler, coach, wake, health }
+    let bot = bot::Bot::start(opts.owner_id, opts.tg, coach, agent, log, wake, health);
+    Runtime { bot, scheduler }
 }
 
 /// Run the bot: Telegram long-poll, agent turns, coach, scheduler and outbox, until shutdown.

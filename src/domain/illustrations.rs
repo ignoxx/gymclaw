@@ -232,6 +232,16 @@ pub fn artwork(slug: &str) -> String {
         .map_or_else(|| slug.to_string(), str::to_string)
 }
 
+fn taken_artwork(guide_id: &str, exclude: &HashSet<String>) -> HashSet<String> {
+    exclude
+        .iter()
+        .map(String::as_str)
+        .chain(std::iter::once(guide_id))
+        .filter(|s| catalog().contains_key(*s))
+        .map(artwork)
+        .collect()
+}
+
 /// Same primary muscle and exercise type, no stretches, never the same artwork as the original or an
 /// excluded entry. Shared movement words rank first, then `prefer` slugs (e.g. owner history), then
 /// different equipment (the original may be occupied).
@@ -239,12 +249,7 @@ pub fn similar(guide_id: &str, exclude: &HashSet<String>, prefer: &HashSet<Strin
     let Some(original) = catalog().get(guide_id) else { return vec![] };
     let base: HashSet<String> =
         words(&original.name).into_iter().filter(|w| !EQUIPMENT_WORDS.contains(&w.as_str())).collect();
-    let taken: HashSet<String> = exclude
-        .iter()
-        .chain(std::iter::once(&guide_id.to_string()))
-        .filter(|s| catalog().contains_key(*s))
-        .map(|s| artwork(s))
-        .collect();
+    let taken = taken_artwork(guide_id, exclude);
     let mut options: Vec<((isize, bool, bool, String), Entry)> = vec![];
     for item in catalog().values() {
         if exclude.contains(&item.slug) || taken.contains(&artwork(&item.slug)) || item.is_stretch {
@@ -307,12 +312,7 @@ pub fn related_muscles(muscle: &str) -> &'static [&'static str] {
 /// related muscle groups, preferring owner history and different equipment.
 pub fn related(guide_id: &str, exclude: &HashSet<String>, prefer: &HashSet<String>, limit: usize) -> Vec<Entry> {
     let Some(original) = catalog().get(guide_id) else { return vec![] };
-    let taken: HashSet<String> = exclude
-        .iter()
-        .chain(std::iter::once(&guide_id.to_string()))
-        .filter(|s| catalog().contains_key(*s))
-        .map(|s| artwork(s))
-        .collect();
+    let taken = taken_artwork(guide_id, exclude);
     let neighbors = related_muscles(&original.primary_muscle);
     let is_timed = timed(Some(guide_id));
     let mut options = vec![];

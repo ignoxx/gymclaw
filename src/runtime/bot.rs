@@ -135,7 +135,6 @@ pub struct Bot {
     /// Setup is known to be finished; it never un-finishes, so later turns skip the DB check.
     setup_done: AtomicBool,
     album_change: Notify,
-    app_wake: Notify,
     fast: mpsc::UnboundedSender<Fast>,
     stop: watch::Sender<bool>,
     workers: std::sync::Mutex<Vec<JoinHandle<()>>>,
@@ -172,7 +171,6 @@ impl Bot {
             album_inflight: AtomicUsize::new(0),
             setup_done: AtomicBool::new(false),
             album_change: Notify::new(),
-            app_wake: Notify::new(),
             fast,
             stop,
             workers: std::sync::Mutex::new(Vec::new()),
@@ -202,11 +200,6 @@ impl Bot {
         let h_views = tokio::spawn(async move { worker.app_views(stop_views).await });
         *bot.workers.lock().unwrap_or_else(PoisonError::into_inner) = vec![h_lane, h_agent, h_views];
         bot
-    }
-
-    /// Wake the Mini App view relay immediately instead of waiting for the next `APP_POLL` tick.
-    pub fn notify_app_views(&self) {
-        self.app_wake.notify_one();
     }
 
     /// Signal all background workers to stop and await their exit, releasing their `Arc<Bot>` refs.
@@ -753,7 +746,6 @@ impl Bot {
             tokio::select! {
                 biased;
                 _ = stop.changed() => break,
-                _ = self.app_wake.notified() => {}
                 _ = timer.tick() => {}
             }
             if *stop.borrow() {
@@ -1214,7 +1206,6 @@ mod tests {
             album_inflight: AtomicUsize::new(0),
             setup_done: AtomicBool::new(false),
             album_change: Notify::new(),
-            app_wake: Notify::new(),
             fast,
             stop: watch::channel(false).0,
             workers: std::sync::Mutex::new(Vec::new()),

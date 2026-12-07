@@ -44,15 +44,7 @@ impl Tool for HistoryImport {
         let history = match (&self.file, &self.workouts) {
             (Some(file), None) => {
                 // Only files the bot saved: the parser's errors quote the file.
-                let dir = cx.data_dir.join("imports").canonicalize().ok();
-                let path = std::path::Path::new(file).canonicalize().ok();
-                let Some(path) = path.filter(|p| dir.as_ref().is_some_and(|d| p.starts_with(d))) else {
-                    crate::bail!(
-                        "IMPORT_FILE",
-                        "Pass the path of a file the owner sent ({}/imports/…)",
-                        cx.data_dir.display()
-                    );
-                };
+                let path = cx.confined_path("imports", std::path::Path::new(file), "IMPORT_FILE", "file")?;
                 import::parse_csv(&std::fs::read_to_string(path)?, self.unit, &zone)?
             }
             (None, Some(workouts)) => import::from_chat(workouts, self.unit, &zone)?,

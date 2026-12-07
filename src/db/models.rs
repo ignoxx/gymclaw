@@ -437,10 +437,10 @@ impl PlannedSession {
         }
     }
 
-    /// Keep only the `crowd_*` keys of the plan (`keep = true`) or drop them (`keep = false`).
-    pub fn crowd_keys(&self, keep: bool) -> Value {
+    /// Keep only the `crowd_*` keys of the plan.
+    pub fn crowd_keys(&self) -> Value {
         let plan = self.workout_plan_json.as_object().cloned().unwrap_or_default();
-        Value::Object(plan.into_iter().filter(|(k, _)| k.starts_with("crowd_") == keep).collect())
+        Value::Object(plan.into_iter().filter(|(k, _)| k.starts_with("crowd_")).collect())
     }
 
     pub fn deleted_by_user(&self) -> bool {

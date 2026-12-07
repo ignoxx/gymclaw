@@ -117,19 +117,23 @@ pub enum Slot {
 }
 
 impl When {
+    #[cfg(test)]
     fn new(on: Repeat) -> Self {
         When { on, at: None, day: None, date: None, minutes: None, workout: None }
     }
 
+    #[cfg(test)]
     pub fn daily(at: &str) -> Self {
         When { at: Some(at.into()), ..When::new(Repeat::Daily) }
     }
 
+    #[cfg(test)]
     pub fn once(date: &str, at: &str) -> Self {
         When { date: Some(date.into()), at: Some(at.into()), ..When::new(Repeat::Once) }
     }
 
     /// `minutes` from each session (`Repeat::Session`) or workout moment; negative is before it.
+    #[cfg(test)]
     pub fn event(on: Repeat, minutes: i64, workout: Option<&str>) -> Self {
         When { minutes: (minutes != 0).then_some(minutes), workout: workout.map(String::from), ..When::new(on) }
     }

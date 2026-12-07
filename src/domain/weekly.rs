@@ -303,7 +303,7 @@ pub fn refresh_plans(db: &Connection) -> Result<Vec<String>> {
         if ["name", "exercises", "alternatives"].iter().all(|k| stored.get(*k) == current.get(*k)) {
             continue;
         }
-        session.workout_plan_json.0 = session.crowd_keys(true);
+        session.workout_plan_json.0 = session.crowd_keys();
         allocation(db, &mut session)?;
         session.source_revision += 1;
         session.save(db)?;
