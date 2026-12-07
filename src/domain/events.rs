@@ -16,7 +16,7 @@ use crate::time::Ts;
 /// outbox as the session's own message; the owner's answer reaches the agent. `extension.trigger` is a
 /// trigger the agent set itself; `agent.reflect` (`extensions::reflect`) asks it to learn from a hard turn,
 /// and is never open, so it runs only once the chat is quiet.
-const KINDS: [Kind; 10] = [
+const KINDS: [Kind; 11] = [
     Kind { name: "notifications.delivery_unknown", open: true, wake: false, mid_workout: false },
     Kind { name: "notifications.delivery_failed", open: true, wake: false, mid_workout: false },
     Kind { name: "planning.attention", open: true, wake: true, mid_workout: false },
@@ -24,8 +24,9 @@ const KINDS: [Kind; 10] = [
     Kind { name: "planning.no_show", open: true, wake: false, mid_workout: false },
     Kind { name: "workout.missed", open: true, wake: true, mid_workout: false },
     Kind { name: "planning.weekly_briefing", open: true, wake: true, mid_workout: false },
+    Kind { name: "planning.memory_review", open: false, wake: true, mid_workout: false },
     Kind { name: "workout.stale", open: true, wake: true, mid_workout: true },
-    Kind { name: "extension.trigger", open: true, wake: true, mid_workout: true },
+    Kind { name: "extension.trigger", open: true, wake: true, mid_workout: false },
     Kind { name: "agent.reflect", open: false, wake: true, mid_workout: false },
 ];
 
@@ -52,9 +53,28 @@ pub fn wakes(kind: &str) -> bool {
     KINDS.iter().any(|k| k.wake && k.name == kind)
 }
 
-/// Held while the owner is mid-workout (`workout::live`): a wake that isn't `mid_workout`.
-fn held(k: &Kind) -> bool {
-    k.wake && !k.mid_workout
+/// Whether an event may wake the agent during a live workout. `extension.trigger` opts in per trigger
+/// via `payload.mid_workout`; everything else follows `KINDS`.
+fn allows_mid_workout(kind: &str, payload: &Value) -> bool {
+    if kind == crate::domain::extensions::TRIGGER_EVENT {
+        return payload["mid_workout"].as_bool().unwrap_or(false);
+    }
+    KINDS.iter().any(|k| k.name == kind && k.mid_workout)
+}
+
+/// Held while the owner is mid-workout (`workout::live`): a wake that doesn't allow mid-workout.
+fn held_mid_workout(kind: &str, payload: &Value) -> bool {
+    wakes(kind) && !allows_mid_workout(kind, payload)
+}
+
+/// Earliest local wall-clock time for non-urgent morning follow-ups (`workout.missed` emitted at
+/// midnight waits until morning so the bot doesn't message at 00:00).
+fn is_overnight(db: &Connection, now: Ts) -> Result<bool> {
+    let profile = crate::domain::profile::get_profile(db)?;
+    let morning = profile
+        .earliest_workout_start
+        .clamp(jiff::civil::Time::constant(7, 0, 0, 0), jiff::civil::Time::constant(9, 0, 0, 0));
+    Ok(now.local(&profile.tz()).time() < morning)
 }
 
 /// One event per distinct situation, including across restarts and acknowledgement. A quiet timer
@@ -117,15 +137,28 @@ pub fn wake_pending(db: &Connection) -> Result<Vec<Value>> {
     .collect())
 }
 
+/// Whether an event is held right now: mid-workout (unless it opts in) or overnight (`workout.missed`
+/// waits until morning so a midnight miss doesn't wake the owner or get settled by another overnight turn).
+fn is_held_now(kind: &str, payload: &Value, live: bool, overnight: bool) -> bool {
+    (live && held_mid_workout(kind, payload)) || (overnight && kind == "workout.missed")
+}
+
 /// Unhandled actionable events, newest first: the "Open issue" lines of every turn's context, which
-/// that turn settles. Mid-workout the held kinds stay out, so a turn then neither raises nor settles them.
+/// that turn settles. Held events (mid-workout or overnight) stay out, so a turn neither raises nor
+/// settles them.
 pub fn open_issues(db: &Connection, now: Ts) -> Result<Vec<AgentEvent>> {
-    let shown = if crate::domain::workout::live(db, now)? { types(|k| k.open && !held(k)) } else { types(|k| k.open) };
-    AgentEvent::select(
+    let live = crate::domain::workout::live(db, now)?;
+    let overnight = is_overnight(db, now)?;
+    let mut events = AgentEvent::select(
         db,
-        &format!("WHERE handled_at IS NULL AND type IN {shown} ORDER BY created_at DESC, rowid DESC LIMIT 5"),
+        &format!("WHERE handled_at IS NULL AND type IN {} ORDER BY created_at DESC, rowid DESC", types(|k| k.open)),
         [],
-    )
+    )?;
+    if live || overnight {
+        events.retain(|e| !is_held_now(&e.r#type, &e.payload_json.0, live, overnight));
+    }
+    events.truncate(5);
+    Ok(events)
 }
 
 /// Position in the event log; pass it to `raised_since` after a tool call.
@@ -145,23 +178,23 @@ pub fn raised_since(db: &Connection, mark: i64) -> Result<Vec<AgentEvent>> {
 
 /// Freeze a decision batch before calling the model. A retry reuses this batch and its tool request
 /// IDs even when new events arrive meanwhile, so a partial failed turn cannot duplicate mutations.
-/// Mid-workout (`workout::live`) only `mid_workout` kinds go out: a frozen batch holding any other is
+/// Mid-workout (`workout::live`) only `mid_workout` events go out: a frozen batch holding any other is
 /// retired unsent (its events stay pending, like a batch an owner turn settled) and a filtered one follows.
+/// Overnight (midnight until morning), `workout.missed` waits so a midnight miss doesn't wake the owner.
 pub fn wake_batch(db: &Connection, now: Ts) -> Result<Option<AgentEvent>> {
     let live = crate::domain::workout::live(db, now)?;
-    let is_held = |e: &Value| KINDS.iter().any(|k| held(k) && e["type"] == k.name);
+    let overnight = is_overnight(db, now)?;
+    let is_held = |e: &Value| is_held_now(e["type"].as_str().unwrap_or(""), &e["payload"], live, overnight);
     if let Some(batch) =
         AgentEvent::first(db, "WHERE type = 'runtime.agent_wake' AND handled_at IS NULL ORDER BY created_at, id", [])?
     {
-        if !(live && batch.payload_json["events"].as_array().is_some_and(|es| es.iter().any(is_held))) {
+        if !batch.payload_json["events"].as_array().is_some_and(|es| es.iter().any(is_held)) {
             return Ok(Some(batch));
         }
         ack(db, &batch.id, now)?;
     }
     let mut events = wake_pending(db)?;
-    if live {
-        events.retain(|e| !is_held(e));
-    }
+    events.retain(|e| !is_held(e));
     if events.is_empty() {
         return Ok(None);
     }
@@ -188,20 +221,57 @@ mod tests {
             super::open_issues(db, now).unwrap().into_iter().map(|e| e.r#type).collect()
         };
         assert!(types(&db).is_empty(), "an owner turn mid-workout doesn't see it");
-        super::request(&db, "extension.trigger", json!({"trigger": "water"}), now).unwrap();
+        // Default triggers wait for the workout to end; only opt-in mid_workout triggers wake it.
+        super::request(&db, "extension.trigger", json!({"trigger": "vitamins"}), now).unwrap();
+        assert!(super::wake_batch(&db, now).unwrap().is_none(), "default trigger waits until workout ends");
+        assert!(types(&db).is_empty(), "default trigger stays out of mid-workout open issues");
+        super::request(&db, "extension.trigger", json!({"trigger": "water", "mid_workout": true}), now).unwrap();
         let batch = super::wake_batch(&db, now).unwrap().unwrap();
         assert_ne!(batch.id, frozen.id, "the frozen planning batch is retired");
         assert_eq!(batch.payload_json["events"].as_array().unwrap().len(), 1);
         assert_eq!(batch.payload_json["events"][0]["type"], "extension.trigger");
+        assert_eq!(batch.payload_json["events"][0]["payload"]["trigger"], "water");
         super::ack(&db, &batch.id, now).unwrap();
         super::ack(&db, batch.payload_json["events"][0]["id"].as_str().unwrap(), now).unwrap();
         // Abandoned past the stale mark, the workout no longer holds anything.
         let later = now + crate::domain::weekly::STALE_WORKOUT;
-        assert_eq!(super::open_issues(&db, later).unwrap()[0].r#type, "planning.attention");
+        assert!(super::open_issues(&db, later).unwrap().iter().any(|e| e.r#type == "planning.attention"));
         crate::domain::coach::discard_workout(&db, None, now, "discard").unwrap();
-        assert_eq!(types(&db), ["planning.attention"]);
+        assert_eq!(types(&db).len(), 2);
         let after = super::wake_batch(&db, now).unwrap().unwrap();
-        assert_eq!(after.payload_json["events"][0]["type"], "planning.attention");
+        assert_eq!(after.payload_json["events"].as_array().unwrap().len(), 2);
+    }
+
+    /// Midnight misses wait until morning before waking the agent or appearing in open_issues,
+    /// with morning clamped to 07:00–09:00 local.
+    #[test]
+    fn workout_missed_waits_until_morning() {
+        use serde_json::json;
+        let db = crate::db::test::db();
+        // Default profile: Europe/Berlin (UTC+1 in Nov), earliest_workout_start 07:00 → morning 07:00.
+        let midnight = crate::time::Ts::parse("2026-11-16T23:05:00Z", None).unwrap(); // 00:05 Berlin
+        let early = crate::time::Ts::parse("2026-11-17T05:59:00Z", None).unwrap(); // 06:59 Berlin
+        let seven = crate::time::Ts::parse("2026-11-17T06:00:00Z", None).unwrap(); // 07:00 Berlin
+        let eight_59 = crate::time::Ts::parse("2026-11-17T07:59:00Z", None).unwrap(); // 08:59 Berlin
+        let nine = crate::time::Ts::parse("2026-11-17T08:00:00Z", None).unwrap(); // 09:00 Berlin
+        super::request(&db, "workout.missed", json!({"session_id": "s1"}), midnight).unwrap();
+        assert!(super::wake_batch(&db, midnight).unwrap().is_none());
+        assert!(super::open_issues(&db, midnight).unwrap().is_empty());
+        assert!(super::wake_batch(&db, early).unwrap().is_none());
+        assert!(super::open_issues(&db, early).unwrap().is_empty());
+        // Early bird (05:30) still clamps up to 07:00.
+        crate::domain::profile::update_profile(&db, json!({"earliest_workout_start": "05:30"}).as_object().unwrap())
+            .unwrap();
+        assert!(super::wake_batch(&db, early).unwrap().is_none());
+        // Late riser (11:00) clamps down to 09:00.
+        crate::domain::profile::update_profile(&db, json!({"earliest_workout_start": "11:00"}).as_object().unwrap())
+            .unwrap();
+        assert!(super::wake_batch(&db, seven).unwrap().is_none());
+        assert!(super::wake_batch(&db, eight_59).unwrap().is_none());
+        assert!(super::open_issues(&db, eight_59).unwrap().is_empty());
+        let batch = super::wake_batch(&db, nine).unwrap().unwrap();
+        assert_eq!(batch.payload_json["events"][0]["type"], "workout.missed");
+        assert_eq!(super::open_issues(&db, nine).unwrap()[0].r#type, "workout.missed");
     }
 
     /// Every event type a query reads is written somewhere. Habit learning once read

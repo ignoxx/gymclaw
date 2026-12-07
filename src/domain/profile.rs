@@ -7,7 +7,7 @@ use serde_json::{Map, Value};
 
 use crate::db::Connection;
 use crate::db::Json;
-use crate::db::models::{UserProfile, WeightUnit};
+use crate::db::models::{SessionReminder, UserProfile, WeightUnit};
 use crate::error::{Error, Result};
 use crate::time::{Ts, zone};
 
@@ -40,6 +40,8 @@ pub struct Profile {
     pub gym_address: Option<String>,
     /// Preferred display/input unit (kg or lb); stored weights remain canonical kg.
     pub weight_unit: WeightUnit,
+    /// Built-in session reminders: `get_ready`, `leave`, `start`, `no_show`. Default: `["leave", "no_show"]`.
+    pub session_reminders: Vec<SessionReminder>,
 }
 
 impl Default for Profile {
@@ -62,6 +64,7 @@ impl Default for Profile {
             crowd_preference_weight: 1.0,
             gym_address: None,
             weight_unit: WeightUnit::Kg,
+            session_reminders: vec![SessionReminder::Leave, SessionReminder::NoShow],
         }
     }
 }
@@ -116,6 +119,13 @@ impl Profile {
         {
             return fail("Gym address must be 3–200 characters");
         }
+        let mut seen = Vec::with_capacity(self.session_reminders.len());
+        for r in &self.session_reminders {
+            if seen.contains(r) {
+                return fail("Duplicate session reminder");
+            }
+            seen.push(*r);
+        }
         Ok(())
     }
 
@@ -139,6 +149,7 @@ impl Profile {
             crowd_preference_weight: row.crowd_preference_weight,
             gym_address: row.gym_address.clone(),
             weight_unit: row.weight_unit,
+            session_reminders: row.session_reminders.0.clone(),
         })
     }
 
@@ -160,6 +171,7 @@ impl Profile {
         row.crowd_preference_weight = self.crowd_preference_weight;
         row.gym_address = self.gym_address.clone();
         row.weight_unit = self.weight_unit;
+        row.session_reminders = Json(self.session_reminders.clone());
     }
 }
 
@@ -189,6 +201,7 @@ pub fn get_profile(db: &Connection) -> Result<Profile> {
         crowd_preference_weight: 0.0,
         gym_address: None,
         weight_unit: WeightUnit::Kg,
+        session_reminders: Json(vec![]),
         ics_token: Some(crate::db::new_id().replace('-', "")),
         created_at: now,
         updated_at: now,

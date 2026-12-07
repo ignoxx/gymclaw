@@ -179,6 +179,9 @@ impl Scheduler {
         let r = recipient.clone();
         let recap = in_tx(&self.db_path, move |db| crate::domain::weekly::release_recap(db, &r, Ts::now(), false));
         note(&mut first_error, "recap", recap.await);
+        // Once the weekly briefing and recap have gone out, queue the separate Sunday memory audit.
+        let memory = in_tx(&self.db_path, |db| crate::domain::weekly::announce_memory_review(db, Ts::now()));
+        note(&mut first_error, "memory review", memory.await);
         if authority.crowd_polling_enabled
             && let Some(crowd_path) = self.crowd_config.clone()
         {

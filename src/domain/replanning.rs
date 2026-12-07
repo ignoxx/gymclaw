@@ -427,7 +427,7 @@ mod tests {
         let now = Ts::parse("2026-10-11T12:00:00+00:00", None).unwrap();
         let id = draft_week(&db, week, now, None, None, None, false, &[]).unwrap().created.remove(0);
         let first = PlannedSession::get(&db, &id).unwrap().unwrap();
-        let later = first.planned_end_at.mins(1);
+        let later = first.planned_start_at + SignedDuration::from_hours(24);
         crate::domain::weekly::mark_missed(&db, later).unwrap();
 
         let makeup = first.planned_start_at + SignedDuration::from_hours(48);

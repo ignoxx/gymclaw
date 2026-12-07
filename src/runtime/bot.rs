@@ -1344,6 +1344,37 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    #[tokio::test]
+    async fn silent_weekly_review_sends_only_the_pinned_recap() {
+        struct Silent;
+        #[async_trait::async_trait]
+        impl crate::agent::ChatModel for Silent {
+            async fn complete(&self, _: &str, _: &[Value], _: &[Value], _: bool) -> Result<crate::agent::ModelReply> {
+                Ok(crate::agent::ModelReply {
+                    message: json!({"content": null, "tool_calls": [{"id": "c1", "function": {"name": "reply", "arguments": "{}"}}]}),
+                    ..Default::default()
+                })
+            }
+        }
+        let (bot, db, dir, tg) = fixture(Arc::new(Silent));
+        enable_runtime(&db);
+        crate::domain::weekly::weekly_plan(&db, "fixture", Ts::now()).unwrap();
+        crate::domain::weekly::announce(&db, Ts::now()).unwrap();
+        bot.event_turn().await.unwrap();
+        let sent: Vec<String> = tg
+            .calls()
+            .into_iter()
+            .filter_map(|c| match c {
+                crate::telegram::coach::tests::Call::Send(text, _) => Some(text),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert!(sent[0].starts_with("📅"), "{sent:?}");
+        drop(db);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     /// Finishes setup mid-turn (as `onboarding_finish` would), then replies.
     struct Finisher(std::sync::OnceLock<std::path::PathBuf>);
 

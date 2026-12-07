@@ -144,9 +144,14 @@ pub fn snapshot(db: &Connection, now: Ts) -> Result<(String, Vec<String>)> {
         "weight unit not set yet".into()
     };
     if unanswered.is_none() {
+        let reminders = if profile.session_reminders.is_empty() {
+            "none".to_string()
+        } else {
+            profile.session_reminders.iter().map(|r| r.as_str()).collect::<Vec<_>>().join(", ")
+        };
         writeln!(
             out,
-            "Profile: {}–{} sessions/week (target {}), days {}, window {}–{}, {} min sessions, commute {}+{} min, prep {} min, {unit}.",
+            "Profile: {}–{} sessions/week (target {}), days {}, window {}–{}, {} min sessions, commute {}+{} min, prep {} min, reminders {reminders}, {unit}.",
             profile.weekly_min_sessions, profile.weekly_max_sessions, profile.weekly_target_sessions, days.join(" "),
             profile.earliest_workout_start.strftime("%H:%M"), profile.latest_workout_finish.strftime("%H:%M"), profile.preferred_workout_minutes,
             profile.commute_to_gym_minutes, profile.commute_home_minutes, profile.prep_minutes,

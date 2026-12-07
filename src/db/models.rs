@@ -31,6 +31,10 @@ sql_enum!(
     /// Owner display/input weight unit. Database and tool boundaries always store canonical kg.
     WeightUnit { Kg = "kg", Lb = "lb" }
 );
+sql_enum!(
+    /// Built-in session reminder kinds; stored on `user_profile.session_reminders`.
+    SessionReminder { GetReady = "get_ready", Leave = "leave", Start = "start", NoShow = "no_show" }
+);
 
 #[expect(clippy::derivable_impls, reason = "sql_enum! does not emit #[default]")]
 impl Default for WeightUnit {
@@ -100,6 +104,7 @@ table!(UserProfile = "user_profile" {
     crowd_preference_weight: f64,
     gym_address: Option<String>,
     weight_unit: WeightUnit,
+    session_reminders: Json<Vec<SessionReminder>>,
     ics_token: Option<String>,
     created_at: Ts,
     updated_at: Ts,

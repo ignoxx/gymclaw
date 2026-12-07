@@ -283,6 +283,9 @@ pub fn status(db: &Connection) -> Result<Value> {
             obj.remove("earliest_workout_start");
             obj.remove("latest_workout_finish");
         }
+        if profile.session_reminders == defaults.session_reminders {
+            obj.remove("session_reminders");
+        }
     }
     Ok(json!({
         "step": step, "ready": ready, "next_question": next, "how_to_save": how,

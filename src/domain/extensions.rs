@@ -61,7 +61,14 @@ pub enum Spec {
         when: When,
         /// What to check and when to message, e.g. "If agent_data has no creatine row today, ask whether they took it."
         instruction: String,
+        /// Fire even while a workout is running. Default false (waits until the workout finishes).
+        #[serde(default, skip_serializing_if = "is_false")]
+        mid_workout: bool,
     },
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
 }
 
 // Flat on the wire so its schema stays small; `slot` gives the typed form.
@@ -234,7 +241,10 @@ impl Spec {
     pub fn summary(&self) -> String {
         match self {
             Spec::Playbook { summary, .. } | Spec::Collection { summary } => summary.clone(),
-            Spec::Trigger { when, instruction } => format!("{}: {}", when.phrase(), short(instruction, 120)),
+            Spec::Trigger { when, instruction, mid_workout } => {
+                let tag = if *mid_workout { " (mid-workout)" } else { "" };
+                format!("{}{tag}: {}", when.phrase(), short(instruction, 120))
+            }
         }
     }
 
@@ -256,7 +266,7 @@ impl Spec {
                 steps.iter().try_for_each(|s| line(s, 300, "each step"))
             }
             Spec::Collection { summary } => line(summary, 160, "summary"),
-            Spec::Trigger { when, instruction } => {
+            Spec::Trigger { when, instruction, .. } => {
                 line(instruction, 500, "instruction")?;
                 when.slot().map(drop)
             }
@@ -518,7 +528,7 @@ pub fn fire_due(db: &Connection, now: Ts) -> Result<usize> {
     )?;
     let mut fired = 0;
     for trigger in Extension::select(db, "WHERE enabled AND kind = 'trigger' ORDER BY id", [])? {
-        let Spec::Trigger { when, instruction } = &*trigger.spec_json else { continue };
+        let Spec::Trigger { when, instruction, mid_workout } = &*trigger.spec_json else { continue };
         // (slot key, extra payload) of each slot that is due now.
         let mut due: Vec<(String, Value)> = vec![];
         // A slot that passed before the latest save (a time moved earlier, switched back on) waits for next time.
@@ -600,6 +610,9 @@ pub fn fire_due(db: &Connection, now: Ts) -> Result<usize> {
                 continue;
             }
             let mut payload = json!({"trigger_id": trigger.id(), "trigger": trigger.name, "instruction": instruction});
+            if *mid_workout {
+                payload["mid_workout"] = json!(true);
+            }
             if let (Some(p), Value::Object(extra)) = (payload.as_object_mut(), extra) {
                 p.extend(extra);
             }
@@ -821,7 +834,11 @@ mod tests {
     fn versions_roll_back_and_the_owner_switch_holds() {
         let db = crate::db::test::db();
         let now = at("2026-11-15T09:00:00Z");
-        let spec = |instruction: &str| Spec::Trigger { when: When::daily("07:00"), instruction: instruction.into() };
+        let spec = |instruction: &str| Spec::Trigger {
+            when: When::daily("07:00"),
+            instruction: instruction.into(),
+            mid_workout: false,
+        };
         let first = save(&db, "weigh-in", spec("Ask for today's weight"), Author::Agent, now).unwrap();
         let id = first.id.unwrap();
         save(&db, "weigh-in", spec("Ask for today's weight"), Author::Agent, now).unwrap();
@@ -859,12 +876,14 @@ mod tests {
         let after = Spec::Trigger {
             when: When::event(Repeat::WorkoutFinished, 0, None),
             instruction: "Ask how the shoulder felt".into(),
+            mid_workout: false,
         };
         save(&db, "shoulder", after, Author::Agent, now).unwrap();
         // "An hour after my workout" (2026-11-18): the same workout wakes the delayed trigger at +60 min.
         let later = Spec::Trigger {
             when: When::event(Repeat::WorkoutFinished, 60, None),
             instruction: "Vitamins and creatine".into(),
+            mid_workout: false,
         };
         save(&db, "vitamins", later, Author::Agent, now).unwrap();
         db.execute(
@@ -879,12 +898,21 @@ mod tests {
         assert_eq!(fire_due(&db, now.mins(116)).unwrap(), 1);
         assert_eq!(fire_due(&db, now.mins(118)).unwrap(), 0);
         assert_eq!(wakes(&db)[1]["payload"]["trigger"], "vitamins");
+        assert!(wakes(&db)[1]["payload"].get("mid_workout").is_none());
+        // Opt-in mid_workout trigger tags both its prompt summary and fired event payload.
+        let water = Spec::Trigger { when: When::daily("11:00"), instruction: "Drink water".into(), mid_workout: true };
+        save(&db, "water", water, Author::Agent, now).unwrap();
+        assert!(prompt(&db).unwrap().unwrap().contains("water: daily 11:00 (mid-workout): Drink water"));
+        assert_eq!(fire_due(&db, at("2026-11-15T10:00:30Z")).unwrap(), 1);
+        let water_wake = wakes(&db).into_iter().find(|e| e["payload"]["trigger"] == "water").unwrap();
+        assert_eq!(water_wake["payload"]["mid_workout"], true);
 
         for i in 0..DAILY_FIRES {
-            let spec = Spec::Trigger { when: When::daily("12:00"), instruction: format!("check {i}") };
+            let spec =
+                Spec::Trigger { when: When::daily("12:00"), instruction: format!("check {i}"), mid_workout: false };
             save(&db, &format!("t{i}"), spec, Author::Agent, now).unwrap();
         }
-        assert_eq!(fire_due(&db, at("2026-11-15T11:00:00Z")).unwrap() as i64, DAILY_FIRES - 2);
+        assert_eq!(fire_due(&db, at("2026-11-15T11:00:00Z")).unwrap() as i64, DAILY_FIRES - 3);
         assert_eq!(wakes(&db).len() as i64, DAILY_FIRES);
     }
 
@@ -897,6 +925,7 @@ mod tests {
         let chalk = |date: &str| Spec::Trigger {
             when: When::once(date, "09:00"),
             instruction: "Remind them to buy chalk".into(),
+            mid_workout: false,
         };
         assert_eq!(
             save(&db, "chalk", chalk("2026-11-15"), Author::Agent, now).unwrap_err().code(),
@@ -924,6 +953,7 @@ mod tests {
         let belt = |workout: &str| Spec::Trigger {
             when: When::event(Repeat::Session, -60, Some(workout)),
             instruction: "Remind them to bring the belt".into(),
+            mid_workout: false,
         };
         assert_eq!(save(&db, "belt", belt("legs"), Author::Agent, now).unwrap_err().code(), "INVALID_EXTENSION");
         save(&db, "belt", belt("short"), Author::Agent, now).unwrap();
@@ -950,6 +980,7 @@ mod tests {
         let nudge = Spec::Trigger {
             when: When::event(Repeat::Session, 15, None),
             instruction: "If the workout hasn't started, nudge".into(),
+            mid_workout: false,
         };
         save(&db, "late", nudge, Author::Agent, at("2026-11-16T12:00:00Z")).unwrap();
         assert_eq!(fire_due(&db, at("2026-11-16T13:10:00Z")).unwrap(), 0);
@@ -1014,7 +1045,7 @@ mod tests {
 
     #[test]
     fn trigger_times_must_be_local_clock_times() {
-        let bad = Spec::Trigger { when: When::daily("9am"), instruction: "x".into() };
+        let bad = Spec::Trigger { when: When::daily("9am"), instruction: "x".into(), mid_workout: false };
         assert_eq!(
             save(&crate::db::test::db(), "x", bad, Author::Agent, Ts::now()).unwrap_err().code(),
             "INVALID_EXTENSION"

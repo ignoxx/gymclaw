@@ -1,8 +1,9 @@
 //! Durable session reminders. The runtime scheduler fires them.
 use serde_json::json;
 
-use crate::db::models::{JobKind, JobStatus, NotificationJob, PlannedSession, SessionStatus};
+use crate::db::models::{JobKind, JobStatus, NotificationJob, PlannedSession, SessionReminder, SessionStatus};
 use crate::db::{Connection, Json, new_id};
+use crate::domain::profile::get_profile;
 use crate::error::Result;
 use crate::time::Ts;
 
@@ -20,7 +21,7 @@ pub fn cancel_session_jobs(db: &Connection, session_id: &str, now: Ts) -> Result
     Ok(())
 }
 
-/// Get-ready, leave and start reminders for a committed session, once per revision.
+/// Enabled session reminders (from `profile.session_reminders`) for a committed session, once per revision.
 pub fn schedule_session_jobs(db: &Connection, session: &PlannedSession, now: Ts) -> Result<()> {
     if session.status != SessionStatus::Committed {
         return Ok(());
@@ -28,26 +29,35 @@ pub fn schedule_session_jobs(db: &Connection, session: &PlannedSession, now: Ts)
     if crate::domain::availability::session_blocked(db, session)? {
         return cancel_session_jobs(db, &session.id, now);
     }
+    let reminders = get_profile(db)?.session_reminders;
+    let all = [
+        (SessionReminder::GetReady, JobKind::GetReady, session.prep_start_at, "Gym soon. Start getting ready now."),
+        (SessionReminder::Leave, JobKind::Leave, session.leave_home_at, "Leave now. Gym session starts soon."),
+        (
+            SessionReminder::Start,
+            JobKind::SessionStart,
+            session.planned_start_at,
+            "Gym session begins. Tap Start when you're there.",
+        ),
+    ];
+    let desired: Vec<_> = all.into_iter().filter(|(r, _, _, _)| reminders.contains(r)).collect();
     let revision = json!(session.source_revision);
-    // Reminders of an older revision would be dropped as stale when due; cancel them now so pending jobs stay truthful.
+    // Cancel pending jobs from an older revision or for a reminder kind the owner turned off.
     for mut old in NotificationJob::select(
         db,
         "WHERE planned_session_id = ?1 AND status = 'PENDING' ORDER BY rowid",
         [&session.id],
     )? {
-        if old.payload_json.get("revision") != Some(&revision) {
+        let kept = old.payload_json.get("revision") == Some(&revision)
+            && desired.iter().any(|(_, kind, due, _)| old.kind == *kind && old.due_at == *due);
+        if !kept {
             old.status = JobStatus::Cancelled;
             old.handled_at = Some(now);
             old.update(db)?;
         }
     }
     let existing = NotificationJob::select(db, "WHERE planned_session_id = ?1", [&session.id])?;
-    let desired = [
-        (JobKind::GetReady, session.prep_start_at, "Gym soon. Start getting ready now."),
-        (JobKind::Leave, session.leave_home_at, "Leave now. Gym session starts soon."),
-        (JobKind::SessionStart, session.planned_start_at, "Gym session begins. Tap Start when you're there."),
-    ];
-    for (kind, due, message) in desired {
+    for (_, kind, due, message) in desired {
         if due <= now {
             continue;
         }

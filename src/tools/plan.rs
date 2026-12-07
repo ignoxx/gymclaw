@@ -220,10 +220,11 @@ pub struct ProfileUpdate {
 
 impl Tool for ProfileUpdate {
     const NAME: &'static str = "profile_update";
-    const DESCRIPTION: &'static str = "Change profile fields (validated as a whole). Existing sessions stay saved; `warnings` lists conflicts for you to resolve with session_update.";
+    const DESCRIPTION: &'static str = "Change profile fields (validated as a whole). `session_reminders` takes any subset of [\"get_ready\", \"leave\", \"start\", \"no_show\"]. Existing sessions stay saved; `warnings` lists conflicts for you to resolve with session_update.";
 
     fn run(self, cx: &mut Ctx) -> Result<Value> {
         let mut data = serde_json::to_value(update_profile(cx.db, &self.changes)?)?;
+        replanning::commit_upcoming(cx.db, cx.now)?;
         let weeks = availability::affected_weeks(cx.db, cx.now)?;
         data["warnings"] = json!(replanning::inspect_weeks(cx.db, &weeks, cx.now)?);
         Ok(data)
