@@ -32,6 +32,8 @@ jobs:
       - run: cargo fmt --check
       # Every shell script: deploy, the egress proxy, the hooks and the bash scripts in scripts/.
       - run: shellcheck -S warning deploy/*.sh deploy/egress/*.sh .githooks/* $(grep -lx '#!/usr/bin/env bash' scripts/*)
+      - name: Check web UI JavaScript
+        run: node --check web/app.js && node --check web/sw.js
 
   clippy:
     runs-on: ubuntu-24.04
