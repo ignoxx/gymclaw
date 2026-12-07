@@ -356,4 +356,72 @@ mod tests {
             assert!(parse_set(bad, Some(40.0), false, WeightUnit::Kg).is_err(), "should error: {bad:?}");
         }
     }
+
+    mod prop_tests {
+        use proptest::prelude::*;
+
+        use super::*;
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(128))]
+
+            #[test]
+            fn never_panics_on_arbitrary_unicode(
+                s in "\\PC{0,64}",
+                bw in any::<bool>(),
+                lb in any::<bool>(),
+            ) {
+                let unit = if lb { WeightUnit::Lb } else { WeightUnit::Kg };
+                let _ = looks_like_set(&s);
+                if let Ok(parsed) = parse_set(&s, Some(60.0), bw, unit) {
+                    prop_assert!(parsed.weight.is_finite() && parsed.weight >= 0.0);
+                    prop_assert!(parsed.reps >= 0);
+                }
+                for m in [Measure::Reps, Measure::Time, Measure::Distance] {
+                    if let Some(block) = parse_block(&s, m) {
+                        prop_assert!(block.seconds.is_some() || block.meters.is_some());
+                    }
+                }
+            }
+
+            #[test]
+            fn explicit_kg_pairs_round_trip(
+                reps in 1i64..=30,
+                weight_half in 1u32..=400,
+                sep in prop_oneof![Just("x"), Just(" x "), Just("×"), Just("*")],
+                weight_first in any::<bool>(),
+            ) {
+                let weight = f64::from(weight_half) * 0.5;
+                let text = if weight_first {
+                    format!("{weight}kg{sep}{reps}")
+                } else {
+                    format!("{reps}{sep}{weight}kg")
+                };
+                prop_assert!(looks_like_set(&text));
+                let parsed = parse_set(&text, None, false, WeightUnit::Kg).unwrap();
+                prop_assert!(parsed.validate().is_ok());
+                prop_assert_eq!(parsed.reps, reps);
+                prop_assert!((parsed.weight - weight).abs() < 1e-6);
+            }
+
+            #[test]
+            fn bodyweight_phrases_always_log_zero_kg(
+                reps in 1i64..=50,
+                phrase in prop_oneof![
+                    Just("bw"),
+                    Just("bodyweight"),
+                    Just("body weight"),
+                    Just("(no weight)"),
+                    Just("no weight"),
+                    Just("unweighted"),
+                ],
+            ) {
+                let text = format!("{reps} {phrase}");
+                prop_assert!(looks_like_set(&text));
+                let parsed = parse_set(&text, Some(80.0), false, WeightUnit::Kg).unwrap();
+                prop_assert!(parsed.validate().is_ok());
+                prop_assert_eq!(parsed, SetInput::reps(0.0, reps, SetType::Working));
+            }
+        }
+    }
 }

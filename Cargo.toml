@@ -37,6 +37,7 @@ default = ["heic"]
 heic = ["dep:libheif-rs"]
 
 [dev-dependencies]
+proptest = "1"
 tokio = { version = "1.53.2", features = ["test-util"] }
 
 [lints.clippy]
