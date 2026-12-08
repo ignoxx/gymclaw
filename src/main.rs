@@ -73,20 +73,6 @@ enum Command {
         #[arg(long, env = "GYMCLAW_TURN_LOG_DIR")]
         turns: PathBuf,
     },
-    /// Index every past agent turn with outcome labels, as JSONL: exact captures by reference, older
-    /// turns rebuilt from the turn log, chat and mutations (`source: backfill` + fidelity). Read-only;
-    /// run it on copies (docs/turns.md).
-    Backfill {
-        #[arg(long, env = "GYMCLAW_DB")]
-        db: PathBuf,
-        #[arg(long, env = "GYMCLAW_TURN_LOG_DIR")]
-        turns: PathBuf,
-        #[arg(long)]
-        out: PathBuf,
-        /// A clone of this repo: each backfilled turn gets the commit that served it (merge time).
-        #[arg(long)]
-        git: Option<PathBuf>,
-    },
     /// Run the built-in agent eval suite against a live model on isolated temp DBs.
     Eval {
         #[arg(long, env = "OPENROUTER_API_KEY", hide_env_values = true)]
@@ -335,14 +321,6 @@ async fn main() -> ExitCode {
             let undone = gymclaw::agent::turnlog::rewind(&mut db::open(&db)?, &events, &run)?;
             Ok(Some(json!({"ok": true, "run": run, "tool_calls_undone": undone})))
         }),
-        Command::Backfill { db, turns, out, git } => (|| {
-            use gymclaw::agent::{backfill, turnlog};
-            let releases = git.as_deref().map(backfill::releases).transpose()?.unwrap_or_default();
-            let records = backfill::build(&db::open_readonly(&db)?, &turnlog::read(&turns)?, &releases)?;
-            backfill::write(&out, &records)?;
-            let count = |source: &str| records.iter().filter(|r| r["source"] == source).count();
-            Ok(Some(json!({"ok": true, "out": out, "captured": count("capture"), "backfilled": count("backfill")})))
-        })(),
         Command::Eval { key, model, provider, filter } => {
             let (model, provider) = (model.unwrap_or_else(config::model), provider.or_else(config::provider));
             let client: Result<Arc<dyn ChatModel>> =
