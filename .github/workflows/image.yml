@@ -1,9 +1,9 @@
 name: Image
 
-# Builds deploy/Dockerfile once Tests pass on a push to main, pushes it to GHCR, then tells Coolify
-# to deploy. The prod host only pulls the image, so it never compiles Rust. Setup: deploy/README.md
-# ("Coolify"). workflow_run can't filter by path, so a docs-only push redeploys too (cached, cheap);
-# skipping it by diff could drop a code push whose Tests run a later push cancelled.
+# Builds deploy/Dockerfile once Tests pass on a push to main and pushes it to GHCR, so self-hosted
+# installs can pull the image without compiling Rust. workflow_run can't filter by path, so a
+# docs-only push rebuilds too (cached, cheap); skipping it by diff could drop a code push whose
+# Tests run a later push cancelled.
 on:
   workflow_run:
     workflows: [Tests]
@@ -54,11 +54,3 @@ jobs:
           # mode=max keeps the cargo-chef dependency layer, so source-only pushes skip compiling deps.
           cache-from: type=gha
           cache-to: type=gha,mode=max
-      # COOLIFY_DEPLOY_WEBHOOK: the app's deploy webhook URL; COOLIFY_TOKEN: an API token with deploy rights.
-      - name: Deploy on Coolify
-        env:
-          WEBHOOK: ${{ secrets.COOLIFY_DEPLOY_WEBHOOK }}
-          TOKEN: ${{ secrets.COOLIFY_TOKEN }}
-        run: |
-          if [ -z "$WEBHOOK" ]; then echo "COOLIFY_DEPLOY_WEBHOOK not set, skipping deploy"; exit 0; fi
-          curl -fsS -X POST -H "Authorization: Bearer $TOKEN" "$WEBHOOK"

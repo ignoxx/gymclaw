@@ -7,7 +7,7 @@ One Rust binary: Telegram bot, agent loop, scheduler and training domain over on
   Self-hosting, local runs and every env var: `docs/self-hosting.md`.
 - **New migration**: `src/db/migrations/<NNN>_<name>.sql` + `MIGRATIONS` in `src/db/mod.rs`;
   `cargo test schema_snapshot` regenerates `src/db/schema.sql` (fresh DBs are created from it).
-- **Diagnosing a prod turn**: `docs/turns.md`.
+- **Turn logs & replay**: `docs/turns.md`.
 - The bot's system prompt is built in `src/agent/context.rs`; its tools are in `src/tools/`. Before
   proposing a fix to the bot's behaviour, read `CODING_STANDARDS.md` ("The agent is the brain",
   "Owner complaints get the general capability").

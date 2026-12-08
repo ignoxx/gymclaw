@@ -1,7 +1,7 @@
 //! Runtime settings from the environment. The only module that reads env vars (clippy
-//! `disallowed_methods`). In production a variable reaches the bot only if the `gymclaw` service's
-//! `environment` in docker-compose.yaml passes it. Unset and empty are the same. Every variable is
-//! listed in docs/self-hosting.md; keep that table in step.
+//! `disallowed_methods`). In Docker Compose a variable reaches the bot only if the `gymclaw`
+//! service's `environment` in docker-compose.yaml passes it. Unset and empty are the same. Every
+//! variable is listed in docs/self-hosting.md; keep that table in step.
 use std::path::PathBuf;
 
 #[derive(Clone)]

@@ -1,6 +1,6 @@
 name: Tests
 
-# Feature branches run once, via their PR. main runs again after a merge; a pass deploys (image.yml).
+# Feature branches run once, via their PR. main runs again after a merge; a pass publishes the image (image.yml).
 on:
   push:
     branches: [main]
