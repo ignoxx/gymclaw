@@ -85,17 +85,63 @@ mod architecture_tests {
     #[test]
     fn subprocesses_are_restricted_to_allowed_modules() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let allowed = ["providers/crowd.rs", "lib.rs"];
+        for rel in allowed {
+            assert!(root.join(rel).exists(), "stale subprocess allowlist entry: {rel}");
+        }
         let mut files = Vec::new();
         collect_rs(&root, &mut files);
 
         for path in files {
             let rel = path.strip_prefix(&root).unwrap().to_string_lossy();
-            if rel == "providers/crowd.rs" || rel == "lib.rs" || rel == "agent/backfill.rs" {
+            if allowed.iter().any(|a| *a == rel) {
                 continue;
             }
             let body = fs::read_to_string(&path).unwrap();
             let prod = prod_part(&body);
             assert!(!prod.contains("Command::new"), "{rel} spawns a subprocess outside allowed providers");
+        }
+    }
+
+    #[test]
+    fn tools_never_import_telegram() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tools");
+        let mut files = Vec::new();
+        collect_rs(&root, &mut files);
+        assert!(!files.is_empty());
+
+        for path in files {
+            let body = fs::read_to_string(&path).unwrap();
+            let prod = prod_part(&body);
+            assert!(
+                !prod.contains("crate::telegram"),
+                "{} imports crate::telegram; tools push Effect::Coach or write to the outbox instead",
+                path.display()
+            );
+        }
+    }
+
+    #[test]
+    fn no_integration_tests_dir() {
+        let tests_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");
+        assert!(!tests_dir.exists(), "tests live inline in #[cfg(test)] modules; do not create a tests/ dir");
+    }
+
+    #[test]
+    fn every_module_has_doc_header() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut files = Vec::new();
+        collect_rs(&root, &mut files);
+        assert!(!files.is_empty());
+
+        for path in files {
+            let body = fs::read_to_string(&path).unwrap();
+            let first = body.lines().next().unwrap_or("");
+            assert!(
+                first.starts_with("//!"),
+                "{} must open with a `//!` module summary",
+                path.strip_prefix(&root).unwrap().display()
+            );
         }
     }
 }

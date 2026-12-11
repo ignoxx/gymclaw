@@ -457,4 +457,49 @@ mod tests {
         assert!(call(&mut cx, "crowd", serde_json::json!({"action": "status"})).is_ok());
         assert!(call(&mut cx, "personal_calendar", serde_json::json!({"action": "status"})).is_ok());
     }
+
+    #[test]
+    fn tool_schemas_enforce_boundary_invariants() {
+        fn has_property(schema: &Value, key: &str) -> bool {
+            if schema.get("properties").and_then(Value::as_object).is_some_and(|p| p.contains_key(key)) {
+                return true;
+            }
+            match schema {
+                Value::Object(map) => map.values().any(|v| has_property(v, key)),
+                Value::Array(arr) => arr.iter().any(|v| has_property(v, key)),
+                _ => false,
+            }
+        }
+        for tool in all() {
+            let schema = (tool.schema)();
+            assert!(
+                !has_property(&schema, "request_id"),
+                "tool `{}` exposes request_id in its schema; request IDs are runtime-derived, never model-supplied",
+                tool.name
+            );
+            assert!(
+                !tool.name.contains("sql") || tool.name == "sql_query",
+                "unexpected SQL tool `{}`; only read-only sql_query is permitted",
+                tool.name
+            );
+        }
+        let db = crate::db::test::db();
+        let dir = std::env::temp_dir();
+        let mut cx = Ctx::test(&db, Ts::now(), "t-ro", &dir);
+        for stmt in [
+            "INSERT INTO agent_note (kind, text, created_at, updated_at) VALUES ('owner','hi','2026-01-01T00:00:00','2026-01-01T00:00:00')",
+            "UPDATE user_profile SET timezone = 'UTC'",
+            "DELETE FROM user_profile",
+            "DROP TABLE user_profile",
+        ] {
+            let err = call(&mut cx, "sql_query", serde_json::json!({ "sql": stmt })).unwrap_err();
+            assert!(
+                matches!(err.code(), "NOT_READ_ONLY" | "INVALID_SQL"),
+                "sql_query must reject write `{stmt}`, got {}",
+                err.code()
+            );
+        }
+        let notes: i64 = db.query_row("SELECT count(*) FROM agent_note", [], |r| r.get(0)).unwrap();
+        assert_eq!(notes, 0, "sql_query write attempt must not mutate DB");
+    }
 }
