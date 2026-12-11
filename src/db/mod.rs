@@ -378,6 +378,31 @@ mod tests {
     }
 
     #[test]
+    fn every_migration_file_is_registered() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut files: Vec<String> = std::fs::read_dir(root.join("src/db/migrations"))
+            .unwrap()
+            .filter_map(|e| {
+                let name = e.unwrap().file_name().to_string_lossy().into_owned();
+                name.ends_with(".sql").then_some(name)
+            })
+            .collect();
+        files.sort();
+        assert_eq!(
+            files.len(),
+            MIGRATIONS.len(),
+            "src/db/migrations/*.sql count ({}) != MIGRATIONS.len() ({})",
+            files.len(),
+            MIGRATIONS.len()
+        );
+        let mod_src = std::fs::read_to_string(root.join("src/db/mod.rs")).unwrap();
+        for file in &files {
+            let needle = format!("include_str!(\"migrations/{file}\")");
+            assert!(mod_src.contains(&needle), "migration {file} is not registered in MIGRATIONS");
+        }
+    }
+
+    #[test]
     fn hot_queries_use_partial_and_fk_indexes() {
         let db = test::db();
         let plan = |sql: &str| -> String {

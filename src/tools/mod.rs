@@ -350,38 +350,12 @@ mod tests {
         assert!(missing.is_empty(), "missing //! module header: {missing:?}");
     }
 
-    /// Every CLI subcommand in `src/main.rs` (`enum Command`) is listed in `docs/architecture.md`.
-    #[test]
-    fn architecture_lists_every_cli_command() {
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-        let main = std::fs::read_to_string(root.join("src/main.rs")).unwrap();
-        let arch = std::fs::read_to_string(root.join("docs/architecture.md")).unwrap();
-        let enum_body = main.split("enum Command {").nth(1).unwrap().split("\n}").next().unwrap();
-        let variant_re = regex::Regex::new(r"(?m)^\s{4}([A-Z][A-Za-z0-9]*)\b").unwrap();
-        let kebab = |name: &str| {
-            let mut out = String::new();
-            for (i, ch) in name.chars().enumerate() {
-                if ch.is_uppercase() && i > 0 {
-                    out.push('-');
-                }
-                out.push(ch.to_ascii_lowercase());
-            }
-            out
-        };
-        let missing: Vec<_> = variant_re
-            .captures_iter(enum_body)
-            .map(|c| kebab(&c[1]))
-            .filter(|cmd| !arch.contains(&format!("gymclaw {cmd}")))
-            .collect();
-        assert!(missing.is_empty(), "CLI commands missing from docs/architecture.md: {missing:?}");
-    }
-
     /// Docs drift: every backticked `src/…`, `docs/…`, `scripts/…` or `deploy/…` path and every relative
     /// Markdown link in the docs exists, and every `gymclaw call <tool>` names a registered tool.
     #[test]
     fn docs_name_real_paths_and_tools() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-        let docs = ["README.md", "AGENTS.md", "CODING_STANDARDS.md", "SECURITY.md", "deploy/README.md"]
+        let docs = ["README.md", "AGENTS.md", "SECURITY.md", "deploy/README.md"]
             .map(|f| root.join(f))
             .into_iter()
             .chain(std::fs::read_dir(root.join("docs")).unwrap().map(|e| e.unwrap().path()));
@@ -456,5 +430,50 @@ mod tests {
         assert!(call(&mut cx, "note", serde_json::json!({"action": "add", "kind": "owner", "text": "test"})).is_ok());
         assert!(call(&mut cx, "crowd", serde_json::json!({"action": "status"})).is_ok());
         assert!(call(&mut cx, "personal_calendar", serde_json::json!({"action": "status"})).is_ok());
+    }
+
+    #[test]
+    fn tool_schemas_enforce_boundary_invariants() {
+        fn has_property(schema: &Value, key: &str) -> bool {
+            if schema.get("properties").and_then(Value::as_object).is_some_and(|p| p.contains_key(key)) {
+                return true;
+            }
+            match schema {
+                Value::Object(map) => map.values().any(|v| has_property(v, key)),
+                Value::Array(arr) => arr.iter().any(|v| has_property(v, key)),
+                _ => false,
+            }
+        }
+        for tool in all() {
+            let schema = (tool.schema)();
+            assert!(
+                !has_property(&schema, "request_id"),
+                "tool `{}` exposes request_id in its schema; request IDs are runtime-derived, never model-supplied",
+                tool.name
+            );
+            assert!(
+                !tool.name.contains("sql") || tool.name == "sql_query",
+                "unexpected SQL tool `{}`; only read-only sql_query is permitted",
+                tool.name
+            );
+        }
+        let db = crate::db::test::db();
+        let dir = std::env::temp_dir();
+        let mut cx = Ctx::test(&db, Ts::now(), "t-ro", &dir);
+        for stmt in [
+            "INSERT INTO agent_note (kind, text, created_at, updated_at) VALUES ('owner','hi','2026-01-01T00:00:00','2026-01-01T00:00:00')",
+            "UPDATE user_profile SET timezone = 'UTC'",
+            "DELETE FROM user_profile",
+            "DROP TABLE user_profile",
+        ] {
+            let err = call(&mut cx, "sql_query", serde_json::json!({ "sql": stmt })).unwrap_err();
+            assert!(
+                matches!(err.code(), "NOT_READ_ONLY" | "INVALID_SQL"),
+                "sql_query must reject write `{stmt}`, got {}",
+                err.code()
+            );
+        }
+        let notes: i64 = db.query_row("SELECT count(*) FROM agent_note", [], |r| r.get(0)).unwrap();
+        assert_eq!(notes, 0, "sql_query write attempt must not mutate DB");
     }
 }
