@@ -27,7 +27,7 @@ An AI gym coach that adapts to you.
 
 ## How it works
 
-One Rust binary over one SQLite file ([architecture](docs/architecture.md)). An LLM agent (via
+One Rust binary over one SQLite file. An LLM agent (via
 OpenRouter) handles the conversation and the decisions, using typed tools that own all state and
 validate every action. A model-free coach handles taps and sets during a workout, and an in-process
 scheduler runs the calendar feed refresh, crowd polling, reminders and the Sunday plan.

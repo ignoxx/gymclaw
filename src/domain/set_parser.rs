@@ -433,4 +433,12 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn bare_decimal_comma_is_never_treated_as_a_set() {
+        for raw in ["12,5", "80,5", "10,5"] {
+            assert!(!looks_like_set(raw), "{raw:?} must not route to the coach");
+            assert!(parse_set(raw, None, true, WeightUnit::Kg).is_err(), "{raw:?} must not parse as a set");
+        }
+    }
 }

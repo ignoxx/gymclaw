@@ -44,7 +44,7 @@ Every setting is an environment variable; this table is the full list, and `.env
 | `GYMCLAW_IMAGE_TAG` | no | Docker: image tag to run. Default `main`; a commit sha rolls back. |
 | `GYMCLAW_DATA_DIR`, `GYMCLAW_DB` | no | Data directory (default `data`) and DB (default `<data dir>/gymclaw.db`). |
 | `GYMCLAW_ASSETS_DIR`, `GYMCLAW_CROWD_CONFIG` | no | Exercise pictures (default `assets/workout-guide`) and [crowd source](crowd.md) (default `data/crowd-config.json`). |
-| `GYMCLAW_TURN_LOG_DIR` | no | Where full agent turns are logged ([turns.md](turns.md)); unset logs none. The image sets `data/turns`. |
+| `GYMCLAW_TURN_LOG_DIR` | no | Where full agent turns are logged (`src/agent/turnlog.rs`); unset logs none. The image sets `data/turns`. |
 | `GYMCLAW_BACKUP_KEEP` | no | How many archives `backup.sh` keeps; set it on the command (`GYMCLAW_BACKUP_KEEP=30 backup.sh`). Default 14. |
 | `GYMCLAW_ALLOW_DIRECT_EGRESS` | no | `1` lets the container start with direct internet access (`docker run` only; compose never passes it). Local testing only. |
 
