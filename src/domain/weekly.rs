@@ -488,6 +488,7 @@ pub fn announce_memory_review(db: &Connection, now: Ts) -> Result<Option<String>
     let next_week: Date = week.parse()?;
     let previous = next_week.checked_sub(days(7))?;
     let recent = recent_sessions(db, previous.checked_sub(days(7 * (REVIEW_WEEKS - 1)))?, next_week, &tz)?;
+    let owner_msgs = recent_owner_messages(db, previous.checked_sub(days(7))?, next_week, &tz)?;
     let gaps: Vec<Value> = crate::domain::extensions::CapabilityGap::select(db, "ORDER BY id", [])?
         .into_iter()
         .map(|g| json!({"id": g.id, "at": g.at, "asked": g.asked, "why": g.why}))
@@ -497,6 +498,9 @@ pub fn announce_memory_review(db: &Connection, now: Ts) -> Result<Option<String>
         "recent_sessions": recent,
         "instruction": MEMORY_REVIEW,
     });
+    if !owner_msgs.is_empty() {
+        payload["recent_owner_messages"] = json!(owner_msgs);
+    }
     if !gaps.is_empty() {
         payload["capability_gaps"] = json!(gaps);
     }
@@ -522,6 +526,32 @@ const MEMORY_REVIEW: &str = "Weekly memory consolidation (separate from next wee
 
 /// Weeks of sessions the Sunday review looks back on.
 const REVIEW_WEEKS: i64 = 4;
+
+/// Substantive owner messages (and 👎 reactions) from `from..until`, formatted concisely for weekly
+/// memory synthesis so `planning.memory_review` sees real preferences, complaints, and plan changes.
+fn recent_owner_messages(db: &Connection, from: Date, until: Date, tz: &TimeZone) -> Result<Vec<String>> {
+    let rows = crate::db::models::ChatMessage::select(
+        db,
+        "WHERE role = 'owner' AND coalesce(meta_json ->> 'kind', '') NOT IN ('set', 'button') ORDER BY id DESC LIMIT 80",
+        [],
+    )?;
+    let mut lines: Vec<String> = rows
+        .into_iter()
+        .filter(|m| (from..until).contains(&m.at.local(tz).date()))
+        .take(40)
+        .map(|m| {
+            let text = m.text.replace('\n', " ");
+            let clipped = if text.chars().count() > 240 {
+                format!("{}…", text.chars().take(240).collect::<String>())
+            } else {
+                text
+            };
+            format!("{}: {}", m.at.local(tz).strftime("%a %b %-d %H:%M"), clipped)
+        })
+        .collect();
+    lines.reverse();
+    Ok(lines)
+}
 
 /// Sessions from `from` until `until` for the agent's weekly review, one line each in local time:
 /// "Mon Nov 30 12:45 legs COMPLETED, started 13:47". Cancelled slots were moved or dropped, so they're left out.
@@ -1410,5 +1440,45 @@ mod tests {
         assert_eq!(prune_agent_buttons(&db, now).unwrap(), 1);
         assert!(crate::db::models::AgentButton::get(&db, "old1").unwrap().is_none());
         assert!(crate::db::models::AgentButton::get(&db, "new1").unwrap().is_some());
+    }
+
+    #[test]
+    fn memory_review_includes_recent_owner_messages_and_excludes_sets() {
+        let db = db();
+        let now = ts("2026-12-20T22:10:00Z");
+        let mut briefing =
+            emit(&db, "planning.weekly_briefing", now.mins(-5), json!({"week_start": "2026-12-21"})).unwrap();
+        briefing.handled_at = Some(now.mins(-4));
+        briefing.update(&db).unwrap();
+        emit(&db, "planning.weekly_recap", now.mins(-3), json!({"week_start": "2026-12-21"})).unwrap();
+        // Real owner message & reaction should show; set logs and button taps should stay out.
+        crate::db::models::ChatMessage::new(
+            ts("2026-12-17T12:00:00Z"),
+            crate::db::models::ChatRole::Owner,
+            "I want 2 cardio and 2 lifting per week".into(),
+            Some(1),
+            json!({}),
+        )
+        .insert(&db)
+        .unwrap();
+        crate::db::models::ChatMessage::new(
+            ts("2026-12-17T12:05:00Z"),
+            crate::db::models::ChatRole::Owner,
+            "8x80".into(),
+            Some(2),
+            json!({"kind": "set"}),
+        )
+        .insert(&db)
+        .unwrap();
+        let id = announce_memory_review(&db, now).unwrap().expect("memory review emitted");
+        let ev = AgentEvent::get(&db, &id).unwrap().unwrap();
+        let msgs: Vec<&str> = ev.payload_json["recent_owner_messages"]
+            .as_array()
+            .expect("recent_owner_messages present")
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert_eq!(msgs.len(), 1);
+        assert!(msgs[0].contains("2 cardio and 2 lifting"));
     }
 }

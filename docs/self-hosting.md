@@ -39,6 +39,7 @@ Every setting is an environment variable; this table is the full list, and `.env
 | `GYMCLAW_PROVIDER` | no | OpenRouter provider tried first (e.g. `inference-net/fp4`). Unset or `auto`: OpenRouter picks. |
 | `GYMCLAW_MODEL_VISION` | no | Reads photos (scale, plan screenshots). Default: `GYMCLAW_MODEL`. |
 | `GYMCLAW_MODEL_AUDIO` | no | Transcribes voice notes; needs audio input. Default `google/gemini-3.5-flash-lite`. Adds ~1–3 s before a spoken set is logged. |
+| `GYMCLAW_MODEL_CURATOR` | no | Silent post-turn memory curator model (saves missed preferences/plan changes). Default: `GYMCLAW_MODEL`. |
 | `GYMCLAW_DASHBOARD_HOST` | no | Public HTTPS hostname of the dashboard behind your reverse proxy. The bot's Telegram menu button opens it as a Mini App. |
 | `EGRESS_EXTRA_HOSTS` | no | Docker: extra hosts the egress proxy allows, e.g. your gym's crowd API or personal calendar feed. |
 | `GYMCLAW_IMAGE_TAG` | no | Docker: image tag to run. Default `main`; a commit sha rolls back. |

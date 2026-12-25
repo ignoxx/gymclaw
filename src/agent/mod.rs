@@ -210,6 +210,8 @@ pub struct Agent {
     pub vision_model: String,
     /// Transcribes voice notes (`openrouter::transcribe`).
     pub audio_model: String,
+    /// Optional model for silent post-turn memory curation (`None` disables the background curator, e.g. in unit tests).
+    pub curator_model: Option<String>,
     pub coach: Option<Arc<Coach>>,
     pub log: TurnLog,
     /// Time source (tests pin it).
@@ -241,6 +243,52 @@ fn trigger_tool_specs() -> Vec<Value> {
         .collect();
     specs.push(json!({"type": "function", "function": {"name": REPLY, "description": "Finish the turn: what the owner gets. Call it once, last. With no fields the owner gets nothing.", "parameters": tools::schema::<Reply>()}}));
     specs
+}
+
+/// Strictly memory-only tool whitelist for the silent post-turn Memory Curator (Hermes/Muse pattern).
+/// Never includes `reply`, `session_*`, `week_set`, `workout`, or any user-facing/scheduling tool.
+const CURATOR_TOOLS: [&str; 3] = ["note", "plan_set", "profile_update"];
+const CURATOR_STEP_CAP: usize = 3;
+
+pub fn curator_tool_specs() -> Vec<Value> {
+    tools::all()
+        .iter()
+        .filter(|t| CURATOR_TOOLS.contains(&t.name))
+        .map(|t| json!({"type": "function", "function": {"name": t.name, "description": t.description, "parameters": (t.schema)()}}))
+        .collect()
+}
+
+/// Decide whether a completed owner turn should trigger the silent post-turn Memory Curator.
+/// Skips turns that already wrote to memory (`note`, `plan_set`, `profile_update`) and short trivial turns.
+pub fn should_curate(owner_texts: &[&str], actions: &[String], has_voice_or_reaction: bool) -> bool {
+    let already_saved = actions.iter().any(|a| {
+        a.starts_with("note ")
+            || a.starts_with("note_add ")
+            || a.starts_with("note_edit ")
+            || a.starts_with("note_batch ")
+            || a.starts_with("plan_set ")
+            || a.starts_with("profile_update ")
+    });
+    if already_saved {
+        return false;
+    }
+    if has_voice_or_reaction {
+        return true;
+    }
+    let combined = owner_texts.join(" ");
+    let trimmed = combined.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if trimmed.chars().count() >= 45 {
+        return true;
+    }
+    let lower = trimmed.to_lowercase();
+    const CUES: [&str; 22] = [
+        "prefer", "always", "never", "want", "remember", "don't", "dont", "per week", "a week", "times", "rest day",
+        "holiday", "vacation", "travel", "injur", "hurt", "pain", "plan", "cardio", "told u", "told you", "schedule",
+    ];
+    CUES.iter().any(|cue| lower.contains(cue))
 }
 
 /// Start of tool-call markup models write as text: `<tool_call>`, `<|tool_call|>`, `<function_call>`,
@@ -712,6 +760,77 @@ impl Agent {
         }
     }
 
+    /// Silent post-turn Memory Curator (Hermes `background_review` / Muse Active Memory pattern).
+    /// Runs with a memory-only tool whitelist (`note`, `plan_set`, `profile_update`), never sends
+    /// user-facing replies or mutates workouts/schedules, and returns any saved memory actions.
+    pub async fn curate_memory(&self, key: &str, recent_exchange: &[Value]) -> Result<Vec<String>> {
+        let Some(model) = self.curator_model.as_deref() else {
+            return Ok(vec![]);
+        };
+        let started = Instant::now();
+        let now = (self.clock)();
+        let (system, tz) = in_tx(&self.db_path, move |db| {
+            Ok((context::curator_system(db, now)?, crate::domain::profile::get_profile(db)?.tz()))
+        })
+        .await?;
+        let specs = curator_tool_specs();
+        let mut messages = vec![json!({"role": "system", "content": system})];
+        messages.extend(recent_exchange.iter().cloned());
+        messages.push(json!({
+            "role": "user",
+            "content": "[curator] Review the exchange above. Save any lasting preference, plan/frequency/rest-day change, dated exception, or correction not yet saved; otherwise call no tools and reply OK."
+        }));
+        let mut saved_actions = Vec::new();
+        let mut step_calls = 0usize;
+        for step in 0..=CURATOR_STEP_CAP {
+            let force_text = step == CURATOR_STEP_CAP;
+            let reply = self.model.complete(model, &messages, &specs, force_text).await?;
+            let tool_calls = reply.message["tool_calls"].as_array().cloned().unwrap_or_default();
+            if tool_calls.is_empty() || force_text {
+                break;
+            }
+            messages.push(json!({
+                "role": "assistant",
+                "content": reply.message["content"].as_str(),
+                "tool_calls": tool_calls
+            }));
+            for tc in &tool_calls {
+                step_calls += 1;
+                let id = tc["id"].as_str().unwrap_or_default();
+                let name = tc.pointer("/function/name").and_then(Value::as_str).unwrap_or_default();
+                let raw = tc.pointer("/function/arguments").and_then(Value::as_str).unwrap_or("{}");
+                let mut result = if !CURATOR_TOOLS.contains(&name) {
+                    Error::domain(
+                        "TOOL_NOT_ALLOWED",
+                        format!("Memory curator may only call {}; `{name}` is forbidden.", CURATOR_TOOLS.join(", ")),
+                    )
+                    .to_json()
+                } else {
+                    match serde_json::from_str::<Value>(raw) {
+                        Err(e) => Error::domain("INVALID_JSON", format!("{e}")).to_json(),
+                        Ok(args) => {
+                            let req_id = format!("{key}-{step_calls}");
+                            let ran = self.tool(name, args, req_id).await;
+                            saved_actions.extend(ran.saved);
+                            ran.value
+                        }
+                    }
+                };
+                crate::time::localize(&mut result, &tz);
+                messages.push(json!({"role": "tool", "tool_call_id": id, "content": cut(result.to_string())}));
+            }
+        }
+        self.log.log(json!({
+            "ev": "curator_end",
+            "key": key,
+            "model": model,
+            "ms": started.elapsed().as_millis() as u64,
+            "calls": step_calls,
+            "saved": saved_actions,
+        }));
+        Ok(saved_actions)
+    }
+
     /// Logs a capability gap for a turn that ran out of room (step cap, deadline, repeated call), for
     /// review. Never fails the turn.
     async fn gap(&self, source: GapSource, run_id: &str, calls: usize) {
@@ -839,6 +958,7 @@ mod tests {
             chat_model: "m".into(),
             vision_model: "v".into(),
             audio_model: "a".into(),
+            curator_model: None,
             coach: None,
             log: TurnLog::default(),
             clock: Arc::new(move || now),
@@ -1236,6 +1356,59 @@ mod tests {
             .collect();
         assert!(!pending.is_empty());
         assert_eq!(outcome.settles, pending);
+        drop(db);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn should_curate_filters_trivial_and_already_saved_turns() {
+        assert!(!should_curate(&["ok"], &[], false));
+        assert!(!should_curate(&["thanks!"], &[], false));
+        assert!(!should_curate(
+            &["From now on I want 4 sessions a week: 2 lifting and 2 cardio"],
+            &["plan_set {\"templates\":[\"push\"]}".into()],
+            true
+        ));
+        assert!(should_curate(&["I want 2 cardio and 2 lifting per week"], &[], false));
+        assert!(should_curate(&["short voice"], &[], true));
+        assert!(should_curate(&["skipping today due to holidays, won't go to the gym until next week"], &[], false));
+    }
+
+    #[tokio::test]
+    async fn curator_saves_missed_plan_and_blocks_disallowed_tools() {
+        let forbidden = call("session_update", json!({"session_id": "s1", "fields": {"status": "CANCELLED"}}));
+        let save_plan = call(
+            "plan_set",
+            json!({
+                "templates": ["push", "cardio"],
+                "plan": "4 a week: 2 lifting + 2 cardio; cardio needs no rest days",
+                "weekly_target_sessions": 4
+            }),
+        );
+        let save_note = call(
+            "note",
+            json!({"action": "add", "kind": "owner", "text": "Holidays until Dec 27", "expires_at": "2026-12-27"}),
+        );
+        let (mut agent, _script, dir) = scripted(vec![forbidden, save_plan, save_note, json!({"content": "OK"})]);
+        agent.curator_model = Some("curator-m".into());
+        let db = crate::db::open(&agent.db_path).unwrap();
+        for (id, name) in [("push", "Push"), ("cardio", "Cardio")] {
+            let tpl = serde_json::from_value(json!({"id": id, "name": name, "exercises": [{"id": format!("{id}-1"), "name": name, "role": "main", "target_weight": 0}]})).unwrap();
+            crate::domain::templates::import_template(&db, &tpl).unwrap();
+        }
+        let exchange = vec![
+            json!({"role": "user", "content": "I want 4 sessions/wk (2 lifting + 2 cardio). Also holidays until Dec 27."}),
+            json!({"role": "assistant", "content": "Got it."}),
+        ];
+        let saved = agent.curate_memory("curate-tg-1", &exchange).await.unwrap();
+        assert_eq!(saved.len(), 2, "expected plan_set + note saved (forbidden session_update blocked): {saved:?}");
+        let profile = crate::domain::profile::get_profile(&db).unwrap();
+        assert_eq!(profile.weekly_target_sessions, 4);
+        assert_eq!(profile.minimum_full_rest_days_between_sessions, 0);
+        let notes = crate::tools::meta::active_notes(&db, (agent.clock)()).unwrap();
+        assert!(
+            notes.iter().any(|n| n.text == "Holidays until Dec 27" && n.expires_at.as_deref() == Some("2026-12-27"))
+        );
         drop(db);
         std::fs::remove_dir_all(dir).unwrap();
     }

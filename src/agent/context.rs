@@ -103,6 +103,64 @@ Do not comment on unrelated sessions or past chat.".to_string();
     Ok((stable, format!("\n\n## Now\n{now_state}"), shown))
 }
 
+/// Compact system prompt for the silent post-turn Memory Curator (Hermes/Muse pattern).
+/// Includes only current Profile, Training plan, active Notes (with IDs/budgets/expiry), and today's date.
+pub fn curator_system(db: &Connection, now: Ts) -> Result<String> {
+    let profile = get_profile(db)?;
+    let tz = profile.tz();
+    let today = now.local(&tz).date();
+    let mut out = format!(
+        "You are gymclaw's silent background memory curator (today is {today}, {}).\n\
+         Review the latest owner exchange below against the saved Training plan, Profile, and Notes.\n\
+         Save ONLY lasting facts the owner stated that are NOT already accurately captured:\n\
+         - Split, weekly frequency, or rest-day rule changes -> call `plan_set` (with `weekly_target_sessions` and `rest_days`).\n\
+         - Profile schedule/window/commute/unit changes -> call `profile_update`.\n\
+         - Lasting preferences, constraints, injuries, or mistakes the owner corrected -> call `note` (`add`/`edit`/`batch`).\n\
+         - Temporary exceptions (holidays, travel, sick week) -> call `note` with `expires_at` (`YYYY-MM-DD`).\n\
+         If notes are near capacity or an old note is contradicted/obsolete, use `note` action `batch` to condense/delete and add atomically.\n\
+         Never store transient session moves or one-off skips. You cannot message the owner. If nothing needs saving, call no tools and reply `OK`.\n\n\
+         ## Current Profile & Plan\n\
+         Target: {}-{} sessions/week (target {}), min full rest days: {}, window {}-{}, tz {}.\n",
+        profile.timezone,
+        profile.weekly_min_sessions,
+        profile.weekly_max_sessions,
+        profile.weekly_target_sessions,
+        profile.minimum_full_rest_days_between_sessions,
+        profile.earliest_workout_start.strftime("%H:%M"),
+        profile.latest_workout_finish.strftime("%H:%M"),
+        profile.timezone,
+    );
+    if let Some(o) = OnboardingState::get(db, 1)?.filter(|o| !o.split_json.is_empty()) {
+        let words = o.plan_text.as_deref().unwrap_or("none saved");
+        writeln!(out, "Training plan (plan_set): \"{words}\"; templates {}.", o.split_json.join(", ")).unwrap();
+    }
+    let notes = meta::active_notes(db, now)?;
+    for (kind, title) in [(NoteKind::Owner, "Owner notes"), (NoteKind::Learned, "Learned notes")] {
+        let lines: Vec<String> = notes
+            .iter()
+            .filter(|n| n.kind == kind)
+            .map(|n| {
+                let until = n.expires_at.as_deref().map_or(String::new(), |d| format!(" (until {d})"));
+                format!(
+                    "- [{} · {}{until}] {}",
+                    n.id.unwrap_or_default(),
+                    n.updated_at.local(&tz).strftime("%-d %b %Y"),
+                    n.text
+                )
+            })
+            .collect();
+        write!(
+            out,
+            "\n## {title} ({}/{} chars)\n{}",
+            meta::used_at(db, kind, now)?,
+            meta::budget(kind),
+            if lines.is_empty() { "(none)".into() } else { lines.join("\n") }
+        )
+        .unwrap();
+    }
+    Ok(out)
+}
+
 /// Fresh state the model would otherwise have to look up every turn, and the wake events among its
 /// open issues.
 pub fn snapshot(db: &Connection, now: Ts) -> Result<(String, Vec<String>)> {

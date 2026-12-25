@@ -92,6 +92,10 @@ struct Inbound {
     prompt: Option<String>,
     /// Lightweight scheduled trigger turn (no full chat history or 28-tool catalog).
     scoped_trigger: bool,
+    /// Raw owner message text (for deciding whether to invoke the post-turn Memory Curator).
+    owner_text: Option<String>,
+    /// True for voice notes and 👎 reactions: always eligible for post-turn memory curation.
+    curate_hint: bool,
 }
 
 enum Fast {
@@ -531,6 +535,8 @@ impl Bot {
             json!({"ev": "inbound", "session": SESSION, "channel": "telegram", "msg": message_id.map(|m| m.to_string()),
             "sentAt": Ts::now().0.as_millisecond(), "chars": text.chars().count(), "text": scrub(&text, 4000)}),
         );
+        let curate_hint = matches!(meta.get("kind").and_then(Value::as_str), Some("voice" | "reaction"));
+        let owner_text = Some(text.clone());
         self.remember(ChatRole::Owner, text, message_id, meta).await;
         self.inbox.lock().await.push(Inbound {
             message_id,
@@ -539,6 +545,8 @@ impl Bot {
             background: false,
             prompt: None,
             scoped_trigger: false,
+            owner_text,
+            curate_hint,
         });
         self.inbox_ready.notify_one();
     }
@@ -910,6 +918,8 @@ impl Bot {
                     background: true,
                     prompt: Some(prompt),
                     scoped_trigger,
+                    owner_text: None,
+                    curate_hint: false,
                 }],
                 review,
             )
@@ -988,6 +998,30 @@ impl Bot {
             .await
             .inspect_err(|e| tracing::warn!("seen events not settled: {e}"))
             .is_ok();
+        // Post-turn silent Memory Curator (runs after the owner already received their reply, so 0ms
+        // added latency; skipped if the user already queued another message or during setup).
+        if !background && !outcome.failed && !in_setup && self.agent.curator_model.is_some() {
+            let owner_texts: Vec<&str> = batch.iter().filter_map(|b| b.owner_text.as_deref()).collect();
+            let curate_hint = batch.iter().any(|b| b.curate_hint);
+            if crate::agent::should_curate(&owner_texts, &outcome.actions, curate_hint)
+                && self.inbox.lock().await.is_empty()
+            {
+                let recent = blocking(self.db(), |db| {
+                    let mut hist = crate::agent::context::history(db)?;
+                    if hist.len() > 6 {
+                        hist = hist.split_off(hist.len() - 6);
+                    }
+                    Ok(hist)
+                })
+                .await;
+                if let Ok(recent) = recent
+                    && !recent.is_empty()
+                    && let Err(e) = self.agent.curate_memory(&format!("curate-{}", last.key), &recent).await
+                {
+                    tracing::warn!("memory curator failed: {e}");
+                }
+            }
+        }
         self.wake.notify_one();
         settled
     }
@@ -1265,6 +1299,7 @@ mod tests {
                 chat_model: "fixture".into(),
                 vision_model: "fixture".into(),
                 audio_model: "audio".into(),
+                curator_model: None,
                 coach: None,
                 log: TurnLog::default(),
                 clock: Arc::new(Ts::now),
@@ -1307,6 +1342,8 @@ mod tests {
                 background: false,
                 prompt: None,
                 scoped_trigger: false,
+                owner_text: None,
+                curate_hint: false,
             }],
             false,
         )
@@ -1514,6 +1551,8 @@ mod tests {
             background: false,
             prompt: None,
             scoped_trigger: false,
+            owner_text: None,
+            curate_hint: false,
         });
         let sent = |tg: &crate::telegram::coach::tests::FakeTelegram| {
             tg.calls().iter().filter(|c| matches!(c, crate::telegram::coach::tests::Call::Send(..))).count()

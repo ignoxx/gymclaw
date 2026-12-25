@@ -18,6 +18,8 @@ pub struct Config {
     pub model_vision: String,
     /// Model that transcribes voice notes; needs audio input (the chat model's default has none).
     pub model_audio: String,
+    /// Optional model for silent post-turn memory curation (defaults to `model`).
+    pub model_curator: String,
     /// OpenRouter provider pin, e.g. `inference-net/fp4`.
     pub provider: Option<String>,
     /// Public HTTPS hostname of the dashboard; the Telegram menu button opens it.
@@ -97,6 +99,7 @@ impl Config {
             openrouter_key: need("OPENROUTER_API_KEY")?,
             model_vision: var("GYMCLAW_MODEL_VISION").unwrap_or_else(|| model.clone()),
             model_audio: var("GYMCLAW_MODEL_AUDIO").unwrap_or_else(|| "google/gemini-3.5-flash-lite".into()),
+            model_curator: var("GYMCLAW_MODEL_CURATOR").unwrap_or_else(|| model.clone()),
             model,
             provider: provider(),
             dashboard_host: var("GYMCLAW_DASHBOARD_HOST"),

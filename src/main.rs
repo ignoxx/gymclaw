@@ -262,6 +262,7 @@ async fn replay(db_path: PathBuf, key: &str, at: &str, model: String, provider: 
         vision_model: model.clone(),
         audio_model: model.clone(),
         chat_model: model,
+        curator_model: None,
         coach: None,
         log: TurnLog::default(),
         clock: Arc::new(move || now),

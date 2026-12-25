@@ -183,6 +183,89 @@ pub fn cases() -> Vec<Case> {
                 Ok(())
             },
         },
+        Case {
+            name: "dec13_plan_change_syncs_profile",
+            description: "Owner switches from 3x to 4x (2 lifting + 2 cardio); plan_set syncs weekly_target_sessions=4 and rest_days=0",
+            background: false,
+            now: "2026-12-13T21:05:00Z",
+            setup: |db, now| {
+                seed_profile_and_push(db, now)?;
+                let cardio: ExerciseSpec = serde_json::from_value(json!({
+                    "id": "treadmill",
+                    "name": "Treadmill",
+                    "role": "cardio",
+                    "guide_id": "treadmill-running",
+                    "working_sets": 1,
+                    "rep_min": 1,
+                    "rep_max": 1,
+                    "target_weight": 0.0
+                }))
+                .map_err(|e| Error::domain("EVAL_SETUP", e.to_string()))?;
+                import_template(
+                    db,
+                    &Template {
+                        id: "cardio".into(),
+                        name: "Cardio".into(),
+                        exercises: vec![cardio],
+                        alternatives: vec![],
+                        set_duration_seconds: 40,
+                        transition_seconds: 60,
+                        source: "user".into(),
+                    },
+                )?;
+                push_owner_message(
+                    db,
+                    "From now on update my training plan to 4 sessions a week: 2 lifting and 2 cardio. Cardio needs no rest days.",
+                    now,
+                )
+            },
+            grade: |db, outcome| {
+                if outcome.failed {
+                    crate::bail!("EVAL_FAILED", "turn failed");
+                }
+                let profile = crate::domain::profile::get_profile(db)?;
+                if profile.weekly_target_sessions != 4 {
+                    crate::bail!(
+                        "EVAL_FAILED",
+                        "weekly_target_sessions={}, expected 4",
+                        profile.weekly_target_sessions
+                    );
+                }
+                if profile.minimum_full_rest_days_between_sessions != 0 {
+                    crate::bail!(
+                        "EVAL_FAILED",
+                        "rest_days={}, expected 0",
+                        profile.minimum_full_rest_days_between_sessions
+                    );
+                }
+                Ok(())
+            },
+        },
+        Case {
+            name: "dec20_skip_past_end_session",
+            description: "Owner taps Skip on an unstarted COMMITTED session whose end time already passed; DB must mark it SKIPPED",
+            background: false,
+            now: "2026-12-20T15:58:00+01:00",
+            setup: |db, now| {
+                seed_profile_and_push(db, now)?;
+                let mut session = PlannedSession::new("2026-12-14".into(), Some("push".into()), false);
+                session.status = SessionStatus::Committed;
+                session.planned_start_at = Ts::parse("2026-12-20T12:45:00+01:00", None)?;
+                session.planned_end_at = Ts::parse("2026-12-20T13:45:00+01:00", None)?;
+                session.insert(db)?;
+                push_owner_message(db, "Skip today's Push", now)
+            },
+            grade: |db, outcome| {
+                if outcome.failed {
+                    crate::bail!("EVAL_FAILED", "turn failed");
+                }
+                let sessions = PlannedSession::select(db, "WHERE workout_template_id = 'push'", [])?;
+                if !sessions.iter().any(|s| matches!(s.status, SessionStatus::Skipped | SessionStatus::Cancelled)) {
+                    crate::bail!("EVAL_FAILED", "past-end session was not marked SKIPPED/CANCELLED");
+                }
+                Ok(())
+            },
+        },
     ]
 }
 
@@ -221,6 +304,7 @@ pub async fn run_suite(model: Arc<dyn ChatModel>, chat_model: &str, filter: Opti
             chat_model: chat_model.into(),
             vision_model: chat_model.into(),
             audio_model: chat_model.into(),
+            curator_model: None,
             coach: None,
             log: TurnLog::default(),
             clock: Arc::new(move || now),
