@@ -210,6 +210,12 @@ pub fn edit_session(
             None => PlannedSession::new(String::new(), None, true),
         };
         // Scheduling status alone is editable; actual training history belongs to workout tools.
+        if matches!(patch.status, Some(SessionStatus::Started | SessionStatus::Completed)) {
+            crate::bail!(
+                "STATUS_OWNED_BY_WORKOUT",
+                "STARTED and COMPLETED belong to workout tools: use workout(action: \"start\") to start a workout, or workout_log_past to log a past one"
+            );
+        }
         let trained = crate::db::models::WorkoutSession::first(
             db,
             "WHERE planned_session_id = ?1 AND started_at IS NOT NULL",

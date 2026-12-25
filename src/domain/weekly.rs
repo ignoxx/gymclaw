@@ -361,6 +361,7 @@ pub fn rolling_plan(db: &Connection, template_id: &str, now: Ts) -> Result<Value
         vec![]
     };
     let stale = detect_stale_workouts(db, now)?;
+    let _ = crate::domain::availability::check_ended_pauses(db, now)?;
     let plans = refresh_plans(db)?;
     let crowd = refresh_crowd(db, now)?;
     commit_upcoming(db, now)?;

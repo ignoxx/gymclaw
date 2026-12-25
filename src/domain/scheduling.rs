@@ -180,8 +180,16 @@ mod tests {
         get_profile(&db).unwrap();
         let (start, end) = (ts("2026-10-15T19:00:00+02:00"), ts("2026-10-15T20:10:00+02:00"));
         let (travel_start, travel_end) = (ts("2026-10-12T00:00:00+02:00"), ts("2026-10-14T00:00:00+02:00"));
-        crate::domain::availability::add(&db, travel_start, travel_end, BlockKind::Travel, travel_start, "travel")
-            .unwrap();
+        crate::domain::availability::add(
+            &db,
+            travel_start,
+            travel_end,
+            BlockKind::Travel,
+            false,
+            travel_start,
+            "travel",
+        )
+        .unwrap();
         let mut locked = PlannedSession::new("2026-10-12".into(), None, true);
         locked.id = "locked".into();
         locked.status = SessionStatus::Tentative;

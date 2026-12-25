@@ -444,8 +444,21 @@ pub fn record_feedback(db: &Connection, workout_id: &str, rating: &str, now: Ts,
                 "Feedback must describe this visit between arrival and completion/current time"
             );
         }
-        if CrowdFeedback::first(db, "WHERE workout_session_id = ?1", [workout_id])?.is_some() {
-            crate::bail!("CROWD_FEEDBACK_EXISTS", "This visit already has crowd feedback; retry original request ID");
+        if let Some(mut existing) = CrowdFeedback::first(db, "WHERE workout_session_id = ?1", [workout_id])? {
+            existing.rating = rating.clone();
+            existing.normalized_score = normalized;
+            existing.update(db)?;
+            workout.crowd_feedback = Some(rating.clone());
+            workout.update(db)?;
+            return Ok(json!({
+                "feedback_id": existing.id,
+                "workout_id": workout_id,
+                "rating": rating,
+                "normalized_score": normalized,
+                "observed_at": existing.observed_at,
+                "updated": true,
+                "instruction": "Crowd feedback updated."
+            }));
         }
         let model = CrowdModel::new(db, at)?;
         let prediction = model.predict(at);

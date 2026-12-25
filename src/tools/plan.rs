@@ -21,6 +21,7 @@ pub fn tools() -> Vec<ToolDef> {
         def::<WeekSet>(),
         def::<PlanWeek>(),
         def::<ProfileUpdate>(),
+        def::<Availability>(),
         def::<Crowd>(),
         def::<PersonalCalendar>(),
         def::<AvailabilityAdd>(),
@@ -83,6 +84,29 @@ impl Tool for GetWeek {
     }
 }
 
+/// Scheduling statuses editable via session tools (`STARTED` and `COMPLETED` belong to `workout` tools).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum EditableSessionStatus {
+    Tentative,
+    Committed,
+    Cancelled,
+    Skipped,
+    Missed,
+}
+
+impl From<EditableSessionStatus> for SessionStatus {
+    fn from(s: EditableSessionStatus) -> Self {
+        match s {
+            EditableSessionStatus::Tentative => SessionStatus::Tentative,
+            EditableSessionStatus::Committed => SessionStatus::Committed,
+            EditableSessionStatus::Cancelled => SessionStatus::Cancelled,
+            EditableSessionStatus::Skipped => SessionStatus::Skipped,
+            EditableSessionStatus::Missed => SessionStatus::Missed,
+        }
+    }
+}
+
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SessionFields {
@@ -92,9 +116,8 @@ pub struct SessionFields {
     pub end: Option<String>,
     /// A real workout template id.
     pub template_id: Option<String>,
-    /// Any scheduling status; this does not create workout/set logs. CANCELLED means the owner called
-    /// it off; SKIPPED/MISSED are history. Default: preserve.
-    pub status: Option<crate::db::models::SessionStatus>,
+    /// Scheduling status only (use `workout` to start/complete). CANCELLED calls it off; SKIPPED/MISSED are history.
+    pub status: Option<EditableSessionStatus>,
 }
 
 impl SessionFields {
@@ -103,7 +126,7 @@ impl SessionFields {
             start: cx.local_opt(&self.start)?,
             end: cx.local_opt(&self.end)?,
             template_id: self.template_id,
-            status: self.status,
+            status: self.status.map(Into::into),
         })
     }
 }
@@ -118,12 +141,13 @@ pub struct SessionCreate {
     /// Exact end. Default: start + the profile's workout duration.
     pub end: Option<String>,
     /// Default: COMMITTED within 48h, otherwise TENTATIVE.
-    pub status: Option<crate::db::models::SessionStatus>,
+    pub status: Option<EditableSessionStatus>,
 }
 
 impl Tool for SessionCreate {
     const NAME: &'static str = "session_create";
-    const DESCRIPTION: &'static str = "Create an upcoming session at exact times with a real template. Rules are defaults: violations return warnings, never silently change your choice. Locks the session. Allocation, reminders and retries are handled together.";
+    const DESCRIPTION: &'static str =
+        "Create one upcoming session (locks it and schedules reminders; rule breaks return warnings).";
 
     fn run(self, cx: &mut Ctx) -> Result<Value> {
         let fields = SessionFields {
@@ -167,7 +191,7 @@ pub struct WeekSlot {
     pub end: Option<String>,
     /// Optional status (default TENTATIVE, or COMMITTED within 48h).
     #[serde(default)]
-    pub status: Option<SessionStatus>,
+    pub status: Option<EditableSessionStatus>,
 }
 
 fn default_true() -> bool {
@@ -188,7 +212,7 @@ pub struct WeekSet {
 
 impl Tool for WeekSet {
     const NAME: &'static str = "week_set";
-    const DESCRIPTION: &'static str = "Set a whole week's upcoming sessions in one atomic call (preferred for Sunday planning or replanning a whole week). Replaces unstarted, unlocked upcoming slots when `replace_open` is true and returns all warnings (calendar clashes, rest days).";
+    const DESCRIPTION: &'static str = "Set a week's upcoming sessions atomically (replaces unlocked open slots when `replace_open` is true; returns warnings).";
 
     fn run(self, cx: &mut Ctx) -> Result<Value> {
         let week = monday_of(cx, &Some(self.day))?;
@@ -314,24 +338,25 @@ impl Tool for ProfileUpdate {
 #[derive(Deserialize, JsonSchema)]
 pub struct AvailabilityAdd {
     pub kind: BlockKind,
-    /// Start time (owner-local unless offset). Default: now. Or use `from_date`.
+    /// Local start (default now). Or `from_date` (YYYY-MM-DD).
     #[serde(default)]
     pub start: Option<String>,
-    /// First whole day (YYYY-MM-DD) instead of `start`.
     #[serde(default)]
     pub from_date: Option<String>,
-    /// End time (exclusive). Or use `through`.
+    /// Exclusive local end. Or `through` (inclusive YYYY-MM-DD).
     #[serde(default)]
     pub end: Option<String>,
-    /// Last whole day (YYYY-MM-DD), inclusive, instead of `end`.
     #[serde(default)]
     pub through: Option<String>,
+    /// Cancel open sessions in window (default true).
+    #[serde(default = "default_true")]
+    pub cancel_sessions: bool,
 }
 
 impl Tool for AvailabilityAdd {
     const LISTED: Listed = Listed::Never;
     const NAME: &'static str = "availability_add";
-    const DESCRIPTION: &'static str = "The owner is away, sick or busy for a while: no reminders then. Sessions in that time are kept and returned as warnings; cancel or move them with session_update.";
+    const DESCRIPTION: &'static str = "Pause for travel/sick/holidays: stops reminders and cancels open sessions in that window by default. Starting a workout still works and auto-lifts the pause.";
 
     fn run(self, cx: &mut Ctx) -> Result<Value> {
         if self.start.is_some() && self.from_date.is_some() || self.end.is_some() && self.through.is_some() {
@@ -349,7 +374,7 @@ impl Tool for AvailabilityAdd {
             (None, Some(d)) => midnight(super::date(d)?.tomorrow()?)?,
             (None, None) => crate::bail!("INVALID_ARGUMENTS", "Missing end or inclusive through"),
         };
-        availability::add(cx.db, start, end, self.kind, cx.now, &cx.request_id)
+        availability::add(cx.db, start, end, self.kind, self.cancel_sessions, cx.now, &cx.request_id)
     }
 }
 
@@ -463,6 +488,13 @@ impl Tool for PersonalCalendarDisconnect {
         personal_calendar::disconnect(cx.db, cx.now)
     }
 }
+
+super::action_tool!(
+    pub enum Availability,
+    "availability",
+    "Pause for travel/sick/holidays (cancels open sessions & reminders; starting a workout auto-resumes) or remove a pause.",
+    { Add(AvailabilityAdd), Remove(AvailabilityRemove) }
+);
 
 super::action_tool!(
     pub enum Crowd,
@@ -580,6 +612,53 @@ mod tests {
             )
             .unwrap();
         assert_eq!(remaining, 0);
+
+        // STARTED and COMPLETED belong to workout tools, never session_create/session_update.
+        let bad = call(
+            &db,
+            "session_create",
+            json!({"start": "2026-10-14T12:00", "template_id": "short", "status": "STARTED"}),
+            sunday(),
+            "bad-started",
+        )
+        .unwrap_err();
+        assert_eq!(bad.code(), "INVALID_ARGUMENTS");
+        let direct = replanning::edit_session(
+            &db,
+            None,
+            replanning::SessionPatch {
+                start: Some(sunday().mins(24 * 60)),
+                end: None,
+                template_id: Some("short".into()),
+                status: Some(SessionStatus::Started),
+            },
+            sunday(),
+            "bad-direct",
+        )
+        .unwrap_err();
+        assert_eq!(direct.code(), "STATUS_OWNED_BY_WORKOUT");
+
+        // Crowd feedback can be updated in place instead of failing with CROWD_FEEDBACK_EXISTS.
+        let started = crate::domain::workout::start(&db, Some("short"), None, false, sunday(), "w-start").unwrap();
+        let wid = started["data"]["workout_id"].as_str().unwrap();
+        call(
+            &db,
+            "crowd",
+            json!({"action": "feedback", "workout_id": wid, "rating": "FINE"}),
+            sunday().mins(10),
+            "cf1",
+        )
+        .unwrap();
+        let updated = call(
+            &db,
+            "crowd",
+            json!({"action": "feedback", "workout_id": wid, "rating": "PACKED"}),
+            sunday().mins(20),
+            "cf2",
+        )
+        .unwrap();
+        assert_eq!(updated["data"]["rating"], "PACKED");
+        assert_eq!(updated["data"]["updated"], true);
     }
 
     #[test]

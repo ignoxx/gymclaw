@@ -617,7 +617,7 @@ impl Bot {
             "• **Body weight:** send a photo of your scale (as a file for old photos to keep the date).",
             "• **History:** send a Strong or Hevy CSV export anytime to import past workouts.",
             "• **Feedback:** react 👎 on my last reply if I got something wrong and I'll fix it.",
-            "• **Commands:** `/status` (health), `/extensions` (toggle playbooks/triggers), `/help`.",
+            "• **Commands:** `/status` (health), `/extensions` (toggle scheduled triggers), `/help`.",
         ]
         .join("\n");
         self.send_bot(&text, "help").await;
