@@ -319,7 +319,7 @@ pub fn should_curate(owner_texts: &[&str], actions: &[String], has_voice_or_bad_
 /// Start of tool-call markup models write as text: `<tool_call>`, `<|tool_call|>`, `<function_call>`,
 /// `<tool_calls>`, `<function=workout>`.
 static CALL_MARKUP: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)<\|?(tool_calls?|function_calls?)\b|<function=").unwrap());
+    LazyLock::new(|| Regex::new(r"(?i)<\|?(tool_calls?|function_calls?)\b|<function=").expect("valid regex"));
 
 /// A tool call written as text instead of made (markup, or the whole message as a `{"name", "arguments"}`
 /// object). Returns the text before it, or None when there is none.
@@ -343,18 +343,21 @@ fn cut(text: String) -> String {
 }
 
 /// History prefix the model sometimes copies onto its own reply ("[Tue 14:22, sent automatically] …", "[Sun 13:46] …").
-static ECHOED_PREFIX: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^\[(?:[^\]\n]*sent automatically|[A-Z][a-z]{2} \d{1,2}:\d{2})\]\s*").unwrap());
+static ECHOED_PREFIX: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^\[(?:[^\]\n]*sent automatically|[A-Z][a-z]{2} \d{1,2}:\d{2})\]\s*").expect("valid regex")
+});
 
 /// A parenthesised note to itself with an explanation: "(nothing — already asked about Pull)".
 static NOTE_TO_SELF: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?is)^\((nothing|no (reply|response|message|action)|already (asked|handled|sent))\b.*\)$").unwrap()
+    Regex::new(r"(?is)^\((nothing|no (reply|response|message|action)|already (asked|handled|sent))\b.*\)$")
+        .expect("valid regex")
 });
 
 /// The whole reply is a note that there's nothing to say: "No reply needed.", "Nothing to report",
 /// "(background events handled — nothing to report)".
 static NOTHING_TO_SAY: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)^\(?([^()]*\s[—–-]\s*)?(heartbeat_ok|no (reply|response|message|action) (is )?(needed|required|necessary)|nothing (to (report|say|do|add)|(needs|requires) (saying|attention|action)))[.!]?\)?$").unwrap()
+    Regex::new(r"(?i)^\(?([^()]*\s[—–-]\s*)?(heartbeat_ok|no (reply|response|message|action) (is )?(needed|required|necessary)|nothing (to (report|say|do|add)|(needs|requires) (saying|attention|action)))[.!]?\)?$")
+        .expect("valid regex")
 });
 
 /// The text worth sending, if any: "NO_REPLY" and text without a word in it ("", "...", "…") mean
@@ -771,16 +774,48 @@ impl Agent {
         })
         .await?;
         let specs = curator_tool_specs();
+        let run_id = crate::db::new_id();
+        let stable_blob = self.log.blob(&json!(system));
         let mut messages = vec![json!({"role": "system", "content": system})];
         messages.extend(recent_exchange.iter().cloned());
         messages.push(json!({
             "role": "user",
             "content": "[curator] Review the exchange above. Save any lasting preference, plan/frequency/rest-day change, dated exception, or correction not yet saved; otherwise call no tools and reply OK."
         }));
+        self.log.log(json!({
+            "ev": "llm_input",
+            "run": run_id,
+            "session": "telegram:owner",
+            "trigger": "curator",
+            "provider": "openrouter",
+            "model": model,
+            "commit": turnlog::COMMIT,
+            "stableBlob": stable_blob,
+            "toolsBlob": self.log.blob(&json!(specs)),
+            "tools": specs.len(),
+        }));
         let mut saved_actions = Vec::new();
         let mut step_calls = 0usize;
-        for _ in 0..CURATOR_STEP_CAP {
+        let mut logged = 0usize;
+        for step in 0..CURATOR_STEP_CAP {
+            let sent = trajectory(&messages[logged..], logged, &stable_blob);
+            let from = std::mem::replace(&mut logged, messages.len());
             let reply = self.model.complete(model, &messages, &specs, false).await?;
+            self.log.log(json!({
+                "ev": "model_call",
+                "run": run_id,
+                "call": step,
+                "provider": reply.provider,
+                "model": model,
+                "ms": reply.ms as u64,
+                "ttfbMs": reply.ttfb_ms as u64,
+                "outcome": "completed",
+                "from": from,
+                "messages": sent,
+                "settings": reply.settings,
+                "message": redact(&reply.message),
+                "generationId": reply.generation_id,
+            }));
             let tool_calls = reply.message["tool_calls"].as_array().cloned().unwrap_or_default();
             if tool_calls.is_empty() {
                 break;
@@ -818,6 +853,7 @@ impl Agent {
         }
         self.log.log(json!({
             "ev": "curator_end",
+            "run": run_id,
             "key": key,
             "model": model,
             "ms": started.elapsed().as_millis() as u64,

@@ -5,12 +5,12 @@ use std::sync::LazyLock;
 
 use regex::Regex;
 
-static CODE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"`([^`\n]+)`").unwrap());
-static BOLD: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\*\*([^*\n]+?)\*\*").unwrap());
-static STRIKE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"~~([^~\n]+?)~~").unwrap());
+static CODE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"`([^`\n]+)`").expect("valid regex"));
+static BOLD: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\*\*([^*\n]+?)\*\*").expect("valid regex"));
+static STRIKE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"~~([^~\n]+?)~~").expect("valid regex"));
 // Single-star italic only around non-space text, so "* item" bullets and "3 * 4" stay literal.
 static ITALIC: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(^|[^\w*])\*([^*\s][^*\n]*?[^*\s]|[^*\s])\*([^\w*]|$)").unwrap());
+    LazyLock::new(|| Regex::new(r"(^|[^\w*])\*([^*\s][^*\n]*?[^*\s]|[^*\s])\*([^\w*]|$)").expect("valid regex"));
 
 fn escape(text: &str) -> String {
     text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
@@ -26,7 +26,7 @@ fn line(text: &str) -> String {
     let mut out = String::new();
     let mut last = 0;
     for m in CODE.captures_iter(text) {
-        let whole = m.get(0).unwrap();
+        let Some(whole) = m.get(0) else { continue };
         out.push_str(&inline(&text[last..whole.start()]));
         out.push_str(&format!("<code>{}</code>", escape(&m[1])));
         last = whole.end();

@@ -22,7 +22,6 @@ pub fn tools() -> Vec<ToolDef> {
     vec![
         def::<Workout>(),
         def::<WorkoutLogPast>(),
-        def::<WorkoutAudit>(),
         def::<SetEdit>(),
         def::<TemplateTool>(),
         def::<Body>(),
@@ -37,7 +36,6 @@ pub fn tools() -> Vec<ToolDef> {
         def::<PlanSet>(),
         def::<OnboardingFinish>(),
         def::<BodyLog>(),
-        def::<BodyList>(),
         def::<BodyDelete>(),
     ]
 }
@@ -230,23 +228,6 @@ impl Tool for WorkoutLogPast {
     fn run(self, cx: &mut Ctx) -> Result<Value> {
         let at = cx.local(&self.at)?;
         log_past(cx.db, &self.sets, at, self.template_id.as_deref(), cx.now, &cx.request_id)
-    }
-}
-
-#[derive(Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct WorkoutAudit {
-    pub workout_id: String,
-}
-
-impl Tool for WorkoutAudit {
-    const NAME: &'static str = "workout_audit";
-    const LISTED: Listed = Listed::Never;
-    const DESCRIPTION: &'static str =
-        "Audit of a finished workout: sets, duration, ETA error, next-weight decisions, crowd feedback.";
-
-    fn run(self, cx: &mut Ctx) -> Result<Value> {
-        audit::report(cx.db, &self.workout_id)
     }
 }
 
@@ -600,7 +581,7 @@ impl Tool for PlanSet {
             cx.now,
             &cx.request_id,
         )?;
-        if self.weekly_target_sessions.is_some() || self.rest_days.is_some() {
+        let updated_profile = if self.weekly_target_sessions.is_some() || self.rest_days.is_some() {
             let profile = get_profile(cx.db)?;
             let mut changes = Map::new();
             if let Some(target) = self.weekly_target_sessions {
@@ -619,8 +600,22 @@ impl Tool for PlanSet {
             if let Some(rest) = self.rest_days {
                 changes.insert("minimum_full_rest_days_between_sessions".into(), json!(rest));
             }
-            let updated = crate::domain::profile::update_profile(cx.db, &changes)?;
-            res["profile"] = serde_json::to_value(updated)?;
+            Some(serde_json::to_value(crate::domain::profile::update_profile(cx.db, &changes)?)?)
+        } else {
+            None
+        };
+        // Post-setup plan updates return a compact payload without stale onboarding prose or duplicate profile.
+        if res.pointer("/data/step").and_then(Value::as_str) == Some("READY") {
+            let profile = updated_profile.unwrap_or_else(|| res["data"]["profile"].clone());
+            return Ok(json!({
+                "ok": true,
+                "plan": res["data"]["plan"],
+                "split": res["data"]["split"],
+                "profile": profile,
+            }));
+        }
+        if let Some(profile) = updated_profile {
+            res["data"]["profile"] = profile;
         }
         Ok(res)
     }
@@ -671,22 +666,6 @@ impl Tool for BodyLog {
             }
         }
         body::log(cx.db, &self.entries, cx.now, &cx.request_id)
-    }
-}
-
-#[derive(Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct BodyList {}
-
-impl Tool for BodyList {
-    const NAME: &'static str = "body_list";
-    const DESCRIPTION: &'static str = "All weigh-ins (newest first) and the weekly trend.";
-    const LISTED: Listed = Listed::Never;
-
-    fn run(self, cx: &mut Ctx) -> Result<Value> {
-        let zone = get_profile(cx.db)?.tz();
-        let entries: Vec<Value> = body::entries(cx.db)?.iter().rev().map(|row| body::entry_data(row, &zone)).collect();
-        Ok(json!({"entries": entries, "trend": body::trend(cx.db, cx.now)?}))
     }
 }
 

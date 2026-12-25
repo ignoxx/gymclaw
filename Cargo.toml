@@ -32,7 +32,7 @@ tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 uuid = { version = "1.28.0", features = ["v4"] }
 
 [features]
-default = ["heic"]
+default = []
 # HEIC/HEIF photos (iPhone) via system libheif (Debian: libheif-dev; macOS: brew install libheif).
 heic = ["dep:libheif-rs"]
 
@@ -44,3 +44,4 @@ tokio = { version = "1.53.2", features = ["test-util"] }
 dbg_macro = "deny"
 todo = "deny"
 unimplemented = "deny"
+unwrap_used = "deny"

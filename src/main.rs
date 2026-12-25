@@ -295,7 +295,11 @@ async fn main() -> ExitCode {
                 .map(|r| {
                     let mut out = json!({"ok": true});
                     match r {
-                        Value::Object(map) if map.contains_key("data") => out.as_object_mut().unwrap().extend(map),
+                        Value::Object(map) if map.contains_key("data") => {
+                            if let Some(obj) = out.as_object_mut() {
+                                obj.extend(map);
+                            }
+                        }
                         other => out["data"] = other,
                     }
                     Some(out)

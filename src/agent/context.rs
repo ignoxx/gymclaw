@@ -74,14 +74,13 @@ pub fn system(db: &Connection, now: Ts) -> Result<(String, String, Vec<String>)>
             })
             .collect();
         if !lines.is_empty() {
-            write!(
+            let _ = write!(
                 out,
                 "\n\n## {title} ({}/{} chars; ids for note edit/delete/batch)\n{}",
                 meta::used_at(db, kind, now)?,
                 meta::budget(kind),
                 lines.join("\n")
-            )
-            .unwrap();
+            );
         }
     }
     if let Some(extensions) = crate::domain::extensions::prompt(db)? {
@@ -133,7 +132,7 @@ pub fn curator_system(db: &Connection, now: Ts) -> Result<String> {
     );
     if let Some(o) = OnboardingState::get(db, 1)?.filter(|o| !o.split_json.is_empty()) {
         let words = o.plan_text.as_deref().unwrap_or("none saved");
-        writeln!(out, "Training plan (plan_set): \"{words}\"; templates {}.", o.split_json.join(", ")).unwrap();
+        let _ = writeln!(out, "Training plan (plan_set): \"{words}\"; templates {}.", o.split_json.join(", "));
     }
     let notes = meta::active_notes(db, now)?;
     for (kind, title) in [(NoteKind::Owner, "Owner notes"), (NoteKind::Learned, "Learned notes")] {
@@ -150,14 +149,13 @@ pub fn curator_system(db: &Connection, now: Ts) -> Result<String> {
                 )
             })
             .collect();
-        write!(
+        let _ = write!(
             out,
             "\n## {title} ({}/{} chars)\n{}",
             meta::used_at(db, kind, now)?,
             meta::budget(kind),
             if lines.is_empty() { "(none)".into() } else { lines.join("\n") }
-        )
-        .unwrap();
+        );
     }
     Ok(out)
 }
@@ -174,20 +172,18 @@ pub fn snapshot(db: &Connection, now: Ts) -> Result<(String, Vec<String>)> {
     let unanswered = crate::domain::onboarding::unanswered(db)?;
     let answered = |key: &str| unanswered.as_ref().is_none_or(|missing| !missing.contains(&key));
     if answered("locale") {
-        writeln!(
+        let _ = writeln!(
             out,
             "Local time: {} ({}). Week starts Monday.",
             local.strftime("%A %Y-%m-%d %H:%M"),
             profile.timezone
-        )
-        .unwrap();
+        );
     } else {
-        writeln!(
+        let _ = writeln!(
             out,
             "Time: {} UTC. Timezone: not set yet (ask the owner; never guess a default). Week starts Monday.",
             now.0.strftime("%A %Y-%m-%d %H:%M")
-        )
-        .unwrap();
+        );
     }
     const DAYS: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
     let days: Vec<&str> = profile.weekdays_allowed.iter().filter_map(|d| DAYS.get(*d as usize).copied()).collect();
@@ -202,29 +198,34 @@ pub fn snapshot(db: &Connection, now: Ts) -> Result<(String, Vec<String>)> {
         } else {
             profile.session_reminders.iter().map(|r| r.as_str()).collect::<Vec<_>>().join(", ")
         };
-        writeln!(
+        let _ = writeln!(
             out,
             "Profile: {}–{} sessions/week (target {}), days {}, window {}–{}, {} min sessions, commute {}+{} min, prep {} min, reminders {reminders}, {unit}.",
-            profile.weekly_min_sessions, profile.weekly_max_sessions, profile.weekly_target_sessions, days.join(" "),
-            profile.earliest_workout_start.strftime("%H:%M"), profile.latest_workout_finish.strftime("%H:%M"), profile.preferred_workout_minutes,
-            profile.commute_to_gym_minutes, profile.commute_home_minutes, profile.prep_minutes,
-        )
-        .unwrap();
+            profile.weekly_min_sessions,
+            profile.weekly_max_sessions,
+            profile.weekly_target_sessions,
+            days.join(" "),
+            profile.earliest_workout_start.strftime("%H:%M"),
+            profile.latest_workout_finish.strftime("%H:%M"),
+            profile.preferred_workout_minutes,
+            profile.commute_to_gym_minutes,
+            profile.commute_home_minutes,
+            profile.prep_minutes,
+        );
     } else if answered("routine") {
-        writeln!(
+        let _ = writeln!(
             out,
             "Profile so far: target {} sessions/week, days {}, {unit}; session length, window, prep and commute are defaults unless the owner said them.",
             profile.weekly_target_sessions,
             days.join(" "),
-        )
-        .unwrap();
+        );
     } else {
-        writeln!(out, "Profile: schedule not set yet, {unit}.").unwrap();
+        let _ = writeln!(out, "Profile: schedule not set yet, {unit}.");
     }
     let onboarding = OnboardingState::get(db, 1)?;
     if let Some(o) = onboarding.as_ref().filter(|o| !o.split_json.is_empty()) {
         let words = o.plan_text.as_deref().map_or("none saved".into(), |p| format!("\"{p}\""));
-        writeln!(out, "Training plan (plan_set): {words}; templates {}.", o.split_json.join(", ")).unwrap();
+        let _ = writeln!(out, "Training plan (plan_set): {words}; templates {}.", o.split_json.join(", "));
     }
     // Every real template, plan first: a workout outside the plan (cardio added by hand) still shows.
     let mut stmt = db.prepare(
@@ -243,13 +244,13 @@ pub fn snapshot(db: &Connection, now: Ts) -> Result<(String, Vec<String>)> {
                 format!("{id} {}", at.map_or("never".into(), |t| t.local(&tz).strftime("%a %-d %b").to_string()))
             })
             .collect();
-        writeln!(out, "Last completed per workout, longest ago first: {}.", done.join(", ")).unwrap();
+        let _ = writeln!(out, "Last completed per workout, longest ago first: {}.", done.join(", "));
     }
     if let Some(setup) = crate::domain::onboarding::prompt_summary(db)? {
-        writeln!(out, "{setup} Never interrupt a running workout with setup.").unwrap();
+        let _ = writeln!(out, "{setup} Never interrupt a running workout with setup.");
     }
     let authority = runtime_authority(db)?;
-    writeln!(
+    let _ = writeln!(
         out,
         "Runtime: {}, crowd polling {}.",
         if authority.enabled {
@@ -260,20 +261,18 @@ pub fn snapshot(db: &Connection, now: Ts) -> Result<(String, Vec<String>)> {
             "not set up"
         },
         if authority.crowd_polling_enabled { "on" } else { "off" },
-    )
-    .unwrap();
+    );
     // Without this the agent didn't know the owner was away unless it went looking.
     for b in AvailabilityBlock::select(db, "WHERE status = 'ACTIVE' AND end_at > ?1 ORDER BY start_at", [now])? {
         let now_on = if b.start_at <= now { " (now)" } else { "" };
-        writeln!(
+        let _ = writeln!(
             out,
             "Owner unavailable{now_on}: {} {} to {} id={}",
             b.kind,
             b.start_at.local(&tz).strftime("%a %-d %b %H:%M"),
             b.end_at.local(&tz).strftime("%a %-d %b %H:%M"),
             b.id,
-        )
-        .unwrap();
+        );
     }
 
     // Last week too: on a Monday, yesterday's skip or miss is still news.
@@ -285,9 +284,9 @@ pub fn snapshot(db: &Connection, now: Ts) -> Result<(String, Vec<String>)> {
         "WHERE planned_start_at >= ?1 AND planned_start_at < ?2 AND status != 'CANCELLED' ORDER BY planned_start_at",
         [start, end],
     )?;
-    writeln!(out, "Sessions last week, this week and next:").unwrap();
+    let _ = writeln!(out, "Sessions last week, this week and next:");
     if sessions.is_empty() {
-        writeln!(out, "- none planned").unwrap();
+        let _ = writeln!(out, "- none planned");
     }
     for s in &sessions {
         let begin = s.planned_start_at.local(&tz);
@@ -295,7 +294,7 @@ pub fn snapshot(db: &Connection, now: Ts) -> Result<(String, Vec<String>)> {
             Some(id) => format!(" make-up for {}", name_sessions(db, id)?),
             None => String::new(),
         };
-        writeln!(
+        let _ = writeln!(
             out,
             "- {} {}–{} {} {}{} id={}{follows}",
             begin.strftime("%a %-d %b"),
@@ -305,8 +304,7 @@ pub fn snapshot(db: &Connection, now: Ts) -> Result<(String, Vec<String>)> {
             s.status,
             if s.user_locked { " locked" } else { "" },
             s.id,
-        )
-        .unwrap();
+        );
     }
 
     if let Some(w) = crate::domain::workout::active_workout(db)? {
@@ -328,16 +326,15 @@ pub fn snapshot(db: &Connection, now: Ts) -> Result<(String, Vec<String>)> {
             .collect::<rusqlite::Result<_>>()?;
         let name = w.template_snapshot.get("name").and_then(Value::as_str).unwrap_or("Workout");
         let started = w.started_at.map(|t| t.local(&tz).strftime("%H:%M").to_string()).unwrap_or_default();
-        writeln!(
+        let _ = writeln!(
             out,
             "Running workout: {name} since {started}, {} (id={}). Exercises: {}.",
             w.status,
             w.id,
             rows.join("; ")
-        )
-        .unwrap();
+        );
     } else {
-        writeln!(out, "No workout running.").unwrap();
+        let _ = writeln!(out, "No workout running.");
     }
 
     // What code sent the owner lately and is still in their chat (reminders, cards, briefings), in full:
@@ -355,13 +352,17 @@ pub fn snapshot(db: &Connection, now: Ts) -> Result<(String, Vec<String>)> {
         [now - SignedDuration::from_hours(24)],
     )?;
     if !sent.is_empty() {
-        writeln!(out, "Sent automatically in the last 24 h (the owner sees these; newest last):").unwrap();
+        let _ = writeln!(out, "Sent automatically in the last 24 h (the owner sees these; newest last):");
     }
     for m in sent.iter().rev() {
         let text = m.text.replace('\n', " / ");
         let live = m.meta_json["buttons"] == true && m.meta_json.get("settled").is_none();
-        writeln!(out, "- {} {text}{}", m.at.local(&tz).strftime("%a %H:%M"), if live { " [with buttons]" } else { "" })
-            .unwrap();
+        let _ = writeln!(
+            out,
+            "- {} {text}{}",
+            m.at.local(&tz).strftime("%a %H:%M"),
+            if live { " [with buttons]" } else { "" }
+        );
     }
 
     let mut shown = vec![];
@@ -370,22 +371,21 @@ pub fn snapshot(db: &Connection, now: Ts) -> Result<(String, Vec<String>)> {
             shown.push(e.id.clone());
         }
         crate::time::localize(&mut e.payload_json.0, &tz);
-        writeln!(
+        let _ = writeln!(
             out,
             "Open issue: {} at {} id={} {}",
             e.r#type,
             e.created_at.local(&tz).strftime("%a %H:%M"),
             e.id,
             name_sessions(db, &e.payload_json.0.to_string())?
-        )
-        .unwrap();
+        );
     }
     Ok((out, shown))
 }
 
 /// A full id, or the 8-character prefix the model usually passes.
 static SESSION_ID: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-    regex::Regex::new(r"\b[0-9a-f]{8}(-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})?\b").unwrap()
+    regex::Regex::new(r"\b[0-9a-f]{8}(-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})?\b").expect("valid regex")
 });
 
 /// Follows every planned-session id in event text or tool args with the session as it is now
@@ -404,8 +404,8 @@ pub fn name_sessions(db: &Connection, text: &str) -> Result<String> {
             PlannedSession::get(db, m.as_str())?
         };
         if let Some(s) = found {
-            write!(out, " ({} {})", s.planned_start_at.local(&tz).strftime("%a %-d %b %H:%M"), workout_name(&s))
-                .unwrap();
+            let _ =
+                write!(out, " ({} {})", s.planned_start_at.local(&tz).strftime("%a %-d %b %H:%M"), workout_name(&s));
         }
         last = m.end();
     }
@@ -569,9 +569,11 @@ mod tests {
         assert!(history(&db).unwrap().is_empty());
     }
 
-    /// A hidden tool named in the prompt or in an offered tool sends the model after a tool it isn't given.
+    /// A hidden tool named in the prompt or in an offered tool sends the model after a tool it isn't given,
+    /// and the base system prompt must stay lean so per-turn context never quietly bloats back up.
     #[test]
     fn prompt_names_only_offered_tools() {
+        assert!(SYSTEM_PROMPT.len() < 4_500, "SYSTEM_PROMPT bloated to {} chars", SYSTEM_PROMPT.len());
         let specs = crate::agent::tool_specs(true);
         let offered: Vec<&str> = specs.iter().filter_map(|s| s["function"]["name"].as_str()).collect();
         let text = format!("{SYSTEM_PROMPT}{}", Value::Array(specs.clone()));

@@ -72,27 +72,30 @@ impl SetInput {
 const NUMBER: &str = r"\d+(?:[.,]\d+)?";
 static PAIR: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(&format!(r"^(\+\s*)?({NUMBER})\s*(kg|lbs?|reps?)?\s*[x×*]\s*(\+\s*)?({NUMBER})\s*(kg|lbs?|reps?)?$"))
-        .unwrap()
+        .expect("valid regex")
 });
-static AT: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(&format!(r"^(\d+)\s*reps?\s*(?:at|@)\s*({NUMBER})\s*(kg|lbs?)?$")).unwrap());
-static REPS_ONLY: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^(\d+)\s*(?:reps?|[x×*])?$").unwrap());
+static AT: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(&format!(r"^(\d+)\s*reps?\s*(?:at|@)\s*({NUMBER})\s*(kg|lbs?)?$")).expect("valid regex")
+});
+static REPS_ONLY: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^(\d+)\s*(?:reps?|[x×*])?$").expect("valid regex"));
 const MAX_PLAUSIBLE_REPS: f64 = 30.0;
 static DURATION: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(&format!(r"^({NUMBER})\s*(h|hrs?|hours?|m|mins?|minutes?|s|secs?|seconds?)$|^(\d+):([0-5]\d)$")).unwrap()
+    Regex::new(&format!(r"^({NUMBER})\s*(h|hrs?|hours?|m|mins?|minutes?|s|secs?|seconds?)$|^(\d+):([0-5]\d)$"))
+        .expect("valid regex")
 });
-static DISTANCE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(&format!(r"^({NUMBER})\s*(km|kilomet(?:er|re)s?|m|met(?:er|re)s?)$")).unwrap());
+static DISTANCE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(&format!(r"^({NUMBER})\s*(km|kilomet(?:er|re)s?|m|met(?:er|re)s?)$")).expect("valid regex")
+});
 /// "/side", "per side", "each side", "a side", "each": reps per side say nothing the exercise doesn't.
 static PER_SIDE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\s*(?:/\s*side|(?:per|each|a)\s+side|each)\b").unwrap());
+    LazyLock::new(|| Regex::new(r"\s*(?:/\s*side|(?:per|each|a)\s+side|each)\b").expect("valid regex"));
 /// Explicit bodyweight markers ("bw", "bodyweight", "no weight", "without weight", "unweighted"),
 /// optionally parenthesised or joined by ×/x/* ("bwx12", "12xbw").
 static BODYWEIGHT: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
         r"\(?\s*(?:\b(?:body\s*weight|no\s+weight|without\s+weight|unweighted|bw)\b|(?:\b|[x×*])bw(?:\b|[x×*]))\s*\)?",
     )
-    .unwrap()
+    .expect("valid regex")
 });
 
 /// Extract reps when the message explicitly marks bodyweight. Returns `None` if no bodyweight marker

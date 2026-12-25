@@ -8,7 +8,7 @@ use super::{Ctx, Listed, Tool, ToolDef, def};
 use crate::db::models::{BlockKind, PlannedSession, SessionStatus};
 use crate::domain::calendar::{get_week, week_of};
 use crate::domain::profile::{get_profile, update_profile};
-use crate::domain::{availability, crowd, events, personal_calendar, replanning, scheduling};
+use crate::domain::{availability, crowd, personal_calendar, replanning, scheduling};
 use crate::error::Result;
 use crate::providers::http::Net;
 use crate::time::Ts;
@@ -20,12 +20,10 @@ pub fn tools() -> Vec<ToolDef> {
         def::<SessionUpdate>(),
         def::<WeekSet>(),
         def::<PlanWeek>(),
-        def::<ProfileGet>(),
         def::<ProfileUpdate>(),
         def::<Crowd>(),
         def::<PersonalCalendar>(),
         def::<AvailabilityAdd>(),
-        def::<AvailabilityList>(),
         def::<AvailabilityRemove>(),
         def::<PersonalCalendarConnect>(),
         def::<PersonalCalendarStatus>(),
@@ -33,8 +31,6 @@ pub fn tools() -> Vec<ToolDef> {
         def::<CrowdFeedback>(),
         def::<CrowdStatus>(),
         def::<CrowdForecast>(),
-        def::<EventsPending>(),
-        def::<EventAck>(),
     ]
 }
 
@@ -297,19 +293,6 @@ impl Tool for PlanWeek {
 }
 
 #[derive(Deserialize, JsonSchema)]
-pub struct ProfileGet {}
-
-impl Tool for ProfileGet {
-    const NAME: &'static str = "profile_get";
-    const DESCRIPTION: &'static str = "The owner's training constraints: timezone, sessions per week, allowed weekdays, workout window, durations, commute, rest.";
-    const LISTED: Listed = Listed::Never;
-
-    fn run(self, cx: &mut Ctx) -> Result<Value> {
-        Ok(serde_json::to_value(get_profile(cx.db)?)?)
-    }
-}
-
-#[derive(Deserialize, JsonSchema)]
 pub struct ProfileUpdate {
     /// Profile fields to change, e.g. {"weekly_target_sessions": 4, "latest_workout_finish": "21:00"}.
     pub changes: Map<String, Value>,
@@ -367,19 +350,6 @@ impl Tool for AvailabilityAdd {
             (None, None) => crate::bail!("INVALID_ARGUMENTS", "Missing end or inclusive through"),
         };
         availability::add(cx.db, start, end, self.kind, cx.now, &cx.request_id)
-    }
-}
-
-#[derive(Deserialize, JsonSchema)]
-pub struct AvailabilityList {}
-
-impl Tool for AvailabilityList {
-    const NAME: &'static str = "availability_list";
-    const DESCRIPTION: &'static str = "Away/sick/busy blocks, with whether each is in effect now.";
-    const LISTED: Listed = Listed::Never;
-
-    fn run(self, cx: &mut Ctx) -> Result<Value> {
-        Ok(json!({"blocks": availability::list_blocks(cx.db, cx.now)?}))
     }
 }
 
@@ -451,39 +421,6 @@ impl Tool for CrowdForecast {
 }
 
 #[derive(Deserialize, JsonSchema)]
-pub struct EventsPending {
-    /// Include audit events the code already handled.
-    #[serde(default)]
-    pub all: bool,
-}
-
-impl Tool for EventsPending {
-    const NAME: &'static str = "events_pending";
-    const LISTED: Listed = Listed::Never;
-    const DESCRIPTION: &'static str = "Open issues (the same as the Now snapshot); `all` adds handled audit records.";
-
-    fn run(self, cx: &mut Ctx) -> Result<Value> {
-        Ok(json!({"events": events::pending(cx.db, self.all)?}))
-    }
-}
-
-#[derive(Deserialize, JsonSchema)]
-pub struct EventAck {
-    pub event_id: String,
-}
-
-impl Tool for EventAck {
-    const LISTED: Listed = Listed::Never;
-    const NAME: &'static str = "event_ack";
-    const DESCRIPTION: &'static str =
-        "Mark an open issue handled (id from its Open issue line) once the owner knows about it.";
-
-    fn run(self, cx: &mut Ctx) -> Result<Value> {
-        events::ack(cx.db, &self.event_id, cx.now)
-    }
-}
-
-#[derive(Deserialize, JsonSchema)]
 pub struct PersonalCalendarConnect {
     /// The owner's published calendar link (webcal:// or https://, e.g. iCloud "Public Calendar").
     pub url: String,
@@ -547,6 +484,7 @@ mod tests {
 
     use super::*;
     use crate::db::Connection;
+    use crate::domain::events;
     use crate::domain::templates::{Template, import_template};
     use crate::domain::weekly::weekly_plan;
 

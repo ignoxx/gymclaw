@@ -28,7 +28,7 @@ const DATE_ONLY_HOUR: i8 = 8;
 /// No weigh-in for this long: the Sunday briefing asks for one. Never a separate message.
 const NUDGE_AFTER_DAYS: i64 = 7;
 static EXIF_STAMP: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(\d{4}):(\d{2}):(\d{2}) (\d{2}):(\d{2}):(\d{2})").unwrap());
+    LazyLock::new(|| Regex::new(r"(\d{4}):(\d{2}):(\d{2}) (\d{2}):(\d{2}):(\d{2})").expect("valid regex"));
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]

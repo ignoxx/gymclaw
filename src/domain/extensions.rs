@@ -409,7 +409,7 @@ pub fn prompt(db: &Connection) -> Result<Option<String>> {
     }
     let mut out = String::from("\n\n## Scheduled triggers (`extension` tool; ids in brackets)");
     for e in &all {
-        write!(out, "\n- [{}] {}: {}", e.id(), e.name, e.spec_json.summary()).unwrap();
+        let _ = write!(out, "\n- [{}] {}: {}", e.id(), e.name, e.spec_json.summary());
     }
     Ok(Some(out))
 }
