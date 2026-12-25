@@ -607,9 +607,14 @@ pub async fn handle_request(
         })
         .await;
         return match result {
-            Ok(Ok((body, tag))) => {
-                reply_cached(&req_headers, body, None, "application/json", "private, no-cache", Some(tag.as_bytes()))
-            }
+            Ok(Ok((body, tag))) => reply_cached(
+                &req_headers,
+                body,
+                None,
+                "application/json",
+                "private, no-cache, must-revalidate",
+                Some(tag.as_bytes()),
+            ),
             Ok(Err(e)) => {
                 tracing::warn!("dashboard {name}: {} {e}", e.code());
                 error(StatusCode::SERVICE_UNAVAILABLE)
@@ -731,7 +736,7 @@ fn public_response(path: &str, query: Option<&str>, req_headers: &HeaderMap) -> 
         let cc = if path != "/" && query_param(query, "v").as_deref() == Some(a.hash.as_str()) {
             "public, max-age=31536000, immutable"
         } else {
-            "no-cache"
+            "no-cache, must-revalidate"
         };
         reply_cached(req_headers, a.body.clone(), a.gzip.as_deref(), a.mime, cc, None)
     };
