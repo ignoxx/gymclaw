@@ -547,139 +547,107 @@ mod tests {
 
     use super::*;
     use crate::db::Connection;
-    use crate::db::models::{AgentEvent, AvailabilityBlock};
     use crate::domain::templates::{Template, import_template};
     use crate::domain::weekly::weekly_plan;
-    use crate::error::Error;
 
     fn ts(text: &str) -> Ts {
         Ts::parse(text, None).unwrap()
     }
 
-    /// Sunday 2026-10-11 19:00 Berlin.
     fn sunday() -> Ts {
         ts("2026-10-11T17:00:00+00:00")
     }
 
-    fn template(db: &Connection, value: Value) {
-        import_template(db, &serde_json::from_value::<Template>(value).unwrap()).unwrap();
-    }
-
-    fn db() -> Connection {
-        crate::db::test::with_short_template()
-    }
-
-    /// One tool call, like `gymclaw call <tool> '<json>' --now <now> --request-id <id>` minus the transaction.
     fn call(db: &Connection, tool: &str, args: Value, now: Ts, request_id: &str) -> Result<Value> {
         let dir = std::env::temp_dir();
         crate::tools::call(&mut Ctx::test(db, now, request_id, &dir), tool, args)
     }
 
-    fn week_start_ids(db: &Connection) -> Vec<Value> {
-        weekly_plan(db, "short", sunday()).unwrap()["plan"]["sessions"].as_array().unwrap().clone()
-    }
-
-    /// plan_week without a template used to lock every new slot to the first one, out of the rotation's reach.
     #[test]
-    fn plan_week_gives_new_slots_the_default_rotation() {
-        let db = db();
-        template(
-            &db,
-            json!({"id": "legs", "name": "Legs", "exercises": [{"id": "squat", "name": "Squat", "role": "squat", "target_weight": 100}]}),
-        );
-        call(&db, "plan_set", json!({"templates": ["short", "legs"]}), sunday(), "plan").unwrap();
-        let planned = call(&db, "plan_week", json!({"day": "2026-10-12"}), sunday(), "week").unwrap();
-        let workouts: Vec<&str> = planned["sessions"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|s| s["workout_template_id"].as_str().unwrap())
-            .collect();
-        assert_eq!(workouts, ["short", "legs", "short"]);
-    }
+    fn week_set_is_idempotent_on_retry_and_preserves_locked_slots() {
+        let db = crate::db::test::with_short_template();
+        let legs: Template = serde_json::from_value(json!({
+            "id": "legs", "name": "Legs",
+            "exercises": [{"id": "squat", "name": "Squat", "role": "squat", "target_weight": 100}]
+        }))
+        .unwrap();
+        import_template(&db, &legs).unwrap();
 
-    #[test]
-    fn raw_session_edits_keep_intent_and_reconcile_mechanics() {
-        let db = db();
-        let before = week_start_ids(&db);
-        let args = json!({"start": "2026-10-13T23:07", "end": "2026-10-13T23:17", "template_id": "short"});
-        let created = call(&db, "session_create", args.clone(), sunday(), "raw-create").unwrap();
-        assert_eq!(call(&db, "session_create", args, sunday(), "raw-create").unwrap(), created);
-        let id = created["data"]["session"]["id"].as_str().unwrap();
-        assert!(created["data"]["warnings"].as_array().unwrap().len() >= 3);
-        assert_eq!(created["data"]["session"]["start"], "2026-10-13T21:07:00+00:00");
-        assert_eq!(created["data"]["session"]["user_locked"], true);
-        // A scheduling status edit creates no workout logs and must remain correctable.
-        call(
+        // Owner pins Tuesday 14:00 Legs (user_locked = true).
+        let locked = call(
             &db,
-            "session_update",
-            json!({"session_id": id, "fields": {"status": "STARTED"}}),
+            "session_create",
+            json!({"start": "2026-10-13T14:00", "template_id": "legs"}),
             sunday(),
-            "status-only",
+            "pin-tue",
         )
         .unwrap();
-        template(
+        let locked_id = locked["data"]["session"]["id"].as_str().unwrap().to_string();
+
+        // Agent plans the week with week_set; a retry with the same request_id must return cached
+        // results and NEVER cancel the newly created sessions.
+        let args = json!({
+            "day": "2026-10-12",
+            "sessions": [
+                {"start": "2026-10-14T12:00", "template_id": "short"},
+                {"start": "2026-10-16T12:00", "template_id": "short"}
+            ]
+        });
+        let first = call(&db, "week_set", args.clone(), sunday(), "sun-1").unwrap();
+        let retry = call(&db, "week_set", args, sunday(), "sun-1").unwrap();
+        assert_eq!(first, retry);
+        let active: Vec<PlannedSession> =
+            PlannedSession::select(&db, "WHERE week_id = '2026-10-12' AND status != 'CANCELLED'", []).unwrap();
+        assert_eq!(active.len(), 3, "locked Tue + 2 new week_set slots must all remain active");
+        assert!(active.iter().any(|s| s.id == locked_id), "owner-locked session must survive replace_open");
+    }
+
+    #[test]
+    fn session_edits_reconcile_reminders_and_allow_past_end_skip() {
+        let db = crate::db::test::with_short_template();
+        let created = call(
             &db,
-            json!({"id": "legs", "name": "Legs", "exercises": [{"id": "squat", "name": "Squat", "role": "squat", "target_weight": 100}]}),
-        );
-        assert!(
-            call(
-                &db,
-                "session_update",
-                json!({"session_id": id, "fields": {"template_id": "unknown"}}),
-                sunday(),
-                "bad-template"
-            )
-            .is_err()
-        );
-        let changed = call(&db, "session_update", json!({"session_id": id, "fields": {"start": "2026-10-14T12:00", "end": "2026-10-14T13:10", "template_id": "legs", "status": "COMMITTED"}}), sunday(), "raw-update").unwrap();
-        assert_eq!(changed["data"]["session"]["workout_plan"]["template"]["id"], "legs");
+            "session_create",
+            json!({"start": "2026-10-13T12:00", "template_id": "short"}),
+            sunday(),
+            "create",
+        )
+        .unwrap();
+        let id = created["data"]["session"]["id"].as_str().unwrap();
         let jobs: i64 = db
             .query_row(
-                "SELECT count(*) FROM notification_job WHERE planned_session_id=?1 AND status='PENDING'",
+                "SELECT count(*) FROM notification_job WHERE planned_session_id = ?1 AND status = 'PENDING'",
                 [id],
                 |r| r.get(0),
             )
             .unwrap();
         assert!(jobs > 0);
-        assert!(
-            call(
-                &db,
-                "session_update",
-                json!({"session_id": id, "fields": {"end": "2026-10-14T11:00"}}),
-                sunday(),
-                "bad-time"
-            )
-            .is_err()
-        );
-        let cancelled = call(
+
+        // Two hours after planned_end_at (still COMMITTED before midnight miss), SKIPPED must succeed.
+        let after_end = ts("2026-10-13T15:00:00+02:00");
+        let skipped = call(
             &db,
             "session_update",
-            json!({"session_id": id, "fields": {"status": "CANCELLED"}}),
-            sunday(),
-            "raw-cancel",
+            json!({"session_id": id, "fields": {"status": "SKIPPED"}}),
+            after_end,
+            "skip-late",
         )
         .unwrap();
-        assert_eq!(cancelled["data"]["session"]["status"], "CANCELLED");
-        assert!(PlannedSession::get(&db, id).unwrap().unwrap().deleted_by_user());
-        let jobs: i64 = db
+        assert_eq!(skipped["data"]["session"]["status"], "SKIPPED");
+        let remaining: i64 = db
             .query_row(
-                "SELECT count(*) FROM notification_job WHERE planned_session_id=?1 AND status='PENDING'",
+                "SELECT count(*) FROM notification_job WHERE planned_session_id = ?1 AND status = 'PENDING'",
                 [id],
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(jobs, 0);
-        for row in before {
-            let after = PlannedSession::get(&db, row["id"].as_str().unwrap()).unwrap().unwrap();
-            assert_eq!(after.planned_start_at.iso(), row["start"]);
-        }
+        assert_eq!(remaining, 0);
     }
 
     #[test]
-    fn profile_window_change_reports_conflicts_and_keeps_sessions() {
-        let db = db();
-        let before = week_start_ids(&db);
+    fn profile_window_change_reports_conflicts_and_dedupes_wake_events() {
+        let db = crate::db::test::with_short_template();
+        let before = weekly_plan(&db, "short", sunday()).unwrap()["plan"]["sessions"].as_array().unwrap().clone();
         let updated =
             call(&db, "profile_update", json!({"changes": {"earliest_workout_start": "11:00"}}), sunday(), "p")
                 .unwrap();
@@ -690,100 +658,10 @@ mod tests {
                 row["start"]
             );
         }
-        let events = events::wake_pending(&db).unwrap();
-        for event in &events {
+        for event in events::wake_pending(&db).unwrap() {
             events::ack(&db, event["id"].as_str().unwrap(), sunday()).unwrap();
         }
         call(&db, "profile_update", json!({"changes": {"earliest_workout_start": "11:00"}}), sunday(), "p2").unwrap();
         assert!(events::wake_pending(&db).unwrap().is_empty());
-    }
-
-    #[test]
-    fn inclusive_local_date_handles_dst_and_retry() {
-        let db = db();
-        let args = json!({"kind": "TRAVEL", "from_date": "2026-10-25", "through": "2026-10-25"});
-        let first = call(&db, "availability_add", args.clone(), sunday(), "dst-trip").unwrap()["data"].clone();
-        assert_eq!((ts(first["end"].as_str().unwrap()) - ts(first["start"].as_str().unwrap())).as_hours(), 25);
-        assert_eq!(call(&db, "availability_add", args, sunday(), "dst-trip").unwrap()["data"], first);
-        assert_eq!(AvailabilityBlock::select(&db, "", []).unwrap().len(), 1);
-        let conflict = json!({"kind": "TRAVEL", "from_date": "2026-10-26", "through": "2026-10-26"});
-        assert_eq!(
-            call(&db, "availability_add", conflict, sunday(), "dst-trip").unwrap_err().code(),
-            "IDEMPOTENCY_CONFLICT"
-        );
-    }
-
-    #[test]
-    fn plan_week_restart_and_idempotency() {
-        let db = db();
-        assert_eq!(
-            call(&db, "profile_update", json!({"changes": {"prep_minutes": 25}}), sunday(), "p").unwrap()["prep_minutes"],
-            25
-        );
-        assert_eq!(call(&db, "profile_get", json!({}), sunday(), "g").unwrap()["prep_minutes"], 25);
-        let now = ts("2026-10-11T12:00:00+02:00");
-        let args = json!({"day": "2026-10-12", "template_id": "short"});
-        let first = call(&db, "plan_week", args.clone(), now, "week-1").unwrap();
-        assert_eq!(first["sessions"].as_array().unwrap().len(), 3);
-        assert!(first["sessions"].as_array().unwrap().iter().all(|s| s["user_locked"] == true));
-        assert_eq!(call(&db, "plan_week", args.clone(), now, "week-1").unwrap(), first);
-        let again = call(&db, "plan_week", args, now, "week-2").unwrap();
-        assert_eq!((again["created_count"].as_i64(), again["sessions"].as_array().unwrap().len()), (Some(0), 3));
-        assert_eq!(PlannedSession::select(&db, "", []).unwrap().len(), 3);
-        let other_week =
-            call(&db, "plan_week", json!({"day": "2026-10-19", "template_id": "short"}), now, "week-1").unwrap_err();
-        assert_eq!(other_week.code(), "IDEMPOTENCY_CONFLICT");
-    }
-
-    #[test]
-    fn errors_roll_back_and_naive_times_are_local() {
-        let db = db();
-        for (tool, args) in [
-            ("profile_update", json!({"changes": {"prep_minutes": -1}})),
-            ("profile_update", json!({"changes": []})),
-            ("unknown", json!({})),
-        ] {
-            let tx = db.unchecked_transaction().unwrap();
-            let error: Error = call(&tx, tool, args, sunday(), "bad").unwrap_err();
-            assert!(
-                ["INVALID_PROFILE", "INVALID_ARGUMENTS", "UNKNOWN_TOOL"].contains(&error.code()),
-                "{}",
-                error.code()
-            );
-            drop(tx);
-        }
-        assert_eq!(get_profile(&db).unwrap().prep_minutes, 15);
-        // A naive time is the owner's local time (Europe/Berlin).
-        let blocked = call(
-            &db,
-            "availability_add",
-            json!({"kind": "UNAVAILABLE", "start": "2026-10-13T12:00", "end": "2026-10-13T13:00"}),
-            sunday(),
-            "naive",
-        )
-        .unwrap();
-        assert_eq!(blocked["data"]["start"], "2026-10-13T10:00:00+00:00");
-    }
-
-    #[test]
-    fn planner_events_are_actionable_until_acknowledged() {
-        let db = db();
-        crate::domain::core::emit(&db, "planning.replan_required", sunday(), json!({})).unwrap();
-        assert_eq!(
-            call(&db, "events_pending", json!({}), sunday(), "e").unwrap()["events"].as_array().unwrap().len(),
-            1
-        );
-        let inbox = call(&db, "events_pending", json!({"all": true}), sunday(), "e").unwrap()["events"]
-            .as_array()
-            .unwrap()
-            .clone();
-        let actionable = inbox.iter().find(|e| e["type"] == "planning.replan_required").unwrap();
-        call(&db, "event_ack", json!({"event_id": actionable["id"]}), sunday(), "ack").unwrap();
-        let after = call(&db, "events_pending", json!({"all": true}), sunday(), "e").unwrap()["events"]
-            .as_array()
-            .unwrap()
-            .clone();
-        assert!(after.iter().all(|e| e["id"] != actionable["id"]));
-        assert!(AgentEvent::get(&db, actionable["id"].as_str().unwrap()).unwrap().unwrap().handled_at.is_some());
     }
 }

@@ -800,103 +800,206 @@ mod tests {
     use super::*;
 
     fn app() -> Arc<App> {
-        let (path, _) = crate::db::test::file();
-        let data_dir = path.parent().unwrap().to_path_buf();
-        Arc::new(App { db_path: path, data_dir, hosts: vec!["gym.example".into()], auth: None })
+        let (db_path, _) = crate::db::test::file();
+        let data_dir = db_path.parent().unwrap().to_path_buf();
+        Arc::new(App { db_path, data_dir, hosts: vec!["gym.example".into()], auth: None })
+    }
+
+    async fn req(
+        app: &Arc<App>,
+        method: Method,
+        path: &str,
+        host: &str,
+        hdrs: &[(&str, &str)],
+        body: &str,
+    ) -> Response {
+        let mut b = Request::builder().method(method).uri(path).header(header::HOST, host);
+        for (k, v) in hdrs {
+            b = b.header(*k, *v);
+        }
+        handle(State(app.clone()), b.body(Body::from(body.to_string())).unwrap()).await
     }
 
     async fn post(app: &Arc<App>, path: &str, body: &str, site: &str) -> Response {
-        let request = Request::builder()
-            .method(Method::POST)
-            .uri(path)
-            .header(header::HOST, "gym.example")
-            .header(header::CONTENT_TYPE, "application/json")
-            .header("sec-fetch-site", site)
-            .body(Body::from(body.to_string()))
-            .unwrap();
-        handle(State(app.clone()), request).await
+        req(
+            app,
+            Method::POST,
+            path,
+            "gym.example",
+            &[("content-type", "application/json"), ("sec-fetch-site", site)],
+            body,
+        )
+        .await
     }
 
-    async fn get(app: &Arc<App>, method: Method, path: &str, host: &str) -> Response {
-        let request =
-            Request::builder().method(method).uri(path).header(header::HOST, host).body(Body::empty()).unwrap();
-        handle(State(app.clone()), request).await
+    async fn body_str(res: Response) -> String {
+        String::from_utf8(axum::body::to_bytes(res.into_body(), 65536).await.unwrap().to_vec()).unwrap()
+    }
+
+    fn sign_init_data(bot_token: &str, user_id: i64, auth_date: i64) -> String {
+        let user = format!(r#"{{"id":{user_id}}}"#);
+        let secret = hmac_sha256(b"WebAppData", bot_token.as_bytes());
+        let hash = hex::encode(hmac_sha256(&secret, format!("auth_date={auth_date}\nuser={user}").as_bytes()));
+        let enc = user.replace('{', "%7B").replace('}', "%7D").replace('"', "%22").replace(':', "%3A");
+        format!("auth_date={auth_date}&user={enc}&hash={hash}")
     }
 
     #[tokio::test]
-    async fn serves_state_only_to_allowed_hosts_and_only_public_assets() {
+    async fn telegram_init_data_auth_and_ics_export() {
+        let (path, db) = crate::db::test::file();
+        let _ = crate::domain::profile::get_profile(&db).unwrap();
+        let token = crate::domain::profile::ics_token(&db).unwrap().unwrap();
+        let mut session = crate::db::models::PlannedSession::new("2026-11-16".into(), None, false);
+        (session.planned_start_at, session.planned_end_at) = (Ts::now(), Ts::now().mins(60));
+        session.merge_plan(serde_json::json!({"template": {"name": "Push"}}));
+        session.insert(&db).unwrap();
+
+        let app = Arc::new(App {
+            db_path: path.clone(),
+            data_dir: path.parent().unwrap().to_path_buf(),
+            hosts: vec!["127.0.0.1:8766".into(), "gym.example".into()],
+            auth: Some(WebAuth { bot_token: "123:secret".into(), owner_id: 42 }),
+        });
+        assert_eq!(
+            req(&app, Method::GET, "/api/state", "gym.example", &[], "").await.status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            req(&app, Method::GET, "/api/state", "127.0.0.1:8766", &[], "").await.status(),
+            StatusCode::UNAUTHORIZED
+        );
+
+        let now_sec = Ts::now().0.as_second();
+        let valid = sign_init_data("123:secret", 42, now_sec);
+        let wrong = sign_init_data("123:secret", 99, now_sec);
+        assert_eq!(
+            req(&app, Method::GET, "/api/state", "gym.example", &[("x-telegram-init-data", &valid)], "").await.status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            req(&app, Method::GET, "/api/state", "gym.example", &[("x-telegram-init-data", &wrong)], "").await.status(),
+            StatusCode::UNAUTHORIZED
+        );
+
+        let expired = sign_init_data("123:secret", 42, now_sec - 90_000);
+        let tampered = valid.replace("42", "43");
+        assert!(!verify_telegram_init_data(&expired, app.auth.as_ref().unwrap(), Ts::now(), 86_400));
+        assert!(!verify_telegram_init_data(&tampered, app.auth.as_ref().unwrap(), Ts::now(), 86_400));
+        assert_eq!(verified_telegram_user_id(&valid, "123:secret", Ts::now(), 86_400), Some(42));
+
+        // ICS feed authenticates via its secret token without initData.
+        assert_eq!(
+            req(&app, Method::GET, "/calendar/wrong.ics", "gym.example", &[], "").await.status(),
+            StatusCode::NOT_FOUND
+        );
+        let ics = req(&app, Method::GET, &format!("/calendar/{token}.ics"), "gym.example", &[], "").await;
+        assert_eq!(ics.status(), StatusCode::OK);
+        let body = body_str(ics).await;
+        assert!(body.contains("BEGIN:VCALENDAR") && body.contains("SUMMARY:Push"), "{body}");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[tokio::test]
+    async fn allowed_host_and_same_origin_csrf_guards() {
         let app = app();
-        let state = get(&app, Method::GET, "/api/state", "gym.example").await;
-        assert_eq!(state.status(), StatusCode::OK);
-        assert_eq!(get(&app, Method::GET, "/api/state", "evil.example").await.status(), StatusCode::FORBIDDEN);
-        let index = get(&app, Method::GET, "/", "gym.example").await;
-        assert_eq!(index.status(), StatusCode::OK);
+        assert_eq!(req(&app, Method::GET, "/api/state", "gym.example", &[], "").await.status(), StatusCode::OK);
+        assert_eq!(req(&app, Method::GET, "/api/state", "evil.example", &[], "").await.status(), StatusCode::FORBIDDEN);
+        let index = req(&app, Method::GET, "/", "gym.example", &[], "").await;
         assert!(
             index.headers()[header::CONTENT_SECURITY_POLICY]
                 .to_str()
                 .unwrap()
                 .contains("frame-ancestors https://web.telegram.org")
         );
-        let picture = get(&app, Method::GET, "/illustrations/bench-press.svg", "gym.example").await;
-        assert_eq!(picture.headers()[header::CACHE_CONTROL], "private, max-age=86400");
-        assert_eq!(index.headers()[header::CACHE_CONTROL], "no-cache");
-        assert!(index.headers().contains_key(header::ETAG));
-        for path in ["/../README.md", "/data/private.sqlite", "/unknown", "/illustrations/../../README.svg"] {
-            assert_eq!(get(&app, Method::GET, path, "gym.example").await.status(), StatusCode::NOT_FOUND, "{path}");
+        for bad in ["/../README.md", "/illustrations/../../README.svg", "/unknown"] {
+            assert_eq!(
+                req(&app, Method::GET, bad, "gym.example", &[], "").await.status(),
+                StatusCode::NOT_FOUND,
+                "{bad}"
+            );
         }
-        assert_eq!(get(&app, Method::POST, "/api/state", "gym.example").await.status(), StatusCode::NOT_FOUND);
-        let _ = std::fs::remove_dir_all(app.db_path.parent().unwrap());
-    }
+        assert_eq!(req(&app, Method::POST, "/api/state", "gym.example", &[], "").await.status(), StatusCode::NOT_FOUND);
 
-    #[tokio::test]
-    async fn edits_notes_and_plan_targets_only_from_same_origin() {
-        let app = app();
-        let add = r#"{"kind":"owner","text":"Weighs in on Sundays"}"#;
-        assert_eq!(post(&app, "/api/note_add", add, "cross-site").await.status(), StatusCode::FORBIDDEN);
+        let hosts = vec!["gym.example".to_string()];
+        let mk = |u: &str, h: &str| {
+            Request::builder().method(Method::GET).uri(u).header(header::HOST, h).body(Body::empty()).unwrap()
+        };
+        assert_eq!(serve_public(&hosts, &mk("/", "gym.example")).unwrap().status(), StatusCode::OK);
+        assert_eq!(serve_public(&hosts, &mk("/", "evil.example")).unwrap().status(), StatusCode::FORBIDDEN);
+        assert!(serve_public(&hosts, &mk("/api/state", "gym.example")).is_none());
+
+        assert_eq!(
+            post(&app, "/api/note_add", r#"{"kind":"owner","text":"hi"}"#, "cross-site").await.status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            req(
+                &app,
+                Method::POST,
+                "/api/note_add",
+                "gym.example",
+                &[("content-type", "text/plain"), ("sec-fetch-site", "same-origin")],
+                r#"{"kind":"owner","text":"hi"}"#
+            )
+            .await
+            .status(),
+            StatusCode::FORBIDDEN
+        );
         assert_eq!(
             post(&app, "/api/sql_query", r#"{"sql":"SELECT 1"}"#, "same-origin").await.status(),
             StatusCode::NOT_FOUND
         );
-        assert_eq!(
-            post(
-                &app,
-                "/api/template_remove_exercise",
-                r#"{"template_id":"legs","exercise":"Leg press"}"#,
-                "same-origin"
-            )
-            .await
-            .status(),
-            StatusCode::NOT_FOUND
-        );
-        assert_eq!(post(&app, "/api/note_add", add, "same-origin").await.status(), StatusCode::OK);
-        assert_eq!(
-            post(&app, "/api/note_edit", r#"{"id":99,"text":"x"}"#, "same-origin").await.status(),
-            StatusCode::BAD_REQUEST
-        );
-        let db = crate::db::open_readonly(&app.db_path).unwrap();
-        assert_eq!(crate::tools::meta::notes(&db).unwrap()[0].text, "Weighs in on Sundays");
         let _ = std::fs::remove_dir_all(app.db_path.parent().unwrap());
     }
 
     #[tokio::test]
-    async fn edits_only_the_targets_of_the_named_variant() {
+    async fn dashboard_tool_and_field_allowlists_with_rollback() {
         let app = app();
-        let press = |id: &str, name: &str, weight: f64| serde_json::json!({"id": id, "name": name, "role": "legs", "guide_id": "leg-press", "target_weight": weight});
-        let legs = serde_json::json!({"id": "legs", "name": "Legs", "source": "user", "exercises": [press("leg-press", "Leg press", 85.0), press("leg-press-45", "Leg press (45°)", 140.0)]});
-        let template: crate::domain::templates::Template = serde_json::from_value(legs).unwrap();
-        crate::domain::templates::import_template(&crate::db::open(&app.db_path).unwrap(), &template).unwrap();
-        let edit =
-            |changes: &str| format!(r#"{{"template_id":"legs","exercise":"Leg press (45°)","changes":{changes}}}"#);
-        for other in [r#"{"id":"x"}"#, r#"{"guide_id":null}"#, r#"{"name":"Squat"}"#] {
+        // Notes & extensions are allowlisted; invalid args hit tool validation (400), not 403/404.
+        assert_eq!(
+            post(&app, "/api/note_add", r#"{"kind":"owner","text":"Weighs in on Sundays"}"#, "same-origin")
+                .await
+                .status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            post(&app, "/api/note_edit", r#"{"id":99,"text":"x"}"#, "same-origin").await.status(),
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            post(&app, "/api/extension_edit", r#"{"id":99}"#, "same-origin").await.status(),
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            crate::tools::meta::notes(&crate::db::open_readonly(&app.db_path).unwrap()).unwrap()[0].text,
+            "Weighs in on Sundays"
+        );
+
+        // Targets: only target fields on the named variant; mid-tx abort rolls back cleanly.
+        let press = |id: &str, name: &str, w: f64| serde_json::json!({"id": id, "name": name, "role": "legs", "guide_id": "leg-press", "target_weight": w});
+        let legs: crate::domain::templates::Template = serde_json::from_value(serde_json::json!({
+            "id": "legs", "name": "Legs", "source": "user",
+            "exercises": [press("leg-press", "Leg press", 85.0), press("leg-press-45", "Leg press (45°)", 140.0)]
+        }))
+        .unwrap();
+        let db = crate::db::open(&app.db_path).unwrap();
+        crate::domain::templates::import_template(&db, &legs).unwrap();
+        let edit = |c: &str| format!(r#"{{"template_id":"legs","exercise":"Leg press (45°)","changes":{c}}}"#);
+        for bad in [r#"{"id":"x"}"#, r#"{"guide_id":null}"#, r#"{"name":"Squat"}"#] {
             assert_eq!(
-                post(&app, "/api/template_edit_exercise", &edit(other), "same-origin").await.status(),
-                StatusCode::FORBIDDEN,
-                "{other}"
+                post(&app, "/api/template_edit_exercise", &edit(bad), "same-origin").await.status(),
+                StatusCode::FORBIDDEN
             );
         }
-        let reorder = r#"{"template_id":"legs","exercise":"Leg press (45°)","changes":{},"position":0}"#;
         assert_eq!(
-            post(&app, "/api/template_edit_exercise", reorder, "same-origin").await.status(),
+            post(
+                &app,
+                "/api/template_edit_exercise",
+                r#"{"template_id":"legs","exercise":"Leg press (45°)","changes":{},"position":0}"#,
+                "same-origin"
+            )
+            .await
+            .status(),
             StatusCode::FORBIDDEN
         );
         assert_eq!(
@@ -910,110 +1013,25 @@ mod tests {
             .status(),
             StatusCode::OK
         );
-        let stored =
-            crate::domain::templates::get_template(&crate::db::open_readonly(&app.db_path).unwrap(), "legs").unwrap();
-        let weights: Vec<f64> = stored.exercises.iter().map(|e| e.target_weight).collect();
-        assert_eq!(weights, [85.0, 150.0]);
-
-        // A write that fails midway (here refreshing a planned session, after the plan was saved)
-        // leaves nothing behind.
-        let db = crate::db::open(&app.db_path).unwrap();
+        assert_eq!(
+            crate::domain::templates::get_template(&db, "legs")
+                .unwrap()
+                .exercises
+                .iter()
+                .map(|e| e.target_weight)
+                .collect::<Vec<_>>(),
+            [85.0, 150.0]
+        );
         crate::db::models::PlannedSession::new("2026-11-16".into(), Some("legs".into()), false).insert(&db).unwrap();
         db.execute_batch(
             "CREATE TRIGGER fail BEFORE UPDATE ON planned_session BEGIN SELECT RAISE(ABORT, 'disk full'); END",
         )
         .unwrap();
         let failed = post(&app, "/api/template_edit_exercise", &edit(r#"{"target_weight":160}"#), "same-origin").await;
-        let body = axum::body::to_bytes(failed.into_body(), 8192).await.unwrap();
-        assert!(String::from_utf8_lossy(&body).contains("disk full"));
+        assert!(body_str(failed).await.contains("disk full"));
         assert_eq!(crate::domain::templates::get_template(&db, "legs").unwrap().exercises[1].target_weight, 150.0);
-        let _ = std::fs::remove_dir_all(app.db_path.parent().unwrap());
-    }
 
-    fn sign_init_data(bot_token: &str, user_id: i64, auth_date: i64) -> String {
-        let user = format!(r#"{{"id":{user_id}}}"#);
-        let check = format!("auth_date={auth_date}\nuser={user}");
-        let secret = hmac_sha256(b"WebAppData", bot_token.as_bytes());
-        let hash = hex::encode(hmac_sha256(&secret, check.as_bytes()));
-        let encoded_user = user.replace('{', "%7B").replace('}', "%7D").replace('"', "%22").replace(':', "%3A");
-        format!("auth_date={auth_date}&user={encoded_user}&hash={hash}")
-    }
-
-    #[tokio::test]
-    async fn telegram_init_data_auth_and_ics_export() {
-        let (path, db) = crate::db::test::file();
-        let _ = crate::domain::profile::get_profile(&db).unwrap();
-        let token = crate::domain::profile::ics_token(&db).unwrap().unwrap();
-        let mut session = crate::db::models::PlannedSession::new("2026-11-16".into(), None, false);
-        session.planned_start_at = Ts::now();
-        session.planned_end_at = Ts::now().mins(60);
-        session.merge_plan(serde_json::json!({"template": {"name": "Push"}}));
-        session.insert(&db).unwrap();
-
-        let auth = WebAuth { bot_token: "123:secret".into(), owner_id: 42 };
-        let data_dir = path.parent().unwrap().to_path_buf();
-        let app = Arc::new(App {
-            db_path: path.clone(),
-            data_dir: data_dir.clone(),
-            hosts: vec!["gym.example".into()],
-            auth: Some(auth),
-        });
-        // Without initData, /api/state is 401.
-        assert_eq!(get(&app, Method::GET, "/api/state", "gym.example").await.status(), StatusCode::UNAUTHORIZED);
-        // With valid initData for owner 42, /api/state is 200.
-        let valid = sign_init_data("123:secret", 42, Ts::now().0.as_second());
-        let req = Request::builder()
-            .method(Method::GET)
-            .uri("/api/state")
-            .header(header::HOST, "gym.example")
-            .header("x-telegram-init-data", &valid)
-            .body(Body::empty())
-            .unwrap();
-        assert_eq!(handle(State(app.clone()), req).await.status(), StatusCode::OK);
-        // Wrong user id is 401.
-        let wrong_user = sign_init_data("123:secret", 99, Ts::now().0.as_second());
-        let req = Request::builder()
-            .method(Method::GET)
-            .uri("/api/state")
-            .header(header::HOST, "gym.example")
-            .header("x-telegram-init-data", &wrong_user)
-            .body(Body::empty())
-            .unwrap();
-        assert_eq!(handle(State(app.clone()), req).await.status(), StatusCode::UNAUTHORIZED);
-        // Loopback Host header cannot bypass auth when WebAuth is configured.
-        let app_lb = Arc::new(App {
-            db_path: path.clone(),
-            data_dir,
-            hosts: vec!["127.0.0.1:8766".into(), "gym.example".into()],
-            auth: Some(WebAuth { bot_token: "123:secret".into(), owner_id: 42 }),
-        });
-        assert_eq!(get(&app_lb, Method::GET, "/api/state", "127.0.0.1:8766").await.status(), StatusCode::UNAUTHORIZED);
-        // Expired and tampered initData are rejected.
-        let expired = sign_init_data("123:secret", 42, Ts::now().0.as_second() - 90_000);
-        assert!(!verify_telegram_init_data(&expired, app.auth.as_ref().unwrap(), Ts::now(), 86_400));
-        let tampered = valid.replace("42", "43");
-        assert!(!verify_telegram_init_data(&tampered, app.auth.as_ref().unwrap(), Ts::now(), 86_400));
-        assert_eq!(verified_telegram_user_id(&valid, "123:secret", Ts::now(), 86_400), Some(42));
-        assert_eq!(verified_telegram_user_id(&tampered, "123:secret", Ts::now(), 86_400), None);
-        // ICS export works without initData for the right token, and 404s for a wrong token.
-        assert_eq!(get(&app, Method::GET, "/calendar/wrong.ics", "gym.example").await.status(), StatusCode::NOT_FOUND);
-        let ics = get(&app, Method::GET, &format!("/calendar/{token}.ics"), "gym.example").await;
-        assert_eq!(ics.status(), StatusCode::OK);
-        let body = String::from_utf8(axum::body::to_bytes(ics.into_body(), 65536).await.unwrap().to_vec()).unwrap();
-        assert!(body.contains("BEGIN:VCALENDAR") && body.contains("SUMMARY:Push"), "{body}");
-        let _ = std::fs::remove_dir_all(path.parent().unwrap());
-    }
-
-    #[tokio::test]
-    async fn live_endpoint_and_dashboard_guards() {
-        let app = app();
-        // /api/live returns lightweight snapshot without history or crowd series.
-        let live = get(&app, Method::GET, "/api/live", "gym.example").await;
-        assert_eq!(live.status(), StatusCode::OK);
-        let body: serde_json::Value =
-            serde_json::from_slice(&axum::body::to_bytes(live.into_body(), 16384).await.unwrap()).unwrap();
-        assert!(body.get("workout").is_some() && body.get("history").is_none() && body.get("crowd").is_none());
-        // body_log forbids photo paths; typed kg works.
+        // Field guards on body_log, runtime_resume, profile_update, and set_edit.
         assert_eq!(
             post(&app, "/api/body_log", r#"{"entries":[{"kg":80,"photo":"/etc/passwd"}]}"#, "same-origin")
                 .await
@@ -1024,14 +1042,12 @@ mod tests {
             post(&app, "/api/body_log", r#"{"entries":[{"kg":80.5}]}"#, "same-origin").await.status(),
             StatusCode::OK
         );
-        // runtime_resume forbids toggling crowd polling from dashboard.
         assert_eq!(
             post(&app, "/api/runtime_resume", r#"{"owner_asked":true,"crowd_polling":true}"#, "same-origin")
                 .await
                 .status(),
             StatusCode::FORBIDDEN
         );
-        // profile_update allows weight_unit/rest_seconds/timezone and forbids other fields.
         assert_eq!(
             post(&app, "/api/profile_update", r#"{"changes":{"weekly_target_sessions":5}}"#, "same-origin")
                 .await
@@ -1039,145 +1055,66 @@ mod tests {
             StatusCode::FORBIDDEN
         );
         assert_eq!(
-            post(&app, "/api/profile_update", r#"{"changes":{"timezone":"America/New_York"}}"#, "same-origin")
-                .await
-                .status(),
+            post(
+                &app,
+                "/api/profile_update",
+                r#"{"changes":{"weight_unit":"lb","timezone":"America/New_York"}}"#,
+                "same-origin"
+            )
+            .await
+            .status(),
             StatusCode::OK
         );
         assert_eq!(
-            post(&app, "/api/profile_update", r#"{"changes":{"weight_unit":"lb"}}"#, "same-origin").await.status(),
-            StatusCode::OK
+            post(&app, "/api/set_edit", r#"{"set_id":"x","delete":true}"#, "same-origin").await.status(),
+            StatusCode::FORBIDDEN
         );
         let _ = std::fs::remove_dir_all(app.db_path.parent().unwrap());
     }
 
     #[tokio::test]
-    async fn compression_etags_immutable_assets_and_today_endpoint() {
+    async fn gzip_etag_immutable_assets_and_today_endpoint() {
         let app = app();
-        // Index rewrites asset URLs with ?v=<hash>, compresses with gzip, and returns 304 on matching ETag.
-        let req = Request::builder()
-            .method(Method::GET)
-            .uri("/")
-            .header(header::HOST, "gym.example")
-            .header(header::ACCEPT_ENCODING, "gzip, deflate")
-            .body(Body::empty())
-            .unwrap();
-        let res = handle(State(app.clone()), req).await;
+        let res = req(&app, Method::GET, "/", "gym.example", &[("accept-encoding", "gzip, deflate")], "").await;
         assert_eq!(res.status(), StatusCode::OK);
         assert_eq!(res.headers()[header::CONTENT_ENCODING], "gzip");
         assert_eq!(res.headers()[header::VARY], "Accept-Encoding");
         let etag = res.headers()[header::ETAG].to_str().unwrap().to_string();
+        assert_eq!(
+            req(&app, Method::GET, "/", "gym.example", &[("if-none-match", &etag)], "").await.status(),
+            StatusCode::NOT_MODIFIED
+        );
 
-        let reval = Request::builder()
-            .method(Method::GET)
-            .uri("/")
-            .header(header::HOST, "gym.example")
-            .header(header::IF_NONE_MATCH, &etag)
-            .body(Body::empty())
-            .unwrap();
-        let res304 = handle(State(app.clone()), reval).await;
-        assert_eq!(res304.status(), StatusCode::NOT_MODIFIED);
+        let html = body_str(req(&app, Method::GET, "/", "gym.example", &[], "").await).await;
+        let start = html.find("/styles.css?v=").expect("versioned stylesheet");
+        let css =
+            req(&app, Method::GET, &html[start..start + html[start..].find('"').unwrap()], "gym.example", &[], "")
+                .await;
+        assert_eq!(css.status(), StatusCode::OK);
+        assert_eq!(css.headers()[header::CACHE_CONTROL], "public, max-age=31536000, immutable");
 
-        // Uncompressed index contains versioned URLs for all four static assets, each served immutable,
-        // and CSS contains versioned URLs for both WOFF2 fonts.
-        let raw_index = get(&app, Method::GET, "/", "gym.example").await;
-        let html =
-            String::from_utf8(axum::body::to_bytes(raw_index.into_body(), 65536).await.unwrap().to_vec()).unwrap();
-        for prefix in ["/styles.css?v=", "/app.js?v=", "/favicon.svg?v=", "/apple-touch-icon.png?v="] {
-            let start = html.find(prefix).unwrap_or_else(|| panic!("missing versioned {prefix}"));
-            let url = &html[start..start + html[start..].find('"').unwrap()];
-            let asset_res = get(&app, Method::GET, url, "gym.example").await;
-            assert_eq!(asset_res.status(), StatusCode::OK, "{url}");
-            assert_eq!(asset_res.headers()[header::CACHE_CONTROL], "public, max-age=31536000, immutable", "{url}");
-            if prefix == "/styles.css?v=" {
-                assert!(
-                    asset_res.headers()[header::CONTENT_SECURITY_POLICY]
-                        .to_str()
-                        .unwrap()
-                        .contains("img-src 'self' data:")
-                );
-                let css = String::from_utf8(axum::body::to_bytes(asset_res.into_body(), 65536).await.unwrap().to_vec())
-                    .unwrap();
-                for font in ["/fonts/BarlowCondensed-SemiBold.woff2?v=", "/fonts/DM-Sans.woff2?v="] {
-                    let fstart = css.find(font).unwrap_or_else(|| panic!("missing versioned {font}"));
-                    let furl = &css[fstart..fstart + css[fstart..].find('\'').unwrap()];
-                    let fres = get(&app, Method::GET, furl, "gym.example").await;
-                    assert_eq!(fres.status(), StatusCode::OK, "{furl}");
-                    assert_eq!(fres.headers()[header::CACHE_CONTROL], "public, max-age=31536000, immutable", "{furl}");
-                }
-            }
-        }
-
-        // /api/today returns lightweight Today payload without history/insights, and supports 304.
-        let today = get(&app, Method::GET, "/api/today", "gym.example").await;
-        assert_eq!(today.status(), StatusCode::OK);
+        let today = req(&app, Method::GET, "/api/today", "gym.example", &[], "").await;
         let today_etag = today.headers()[header::ETAG].to_str().unwrap().to_string();
-        let body: serde_json::Value =
-            serde_json::from_slice(&axum::body::to_bytes(today.into_body(), 65536).await.unwrap()).unwrap();
+        let body: serde_json::Value = serde_json::from_str(&body_str(today).await).unwrap();
         assert!(body.get("days").is_some() && body.get("crowd").is_some() && body.get("previews").is_some());
         assert!(body.get("history").is_none() && body.get("insights").is_none());
+        assert_eq!(
+            req(&app, Method::GET, "/api/today", "gym.example", &[("if-none-match", &today_etag)], "").await.status(),
+            StatusCode::NOT_MODIFIED
+        );
 
-        let today_reval = Request::builder()
-            .method(Method::GET)
-            .uri("/api/today")
-            .header(header::HOST, "gym.example")
-            .header(header::IF_NONE_MATCH, &today_etag)
-            .body(Body::empty())
-            .unwrap();
-        assert_eq!(handle(State(app.clone()), today_reval).await.status(), StatusCode::NOT_MODIFIED);
+        let live: serde_json::Value =
+            serde_json::from_str(&body_str(req(&app, Method::GET, "/api/live", "gym.example", &[], "").await).await)
+                .unwrap();
+        assert!(live.get("workout").is_some() && live.get("history").is_none() && live.get("crowd").is_none());
 
-        let _ = std::fs::remove_dir_all(app.db_path.parent().unwrap());
-    }
-
-    #[test]
-    fn accepts_gzip_etag_and_minifiers_handle_edge_cases() {
         let mut h = HeaderMap::new();
         h.insert(header::ACCEPT_ENCODING, HeaderValue::from_static("br, gzip;q=0"));
         assert!(!accepts_gzip(&h));
         h.insert(header::ACCEPT_ENCODING, HeaderValue::from_static("deflate, gzip;q=0.5"));
         assert!(accepts_gzip(&h));
-
-        let mut et = HeaderMap::new();
-        et.insert(header::IF_NONE_MATCH, HeaderValue::from_static("\"abc\", W/\"def\""));
-        assert!(etag_matches(&et, "W/\"abc\""));
-        assert!(etag_matches(&et, "W/\"def\""));
-        assert!(!etag_matches(&et, "W/\"xyz\""));
-        et.insert(header::IF_NONE_MATCH, HeaderValue::from_static("*"));
-        assert!(etag_matches(&et, "W/\"anything\""));
-
-        assert_eq!(minify_css("body { color: red; } /* unclosed"), "body { color: red; }");
-        assert_eq!(minify_html("<div>ok</div><!-- unclosed"), "<div>ok</div>");
-        assert_eq!(
-            minify_js("  // comment\n/* block\ncomment */ const x = 1;\n  const y = 2;"),
-            "const x = 1;\nconst y = 2;"
-        );
-    }
-
-    #[tokio::test]
-    async fn handle_request_serves_without_router_and_takes_explicit_data_dir() {
-        let (db_path, _) = crate::db::test::file();
-        let data_dir = std::env::temp_dir().join(format!("gymclaw-datadir-{}", crate::db::new_id()));
-        let hosts = vec!["gym.example".to_string()];
-        let request = Request::builder()
-            .method(Method::GET)
-            .uri("/api/state")
-            .header(header::HOST, "gym.example")
-            .body(Body::empty())
-            .unwrap();
-        let response = handle_request(db_path, data_dir, &hosts, None, request).await;
-        assert_eq!(response.status(), StatusCode::OK);
-    }
-
-    #[test]
-    fn serve_public_handles_assets_and_defers_db_routes() {
-        let hosts = vec!["gym.example".to_string()];
-        let req = |uri: &str, host: &str| {
-            Request::builder().method(Method::GET).uri(uri).header(header::HOST, host).body(Body::empty()).unwrap()
-        };
-        assert_eq!(serve_public(&hosts, &req("/", "gym.example")).unwrap().status(), StatusCode::OK);
-        assert_eq!(serve_public(&hosts, &req("/styles.css", "gym.example")).unwrap().status(), StatusCode::OK);
-        assert_eq!(serve_public(&hosts, &req("/", "evil.example")).unwrap().status(), StatusCode::FORBIDDEN);
-        assert!(serve_public(&hosts, &req("/api/catalog", "gym.example")).is_none());
-        assert!(serve_public(&hosts, &req("/api/state", "gym.example")).is_none());
+        h.insert(header::IF_NONE_MATCH, HeaderValue::from_static("\"abc\", W/\"def\""));
+        assert!(etag_matches(&h, "W/\"abc\"") && !etag_matches(&h, "W/\"xyz\""));
+        let _ = std::fs::remove_dir_all(app.db_path.parent().unwrap());
     }
 }

@@ -528,6 +528,19 @@ mod tests {
                 "Before this was recorded.".into(),
             ]
         );
+        // Silent background turns that mutated state (`role = bot`, `kind = agent_actions`) stay visible.
+        ChatMessage::new(
+            Ts::parse("2026-11-12T12:00:00+01:00", None).unwrap(),
+            ChatRole::Bot,
+            "Silent turn. That turn saved:\n- session_update {}".into(),
+            None,
+            json!({"kind": SILENT_ACTIONS}),
+        )
+        .insert(&db)
+        .unwrap();
+        let after: Vec<String> =
+            history(&db).unwrap().iter().map(|m| m["content"].as_str().unwrap().to_string()).collect();
+        assert!(after.last().unwrap().contains("Silent turn."));
     }
 
     /// 2026-11-13: cut at 300 chars, the workout summary lost its curl lines and the agent asked the owner

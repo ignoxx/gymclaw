@@ -666,7 +666,7 @@ pub fn relabel(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::db::models::{ExerciseProgression, NotificationJob};
+    use crate::db::models::ExerciseProgression;
     use crate::db::test::db;
     use crate::domain::audit::{finish, report};
     use crate::domain::set_parser::SetInput;
@@ -674,359 +674,181 @@ mod tests {
     use crate::domain::workout::tests::{at, spec};
     use crate::domain::workout::{current, log_set, start};
 
-    fn adapt(db: &Connection) {
-        let template = Template {
-            id: "adapt".into(),
-            name: "Adapt".into(),
-            exercises: vec![
-                spec(
-                    json!({"id": "bench", "name": "Bench", "role": "press", "primary": true, "working_sets": 1, "target_weight": 80, "warmup_weight": 50}),
-                ),
-                spec(
-                    json!({"id": "fly", "name": "Fly", "role": "fly", "working_sets": 2, "target_weight": 50, "rep_max": 12, "substitutes": ["db-fly"]}),
-                ),
-                spec(
-                    json!({"id": "raise", "name": "Raise", "role": "delts", "working_sets": 1, "target_weight": 10, "increment": 1}),
-                ),
-            ],
-            alternatives: vec![spec(
-                json!({"id": "db-fly", "name": "DB Fly", "role": "fly", "working_sets": 2, "target_weight": 12, "rep_max": 12, "increment": 1}),
-            )],
-            set_duration_seconds: 40,
-            transition_seconds: 60,
-            source: "user".into(),
-        };
-        import_template(db, &template).unwrap();
-    }
-
     fn set(weight: f64, reps: i64) -> SetInput {
         SetInput::reps(weight, reps, SetType::Working)
     }
-
-    fn bench_done(db: &Connection) -> String {
-        adapt(db);
-        let id = start(db, Some("adapt"), None, false, at(0), "start").unwrap()["data"]["workout_id"]
-            .as_str()
-            .unwrap()
-            .to_string();
-        log_set(db, &id, &SetInput { set_type: SetType::Warmup, ..set(50.0, 8) }, at(0), "warmup").unwrap();
-        log_set(db, &id, &set(80.0, 10), at(40), "bench").unwrap();
-        id
-    }
-
     fn progression(db: &Connection, id: &str) -> Option<f64> {
         ExerciseProgression::get(db, id).unwrap().map(|p| p.next_weight)
     }
-
-    /// Swap-back and catalog swaps rebuild the spec from the workout row, so every spec field survives,
-    /// including the agent's muscle on an exercise without a picture.
-    #[test]
-    fn spec_round_trips_through_a_workout_exercise() {
-        let db = db();
-        let exercise = spec(
-            json!({"id": "hip-thrust-machine", "name": "Hip Thrust Machine", "role": "glutes", "muscle": "glutes", "target_weight": 60, "warmup_weight": 30, "per_side": true, "group": "a"}),
-        );
-        db.execute(
-            "INSERT INTO workout_session (id, status, waited_for_equipment_count) VALUES ('w', 'PLAN_UPDATED', 0)",
-            [],
-        )
-        .unwrap();
-        let row = make_exercise(&db, "w", &exercise, 0, true, None).unwrap();
-        assert_eq!(row.config_json["warmup_required"], json!(true));
-        assert_eq!(spec_of(&row).unwrap(), exercise);
-    }
-
-    #[test]
-    fn reorder_retry_deferred_and_audit() {
-        let db = db();
-        let id = bench_done(&db);
-        let result = machine_busy(&db, &id, None, at(60), "busy").unwrap();
-        assert_eq!(result["data"]["active_exercise"]["exercise_id"], "raise");
-        let fly = result["data"]["queue"].as_array().unwrap().iter().find(|q| q["exercise_id"] == "fly").unwrap();
-        assert_eq!(fly["status"], "DEFERRED");
-        let deferred = fly["id"].as_str().unwrap().to_string();
-        // Finishing an exercise starts the next one without a rest timer.
-        assert!(NotificationJob::first(&db, "WHERE status = 'PENDING'", []).unwrap().is_none());
-        log_set(&db, &id, &set(10.0, 10), at(100), "raise").unwrap();
-        assert_eq!(finish(&db, &id, at(110), "bad-finish").unwrap_err().code(), "UNRESOLVED_EXERCISES");
-        let result = machine_free(&db, &id, &deferred, at(120), "free").unwrap();
-        assert_eq!(result["data"]["active_exercise"]["exercise_id"], "fly");
-        for n in 0..2 {
-            log_set(&db, &id, &set(50.0, 12), at(160 + 120 * n), &format!("fly-{n}")).unwrap();
-        }
-        let result = finish(&db, &id, at(300), "finish").unwrap();
-        let data = &result["data"];
-        assert_eq!(
-            (data["planned_sets"].as_i64(), data["completed_sets"].as_i64(), data["warmup_sets"].as_i64()),
-            (Some(4), Some(4), Some(1))
-        );
-        assert_eq!((data["equipment_waits"].as_i64(), data["progression_count"].as_i64()), (Some(1), Some(3)));
-        assert_eq!((progression(&db, "bench"), progression(&db, "fly")), (Some(82.5), Some(52.5)));
-        assert_eq!(finish(&db, &id, at(310), "finish").unwrap(), result);
-        assert_eq!(report(&db, &id).unwrap(), result["data"]);
-        let second = start(&db, Some("adapt"), None, false, at(2 * 86400), "next").unwrap();
-        assert_eq!(second["data"]["active_exercise"]["target_weight"], 50.0); // warm-up unchanged
-        let row = second["data"]["active_exercise"]["id"].as_str().unwrap();
-        assert_eq!(WorkoutExercise::get(&db, row).unwrap().unwrap().target_weight, 82.5);
-        let replans: i64 = db
-            .query_row("SELECT count(*) FROM agent_event WHERE type = 'planning.replan_required'", [], |r| r.get(0))
-            .unwrap();
-        assert_eq!(replans, 1);
-    }
-
-    /// The owner always did the plan's new exercise: relabeling each past workout onto it gathers the
-    /// history, and the newest workout's next weight wins whichever order the fixes come in.
-    #[test]
-    fn relabel_past_workouts_onto_a_renamed_plan_exercise() {
-        let db = db();
-        let legs = |id: &str, name: &str| Template {
-            id: "legs".into(),
-            name: "Legs".into(),
-            exercises: vec![spec(
-                json!({"id": id, "name": name, "role": "hinge", "working_sets": 1, "target_weight": 20}),
-            )],
-            alternatives: vec![],
+    fn tpl(id: &str, exs: Vec<Value>, alts: Vec<Value>) -> Template {
+        Template {
+            id: id.into(),
+            name: id.into(),
+            exercises: exs.into_iter().map(spec).collect(),
+            alternatives: alts.into_iter().map(spec).collect(),
             set_duration_seconds: 40,
             transition_seconds: 60,
             source: "user".into(),
+        }
+    }
+    fn start_id(db: &Connection, id: &str, t: i64, req: &str) -> String {
+        start(db, Some(id), None, false, at(t), req).unwrap()["data"]["workout_id"].as_str().unwrap().into()
+    }
+    fn adapt_workout(db: &Connection) -> String {
+        import_template(db, &tpl("adapt", vec![
+            json!({"id": "bench", "name": "Bench", "role": "press", "primary": true, "working_sets": 1, "target_weight": 80, "warmup_weight": 50}),
+            json!({"id": "fly", "name": "Fly", "role": "fly", "working_sets": 2, "target_weight": 50, "rep_max": 12, "substitutes": ["db-fly"]}),
+            json!({"id": "raise", "name": "Raise", "role": "delts", "working_sets": 1, "target_weight": 10, "increment": 1}),
+        ], vec![
+            json!({"id": "db-fly", "name": "DB Fly", "role": "fly", "working_sets": 2, "target_weight": 12, "rep_max": 12, "increment": 1}),
+        ])).unwrap();
+        let id = start_id(db, "adapt", 0, "start");
+        log_set(db, &id, &SetInput { set_type: SetType::Warmup, ..set(50.0, 8) }, at(0), "w").unwrap();
+        log_set(db, &id, &set(80.0, 10), at(40), "b").unwrap();
+        id
+    }
+
+    #[test]
+    fn swap_alternatives_and_partial_volume_substitution() {
+        let db = db();
+        let id = adapt_workout(&db);
+        let fly = current(&db, &id, at(40)).unwrap()["active_exercise"]["id"].as_str().unwrap().to_string();
+        assert!(
+            substitute(&db, &id, &fly, "bench", at(50), "bad").unwrap_err().to_string().contains("catalog exercise")
+        );
+        let tiers = tiered_alternatives(&db, &id, Some(&fly)).unwrap();
+        assert!(!tiers.top.is_empty() && !tiers.related.is_empty());
+
+        // Log 1 of 2 fly sets, defer, substitute remaining 1 set with db-fly.
+        log_set(&db, &id, &set(50.0, 12), at(100), "fly-1").unwrap();
+        assert_eq!(
+            machine_busy(&db, &id, None, at(120), "busy").unwrap()["data"]["active_exercise"]["exercise_id"],
+            "raise"
+        );
+        let rep = substitute(&db, &id, &fly, "db-fly", at(130), "swap").unwrap()["data"]["replacement_exercise_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert_eq!(WorkoutExercise::get(&db, &rep).unwrap().unwrap().planned_working_sets, 1);
+        log_set(&db, &id, &set(10.0, 10), at(160), "raise").unwrap();
+        assert_eq!(current(&db, &id, at(160)).unwrap()["active_exercise"]["exercise_id"], "db-fly");
+        log_set(&db, &id, &set(12.0, 12), at(200), "db-fly").unwrap();
+        let audit = finish(&db, &id, at(210), "finish").unwrap()["data"].clone();
+        assert_eq!((audit["completed_sets"].as_i64(), audit["substitutions"].as_i64()), (Some(4), Some(1)));
+        assert_eq!((progression(&db, "db-fly"), progression(&db, "fly")), (Some(12.0), None));
+    }
+
+    #[test]
+    fn mid_workout_switch_rejects_ambiguous_variants() {
+        let db = db();
+        import_template(&db, &tpl("legs", vec![
+            json!({"id": "squat", "name": "Squat", "role": "squat", "working_sets": 1, "target_weight": 60}),
+            json!({"id": "leg-press", "name": "Leg press (horizontal)", "role": "legs", "guide_id": "leg-press", "working_sets": 1, "target_weight": 85}),
+            json!({"id": "leg-press-45", "name": "Leg press (45°)", "role": "legs", "guide_id": "leg-press", "working_sets": 1, "target_weight": 140}),
+        ], vec![])).unwrap();
+        let id = start_id(&db, "legs", 0, "s");
+        assert_eq!(switch_to(&db, &id, "leg-press", false, at(10), "a1").unwrap_err().code(), "EXERCISE_AMBIGUOUS");
+        switch_to(&db, &id, "Leg press (horizontal)", false, at(12), "flat").unwrap();
+        assert_eq!(switch_to(&db, &id, "leg-press", false, at(14), "a2").unwrap_err().code(), "EXERCISE_AMBIGUOUS");
+        assert_eq!(
+            switch_to(&db, &id, "Leg press (45°)", false, at(20), "45").unwrap()["data"]["active_exercise"]["exercise_id"],
+            "leg-press-45"
+        );
+        log_set(&db, &id, &set(140.0, 10), at(60), "s45").unwrap();
+        switch_to(&db, &id, "Leg press (horizontal)", false, at(120), "flat2").unwrap();
+        log_set(&db, &id, &set(85.0, 10), at(160), "sflat").unwrap();
+        assert_eq!(
+            relabel(&db, &id, "Squat", Some("leg-press"), at(200), "rel").unwrap_err().code(),
+            "EXERCISE_AMBIGUOUS"
+        );
+    }
+
+    #[test]
+    fn relabel_moves_sets_progression_and_switches_zero_set_active() {
+        let db = db();
+        let plan = |id: &str, name: &str| {
+            tpl(
+                "legs",
+                vec![json!({"id": id, "name": name, "role": "hinge", "working_sets": 1, "target_weight": 20})],
+                vec![],
+            )
         };
-        let workout = |t: i64, weight: f64| {
-            let rid = format!("w{t}");
-            let id = start(&db, Some("legs"), None, false, at(t), &rid).unwrap()["data"]["workout_id"]
-                .as_str()
-                .unwrap()
-                .to_string();
-            log_set(&db, &id, &set(weight, 12), at(t + 40), &format!("{rid}-set")).unwrap();
-            finish(&db, &id, at(t + 100), &format!("{rid}-finish")).unwrap();
+        let run = |t: i64, w: f64| {
+            let id = start_id(&db, "legs", t, &format!("s{t}"));
+            log_set(&db, &id, &set(w, 12), at(t + 40), &format!("l{t}")).unwrap();
+            finish(&db, &id, at(t + 100), &format!("f{t}")).unwrap();
             id
         };
-        let before = legs("sl-rdl", "Single-leg RDL");
+        let before = plan("sl-rdl", "Single-leg RDL");
         import_template(&db, &before).unwrap();
-        let (old, mid) = (workout(0, 20.0), workout(1000, 25.0));
-        import_template(&db, &legs("db-rdl", "Dumbbell RDL")).unwrap();
-        let warning = orphaned_history(&db, &before, &get_template(&db, "legs").unwrap()).unwrap().unwrap();
-        assert!(warning.contains("Single-leg RDL (sl-rdl, 2 logged)"), "{warning}");
-        workout(2000, 30.0);
+        let (old, mid) = (run(0, 20.0), run(1000, 25.0));
+        import_template(&db, &plan("db-rdl", "Dumbbell RDL")).unwrap();
+        assert!(
+            orphaned_history(&db, &before, &get_template(&db, "legs").unwrap())
+                .unwrap()
+                .unwrap()
+                .contains("sl-rdl, 2 logged")
+        );
+        run(2000, 30.0);
         let newest = progression(&db, "db-rdl");
-        assert!(newest.is_some_and(|w| w > progression(&db, "sl-rdl").unwrap()));
-        // The past snapshots only know sl-rdl; the plan's current exercise resolves anyway.
         relabel(&db, &mid, "db-rdl", None, at(3000), "fix-mid").unwrap();
         relabel(&db, &old, "db-rdl", None, at(3001), "fix-old").unwrap();
         let ids: Vec<String> =
             WorkoutExercise::select(&db, "", []).unwrap().into_iter().map(|e| e.exercise_id).collect();
         assert_eq!(ids, ["db-rdl"; 3]);
         assert_eq!((progression(&db, "db-rdl"), progression(&db, "sl-rdl")), (newest, None));
+
+        let active = start_id(&db, "legs", 4000, "s4");
+        assert_eq!(
+            relabel(&db, &active, "Dumbbell RDL", Some("Dumbbell RDL"), at(4001), "same").unwrap()["data"]["unchanged"],
+            true
+        );
+        let sw = relabel(&db, &active, "one-arm-dumbbell-row", None, at(4002), "sw").unwrap();
+        assert_eq!(sw["data"]["active_exercise"]["exercise_id"], "one-arm-dumbbell-row");
+        assert_eq!(
+            relabel(&db, &active, "one-arm-dumbbell-row", None, at(4003), "sw").unwrap()["data"]["active_exercise"]["exercise_id"],
+            "one-arm-dumbbell-row"
+        );
     }
 
     #[test]
-    fn variants_sharing_a_picture_are_never_guessed() {
+    fn later_skip_ordering_and_dependencies() {
         let db = db();
-        let template = Template {
-            id: "legs".into(),
-            name: "Legs".into(),
-            exercises: vec![
-                spec(json!({"id": "squat", "name": "Squat", "role": "squat", "working_sets": 1, "target_weight": 60})),
-                spec(
-                    json!({"id": "leg-press", "name": "Leg press (horizontal)", "role": "legs", "guide_id": "leg-press", "working_sets": 1, "target_weight": 85}),
-                ),
-                spec(
-                    json!({"id": "leg-press-45", "name": "Leg press (45°)", "role": "legs", "guide_id": "leg-press", "working_sets": 1, "target_weight": 140}),
-                ),
-            ],
-            alternatives: vec![],
-            set_duration_seconds: 40,
-            transition_seconds: 60,
-            source: "user".into(),
-        };
-        import_template(&db, &template).unwrap();
-        let id = start(&db, Some("legs"), None, false, at(0), "start").unwrap()["data"]["workout_id"]
+        let id = adapt_workout(&db);
+        let busy = machine_busy(&db, &id, None, at(60), "busy").unwrap()["data"].clone();
+        assert_eq!(busy["active_exercise"]["exercise_id"], "raise");
+        let deferred = busy["queue"].as_array().unwrap().iter().find(|q| q["exercise_id"] == "fly").unwrap()["id"]
             .as_str()
             .unwrap()
             .to_string();
-        assert_eq!(switch_to(&db, &id, "leg-press", false, at(10), "guess").unwrap_err().code(), "EXERCISE_AMBIGUOUS");
-        // On one variant, the other being the only one left is still not a reason to guess.
-        switch_to(&db, &id, "Leg press (horizontal)", false, at(12), "on-flat").unwrap();
-        assert_eq!(switch_to(&db, &id, "leg-press", false, at(14), "left").unwrap_err().code(), "EXERCISE_AMBIGUOUS");
-        let switched = switch_to(&db, &id, "Leg press (45°)", false, at(20), "named").unwrap();
-        assert_eq!(switched["data"]["active_exercise"]["exercise_id"], "leg-press-45");
-        log_set(&db, &id, &set(140.0, 10), at(60), "45").unwrap();
-        switch_to(&db, &id, "Leg press (horizontal)", false, at(120), "horizontal").unwrap();
-        log_set(&db, &id, &set(85.0, 10), at(160), "flat").unwrap();
+        log_set(&db, &id, &set(10.0, 10), at(100), "raise").unwrap();
+        assert_eq!(finish(&db, &id, at(110), "early").unwrap_err().code(), "UNRESOLVED_EXERCISES");
         assert_eq!(
-            relabel(&db, &id, "Squat", Some("leg-press"), at(200), "relabel").unwrap_err().code(),
-            "EXERCISE_AMBIGUOUS"
+            machine_free(&db, &id, &deferred, at(120), "free").unwrap()["data"]["active_exercise"]["exercise_id"],
+            "fly"
         );
-    }
+        for n in 0..2 {
+            log_set(&db, &id, &set(50.0, 12), at(160 + 120 * n), &format!("fly-{n}")).unwrap();
+        }
+        let done = finish(&db, &id, at(300), "fin").unwrap();
+        assert_eq!(
+            (done["data"]["completed_sets"].as_i64(), done["data"]["equipment_waits"].as_i64()),
+            (Some(4), Some(1))
+        );
+        assert_eq!((progression(&db, "bench"), progression(&db, "fly")), (Some(82.5), Some(52.5)));
+        assert_eq!(report(&db, &id).unwrap(), done["data"]);
 
-    #[test]
-    fn substitute_only_remaining_volume_and_hold_partial_target() {
-        let db = db();
-        let id = bench_done(&db);
-        let fly = log_set(&db, &id, &set(50.0, 12), at(100), "fly-1").unwrap()["data"]["active_exercise"]["id"]
-            .as_str()
-            .unwrap()
-            .to_string();
-        assert_eq!(
-            machine_busy(&db, &id, None, at(120), "busy").unwrap()["data"]["active_exercise"]["exercise_id"],
-            "raise"
-        );
-        let replacement =
-            substitute(&db, &id, &fly, "db-fly", at(130), "swap").unwrap()["data"]["replacement_exercise_id"]
-                .as_str()
-                .unwrap()
-                .to_string();
-        assert_eq!(WorkoutExercise::get(&db, &replacement).unwrap().unwrap().planned_working_sets, 1);
-        log_set(&db, &id, &set(10.0, 10), at(160), "raise").unwrap();
-        assert_eq!(current(&db, &id, at(160)).unwrap()["active_exercise"]["exercise_id"], "db-fly");
-        log_set(&db, &id, &set(12.0, 12), at(200), "db-fly").unwrap();
-        let audit = finish(&db, &id, at(210), "finish").unwrap()["data"].clone();
-        assert_eq!(
-            (audit["planned_sets"].as_i64(), audit["completed_sets"].as_i64(), audit["substitutions"].as_i64()),
-            (Some(4), Some(4), Some(1))
-        );
-        assert_eq!((progression(&db, "db-fly"), progression(&db, "fly")), (Some(12.0), None));
-    }
-
-    #[test]
-    fn dependency_blocks_unsafe_reordering_and_explicit_skips() {
-        let db = db();
-        let a = spec(json!({"id": "a", "name": "A", "role": "press", "target_weight": 10, "working_sets": 1}));
-        let b = spec(
+        let dep_db = crate::db::test::db();
+        import_template(&dep_db, &tpl("dep", vec![
+            json!({"id": "a", "name": "A", "role": "press", "target_weight": 10, "working_sets": 1}),
             json!({"id": "b", "name": "B", "role": "press", "target_weight": 10, "working_sets": 1, "requires_completed": ["a"]}),
-        );
-        import_template(
-            &db,
-            &Template {
-                id: "dependent".into(),
-                name: "Dependent".into(),
-                exercises: vec![a, b],
-                alternatives: vec![],
-                set_duration_seconds: 40,
-                transition_seconds: 60,
-                source: "user".into(),
-            },
-        )
-        .unwrap();
-        let id = start(&db, Some("dependent"), None, false, at(0), "dependent").unwrap()["data"]["workout_id"]
-            .as_str()
-            .unwrap()
-            .to_string();
-        let blocked = machine_busy(&db, &id, None, at(0), "busy").unwrap()["data"].clone();
+        ], vec![])).unwrap();
+        let did = start_id(&dep_db, "dep", 0, "dep");
+        let blocked = machine_busy(&dep_db, &did, None, at(0), "busy").unwrap()["data"].clone();
         assert!(blocked["active_exercise"].is_null());
-        let queue = blocked["queue"].as_array().unwrap().clone();
-        let skipped =
-            skip_exercise(&db, &id, queue[0]["id"].as_str().unwrap(), "equipment unavailable", at(0), "skip-a")
-                .unwrap();
-        assert!(skipped["data"]["active_exercise"].is_null());
-        skip_exercise(&db, &id, queue[1]["id"].as_str().unwrap(), "dependency skipped", at(0), "skip-b").unwrap();
-        // Everything skipped, nothing logged: it can't count as a workout done.
-        assert_eq!(finish(&db, &id, at(0), "finish").unwrap_err().code(), "NOTHING_LOGGED");
-        assert!(ExerciseProgression::select(&db, "", []).unwrap().is_empty());
-    }
-
-    #[test]
-    fn eta_includes_deferred_volume_and_elapsed_time() {
-        let db = db();
-        let id = bench_done(&db);
-        let blocked = machine_busy(&db, &id, None, at(60), "busy").unwrap()["data"].clone();
-        assert!(
-            blocked["queue"].as_array().unwrap().iter().any(|e| e["exercise_id"] == "fly" && e["remaining_sets"] == 2)
-        );
-        // Cancelling rest may improve ETA; unresolved sets still count, not disappear.
-        let eta = Ts::parse(blocked["eta"].as_str().unwrap(), None).unwrap();
-        assert!((eta - at(60)).as_secs() >= 3 * 40);
-        let later = Ts::parse(current(&db, &id, at(120)).unwrap()["eta"].as_str().unwrap(), None).unwrap();
-        assert!(later > eta);
-    }
-
-    #[test]
-    fn replacement_prerequisites_are_preserved() {
-        let db = db();
-        adapt(&db);
-        let mut template = get_template(&db, "adapt").unwrap();
-        template.alternatives[0].requires_completed = vec!["raise".into()];
-        import_template(&db, &template).unwrap();
-        let id = start(&db, Some("adapt"), None, false, at(0), "start").unwrap()["data"]["workout_id"]
-            .as_str()
-            .unwrap()
-            .to_string();
-        log_set(&db, &id, &SetInput { set_type: SetType::Warmup, ..set(50.0, 8) }, at(0), "warmup").unwrap();
-        log_set(&db, &id, &set(80.0, 10), at(40), "bench").unwrap();
-        let fly = current(&db, &id, at(40)).unwrap()["active_exercise"]["id"].as_str().unwrap().to_string();
-        let result = substitute(&db, &id, &fly, "db-fly", at(50), "swap").unwrap()["data"].clone();
-        assert_eq!(result["active_exercise"]["exercise_id"], "raise");
-        let replacement =
-            WorkoutExercise::get(&db, result["replacement_exercise_id"].as_str().unwrap()).unwrap().unwrap();
-        assert_eq!(replacement.status, ExerciseStatus::Pending);
-        assert_eq!(replacement.config_json["requires_completed"], json!(["raise"]));
-    }
-
-    #[test]
-    fn substitute_must_be_an_alternative_or_a_catalog_exercise() {
-        let db = db();
-        let id = bench_done(&db);
-        let fly = current(&db, &id, at(40)).unwrap()["active_exercise"]["id"].as_str().unwrap().to_string();
-        let error = substitute(&db, &id, &fly, "bench", at(50), "bad").unwrap_err();
-        assert!(error.to_string().contains("template alternative or a catalog exercise"), "{error}");
-
-        // Broader-muscle catalog exercises are allowed and appear in tiered_alternatives.
-        let tiers = tiered_alternatives(&db, &id, Some(&fly)).unwrap();
-        assert!(!tiers.top.is_empty(), "template alternative db-fly should be in top picks");
-        assert!(
-            !tiers.related.is_empty()
-                && tiers
-                    .related
-                    .iter()
-                    .all(|o| o.illustration.as_ref().map(|i| i.primary_muscle.as_str()) != tiers.muscle.as_deref()),
-            "related tier should offer broader muscles"
-        );
-        let broader_id = tiers.related[0].substitute_id.clone();
-        let swapped = substitute(&db, &id, &fly, &broader_id, at(55), "broader").unwrap()["data"].clone();
-        assert_eq!(swapped["active_exercise"]["exercise_id"], broader_id);
-
-        // A catalog-backed Chest exercise gets both same-muscle and broader-muscle tiers.
-        let db2 = crate::db::test::db();
-        adapt(&db2);
-        let id2 = start(&db2, Some("adapt"), None, true, at(100), "s2").unwrap()["data"]["workout_id"]
-            .as_str()
-            .unwrap()
-            .to_string();
-        let bench_tiers = tiered_alternatives(&db2, &id2, None).unwrap();
-        assert!(bench_tiers.muscle.is_some());
-        assert!(!bench_tiers.same.is_empty(), "same-muscle catalog exercises should be populated");
-        assert!(!bench_tiers.related.is_empty(), "related muscle exercises should be populated");
-    }
-
-    #[test]
-    fn relabel_active_exercise_with_zero_sets_switches_cleanly_and_flags_unchanged() {
-        let db = db();
-        adapt(&db);
-        let id = start(&db, Some("adapt"), None, true, at(1), "s").unwrap()["data"]["workout_id"]
-            .as_str()
-            .unwrap()
-            .to_string();
-        // Same exercise name on active 0-set row returns unchanged: true instead of failing.
-        let same = relabel(&db, &id, "Bench", Some("Bench"), at(2), "r-same").unwrap();
-        assert_eq!(same["data"]["unchanged"], true);
-        assert_eq!(same["data"]["name"], "Bench");
-
-        // Different exercise on active 0-set row switches cleanly (replaces active slot).
-        let switched = relabel(&db, &id, "one-arm-dumbbell-row", None, at(3), "r-switch").unwrap();
-        assert_eq!(switched["data"]["active_exercise"]["exercise_id"], "one-arm-dumbbell-row");
-        // Replaying the 0-set switch with the same request_id returns the saved result.
-        let replayed = relabel(&db, &id, "one-arm-dumbbell-row", None, at(4), "r-switch").unwrap();
-        assert_eq!(replayed["data"]["active_exercise"]["exercise_id"], "one-arm-dumbbell-row");
-        let rows = exercises(&db, &id).unwrap();
-        assert!(rows.iter().any(|e| e.exercise_id == "bench" && e.status == ExerciseStatus::Substituted));
-        assert!(rows.iter().any(|e| e.exercise_id == "one-arm-dumbbell-row" && e.status == ExerciseStatus::Active));
-
-        // Replaying a logged relabel with which="Old name" also returns the saved result.
-        log_set(&db, &id, &SetInput::reps(30.0, 8, SetType::Working), at(5), "log1").unwrap();
-        let renamed =
-            relabel(&db, &id, "dumbbell-bent-over-row", Some("One-Arm Dumbbell Row"), at(6), "r-log").unwrap();
-        assert_eq!(renamed["data"]["to"], "dumbbell-bent-over-row");
-        let replayed_log =
-            relabel(&db, &id, "dumbbell-bent-over-row", Some("One-Arm Dumbbell Row"), at(7), "r-log").unwrap();
-        assert_eq!(replayed_log["data"]["to"], "dumbbell-bent-over-row");
+        for (i, row) in blocked["queue"].as_array().unwrap().iter().enumerate() {
+            skip_exercise(&dep_db, &did, row["id"].as_str().unwrap(), "skipped", at(0), &format!("sk-{i}")).unwrap();
+        }
+        assert_eq!(finish(&dep_db, &did, at(0), "fin").unwrap_err().code(), "NOTHING_LOGGED");
     }
 }

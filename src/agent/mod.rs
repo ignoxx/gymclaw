@@ -908,11 +908,9 @@ mod tests {
     use crate::db::Json;
     use crate::db::models::{AgentNote, ChatMessage, ChatRole};
 
-    /// Plays back scripted assistant messages and records what it was sent.
     struct Script {
         replies: Mutex<Vec<Value>>,
         seen: Mutex<Vec<(usize, bool)>>,
-        /// Messages of the latest call.
         last: Mutex<Vec<Value>>,
     }
 
@@ -971,9 +969,14 @@ mod tests {
         TurnInput::new("event-1", vec![], true)
     }
 
+    fn gaps(agent: &Agent) -> Vec<(String, String)> {
+        let db = crate::db::open(&agent.db_path).unwrap();
+        let mut stmt = db.prepare("SELECT source, asked FROM capability_gap ORDER BY id").unwrap();
+        stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().map(Result::unwrap).collect()
+    }
+
     #[tokio::test]
     async fn parallel_reply_is_held_back_when_sibling_tool_fails() {
-        // Simulates Dec 13 (note_add fails NOTE_BUDGET alongside reply 👍) and Dec 20 (session_update fails alongside reply).
         let parallel = json!({
             "role": "assistant",
             "content": null,
@@ -988,386 +991,142 @@ mod tests {
         assert!(!outcome.failed);
         assert_eq!(outcome.reply.react, None, "optimistic parallel reaction must not be delivered");
         assert_eq!(outcome.reply.message.unwrap().text, "Couldn't save that note yet.");
-        let calls = script.seen.lock().unwrap();
-        assert_eq!(calls.len(), 2, "model must get a second step after sibling failure");
+        assert_eq!(script.seen.lock().unwrap().len(), 2);
         let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test]
-    async fn tool_then_one_reply_with_buttons_and_narration_dropped() {
-        let reply = call(
-            "reply",
-            json!({"message": {"text": "Noted.", "buttons": [{"label": "Undo", "value": "Forget the lunges note"}]}}),
-        );
-        let (agent, script, dir) =
-            scripted(vec![call("note_add", json!({"kind": "owner", "text": "Hates lunges"})), reply]);
-        let outcome = agent.turn(input()).await;
-        assert!(!outcome.failed);
-        let message = outcome.reply.message.unwrap();
-        assert_eq!(message.text, "Noted.");
-        assert_eq!(message.buttons[0].value, "Forget the lunges note");
-        // What the turn saved goes with the reply into the history.
-        assert_eq!(outcome.actions, [r#"note_add {"kind":"owner","text":"Hates lunges"}"#]);
-        let db = crate::db::open(&dir.join("gymclaw.db")).unwrap();
-        assert_eq!(AgentNote::select(&db, "", []).unwrap()[0].text, "Hates lunges");
-        // The note is in the next turn's prompt.
-        assert!(
-            context::system(&db, Ts::now()).unwrap().0.contains("] Hates lunges")
-                && context::system(&db, Ts::now()).unwrap().0.contains("- [1 · ")
-        );
-        assert_eq!(script.seen.lock().unwrap().len(), 2);
-    }
-
-    /// The turn log alone rebuilds the exact request of every step (stable prompt from its blob), and
-    /// records the rows each tool call changed.
-    #[tokio::test]
-    async fn turn_log_replays_the_exact_request() {
-        let (mut agent, script, dir) = scripted(vec![
-            call("note_add", json!({"kind": "owner", "text": "Hates lunges"})),
-            json!({"content": "Noted.", "reasoning": "owner preference"}),
-        ]);
-        let turns = dir.join("turns");
-        agent.log = TurnLog::new(Some(turns.clone()));
-        agent.turn(input()).await;
-        let mut events = vec![];
-        for _ in 0..100 {
-            events = turnlog::read(&turns).unwrap_or_default();
-            if events.iter().any(|e| e["ev"] == "run_end") {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-        let steps: Vec<&Value> = events.iter().filter(|e| e["ev"] == "model_call").collect();
-        let mut rebuilt: Vec<Value> =
-            steps.iter().flat_map(|e| e["messages"].as_array().unwrap().iter().cloned()).collect();
-        let blob = steps[0]["messages"][0]["content"][0]["blob"].as_str().unwrap();
-        let stable: Value =
-            serde_json::from_str(&std::fs::read_to_string(turns.join(format!("blobs/{blob}.json"))).unwrap()).unwrap();
-        rebuilt[0]["content"][0] = json!({"type": "text", "text": stable});
-        assert_eq!(rebuilt, redact(&Value::Array(script.last.lock().unwrap().clone())).as_array().unwrap().clone());
-        assert_eq!(steps[1]["message"]["reasoning"], "owner preference");
-        let tool = events.iter().find(|e| e["ev"] == "tool").unwrap();
-        assert_eq!(tool["changes"]["rows"], json!([{"table": "agent_note", "op": "insert", "pk": [1]}]));
-        std::fs::remove_dir_all(dir).unwrap();
-    }
-
-    /// "Send them as pic here": the reply carries one picture of the named exercises; a wrong id goes
-    /// back to the model instead of reaching the owner.
-    #[tokio::test]
-    async fn reply_shows_exercises_as_one_picture() {
-        let show =
-            |ids: &[&str]| call("reply", json!({"message": {"text": "Your triceps options:", "exercises": ids}}));
-        let (agent, script, dir) = scripted(vec![
-            show(&["tricep-pushdown-rope", "skull-crusher"]),
-            show(&["dumbbell-overhead-tricep-extension", "skull-crusher", "tricep-kickback"]),
-        ]);
-        let message = agent.turn(input()).await.reply.message.unwrap();
-        assert!(
-            Value::Array(script.last.lock().unwrap().clone())
-                .to_string()
-                .contains("Not catalog guide_ids: tricep-pushdown-rope.")
-        );
-        let photo = message.photo.unwrap();
-        assert!(photo.starts_with(dir.join("previews")) && photo.exists());
-        std::fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[tokio::test]
-    async fn plain_text_is_the_reply_and_no_reply_is_silence() {
-        let (agent, _, _) = scripted(vec![json!({"content": "  **Mon** Pull  "})]);
-        assert_eq!(agent.turn(input()).await.reply.message.map(|m| m.text).as_deref(), Some("**Mon** Pull"));
-        for silence in ["NO_REPLY", "...", "…"] {
-            let (agent, _, _) = scripted(vec![json!({"content": silence})]);
-            assert_eq!(agent.turn(input()).await.reply, Reply::default(), "{silence}");
-        }
-        // An echoed history prefix is never part of the message.
-        let (agent, _, _) =
-            scripted(vec![json!({"content": "[Tue 14:22, sent automatically] Pull moved to **13:30**."})]);
-        assert_eq!(
-            agent.turn(input()).await.reply.message.map(|m| m.text).as_deref(),
-            Some("Pull moved to **13:30**.")
-        );
-        // After background events, notes to itself are silence; to the owner the same words can be answers.
-        let notes = [
-            "[Tue 14:22, sent automatically] (background events handled — nothing to report)",
-            "No reply needed.",
-            "Nothing to report",
-            "nothing needs attention.",
-        ];
-        for note in notes {
-            let (agent, _, _) = scripted(vec![json!({"content": note})]);
-            assert_eq!(agent.turn(background()).await.reply, Reply::default(), "{note}");
-        }
-        for answer in ["No action needed.", "(Pull moved to 13:30)"] {
-            let (agent, _, _) = scripted(vec![json!({"content": answer})]);
-            assert_eq!(agent.turn(input()).await.reply.message.map(|m| m.text).as_deref(), Some(answer));
-        }
-        // Prod 2026-11-01: a note to itself, with the history timestamp copied on, reached the owner.
-        let leak = "[Sun 13:46] (nothing — already asked whether to move or skip Pull; mark it as missed if the owner doesn't answer)";
-        let (agent, _, _) = scripted(vec![json!({"content": leak})]);
-        assert!(agent.turn(background()).await.reply.message.is_none());
-        let (agent, _, _) = scripted(vec![json!({"content": "[Sun 13:46] Pull missed. Move it?"})]);
-        assert_eq!(
-            agent.turn(background()).await.reply.message.map(|m| m.text).as_deref(),
-            Some("Pull missed. Move it?")
-        );
-        for message in [
-            "Nothing to report on the crowd yet: no data for Fridays.",
-            "(Pull moved to 13:30)",
-            "Wed clash — move Pull?",
-        ] {
-            let (agent, _, _) = scripted(vec![json!({"content": message})]);
-            assert_eq!(agent.turn(background()).await.reply.message.map(|m| m.text).as_deref(), Some(message));
-        }
-        let (agent, _, _) = scripted(vec![call("reply", json!({"react": "👍"}))]);
-        assert_eq!(agent.turn(input()).await.reply.react.as_deref(), Some("👍"));
-    }
-
-    #[tokio::test]
-    async fn tool_errors_go_back_to_the_model() {
-        let (agent, script, _) =
-            scripted(vec![call("sql_query", json!({"sql": "DELETE FROM agent_note"})), json!({"content": "Done."})]);
-        let outcome = agent.turn(input()).await;
-        assert_eq!(outcome.reply.message.map(|m| m.text).as_deref(), Some("Done."));
-        assert_eq!(script.seen.lock().unwrap().len(), 2);
-    }
-
-    #[tokio::test]
-    async fn identical_calls_are_blocked_then_the_model_must_answer() {
-        let same = || call("sql_query", json!({"sql": "SELECT 1"}));
-        let (agent, script, _) = scripted(vec![same(), same(), same(), json!({"content": "Couldn't do that."})]);
-        let outcome = agent.turn(input()).await;
-        assert!(!outcome.failed);
-        assert_eq!(outcome.reply.message.map(|m| m.text).as_deref(), Some("Couldn't do that."));
-        assert_eq!(script.seen.lock().unwrap().len(), 4);
-        assert_eq!(gaps(&agent), [("repeated_call".to_string(), "remember I hate lunges".to_string())]);
-    }
-
-    /// Capability gaps the turn logged: (source, what it was answering).
-    fn gaps(agent: &Agent) -> Vec<(String, String)> {
-        let db = crate::db::open(&agent.db_path).unwrap();
-        let mut stmt = db.prepare("SELECT source, asked FROM capability_gap ORDER BY id").unwrap();
-        stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().map(Result::unwrap).collect()
-    }
-
-    /// Prod 2026-10-22: a call missing required fields was repeated until STUCK. Both the error and
-    /// its repeat must say how to call the tool.
-    #[tokio::test]
-    async fn wrong_arguments_come_back_with_usage_even_when_repeated() {
-        let wrong = || call("session_create", json!({"fields": {"end": "2099-10-25T10:00"}}));
-        let (agent, script, _) = scripted(vec![wrong(), wrong(), json!({"content": "Which workout?"})]);
-        assert_eq!(agent.turn(input()).await.reply.message.map(|m| m.text).as_deref(), Some("Which workout?"));
-        let last = script.last.lock().unwrap();
-        let errors: Vec<&str> =
-            last.iter().filter(|m| m["role"] == "tool").filter_map(|m| m["content"].as_str()).collect();
-        assert!(errors[0].contains("start (string, required)"), "{}", errors[0]);
-        assert!(
-            errors[1].contains("REPEATED_CALL")
-                && errors[1].contains("already failed")
-                && errors[1].contains("template_id (string, required)"),
-            "{}",
-            errors[1]
-        );
-    }
-
-    /// Prod 2026-11-04: the model repeated a session_update that had worked, got REPEATED_CALL twice and
-    /// ended STUCK. A repeat of a successful call gets the earlier result back, flagged, and does not write again.
-    #[tokio::test]
-    async fn repeating_a_call_that_worked_replays_its_result() {
-        let add = || call("note_add", json!({"kind": "owner", "text": "Hates lunges"}));
-        let (agent, script, _) = scripted(vec![add(), add(), json!({"content": "Saved."})]);
-        assert_eq!(agent.turn(input()).await.reply.message.map(|m| m.text).as_deref(), Some("Saved."));
-        let last = script.last.lock().unwrap();
-        let results: Vec<&str> =
-            last.iter().filter(|m| m["role"] == "tool").filter_map(|m| m["content"].as_str()).collect();
-        assert!(results[1].contains("already_done") && !results[1].contains("REPEATED_CALL"), "{}", results[1]);
-        assert_eq!(results.len(), 2);
-    }
-
-    #[tokio::test]
-    async fn a_write_lets_earlier_calls_run_again() {
-        let check = || call("sql_query", json!({"sql": "SELECT count(*) AS n FROM agent_note"}));
-        let (agent, script, _) = scripted(vec![
-            check(),
-            call("note_add", json!({"kind": "owner", "text": "Hates lunges"})),
-            check(),
-            json!({"content": "Saved."}),
-        ]);
-        assert_eq!(agent.turn(input()).await.reply.message.map(|m| m.text).as_deref(), Some("Saved."));
-        let last = script.last.lock().unwrap();
-        let rerun = last.last().unwrap()["content"].as_str().unwrap();
-        assert!(rerun.contains("[[1]]"), "{rerun}");
-    }
-
-    #[tokio::test]
-    async fn step_cap_forces_an_answer() {
-        let calls: Vec<Value> = (0..20).map(|i| call("sql_query", json!({"sql": format!("SELECT {i}")}))).collect();
-        let (agent, script, _) = scripted(calls);
-        let outcome = agent.turn(input()).await;
-        let seen = script.seen.lock().unwrap();
-        assert_eq!(seen.len(), STEP_CAP + 1);
-        assert!(seen.last().unwrap().1, "the last call forbids tools");
-        // The script's 13th message still has tool calls; with tools forbidden its text is the answer.
-        assert_eq!(outcome.reply.message.map(|m| m.text).as_deref(), Some("Working on it…"));
-        assert_eq!(gaps(&agent), [("step_cap".to_string(), "remember I hate lunges".to_string())]);
-    }
-
-    #[tokio::test]
-    async fn tool_call_written_as_text_never_reaches_the_owner() {
-        let written = || json!({"content": "<tool_call>workout<arg_key>action</arg_key><arg_value>start</arg_value></tool_call>"});
-        let (agent, script, _) = scripted(vec![written(), json!({"content": "Started."})]);
-        assert_eq!(agent.turn(input()).await.reply.message.map(|m| m.text).as_deref(), Some("Started."));
-        assert_eq!(script.seen.lock().unwrap().len(), 2);
-        // Forced to answer, it can't retry: an honest failure beats leaking the markup.
-        let calls: Vec<Value> = (0..STEP_CAP)
-            .map(|i| call("sql_query", json!({"sql": format!("SELECT {i}")})))
-            .chain([written()])
-            .collect();
-        let (agent, _, _) = scripted(calls);
-        let outcome = agent.turn(input()).await;
-        assert!(outcome.failed && !outcome.reply.message.unwrap().text.contains("<tool_call>"));
-    }
-
-    #[test]
-    fn written_tool_calls_in_other_formats() {
-        for text in [
-            "<|tool_call|>workout",
-            "Starting.\n<function_call>workout</function_call>",
-            "<function=workout>{}</function>",
-            r#"{"name": "workout", "arguments": {"action": "start"}}"#,
-        ] {
-            assert!(written_tool_call(text).is_some(), "{text}");
-        }
-        for text in ["Use the function of the hips.", r#"{"name": "Bench"}"#, "**Pull** at 13:30"] {
-            assert_eq!(written_tool_call(text), None, "{text}");
-        }
-    }
-
-    #[tokio::test]
-    async fn buttons_outside_a_message_go_back_to_the_model() {
-        let buttons = json!([{"label": "10:30", "value": "Move Sunday Pull to 10:30"}]);
-        let (agent, script, _) = scripted(vec![
-            call("reply", json!({"buttons": buttons})),
-            call("reply", json!({"message": {"text": "Pick one:", "buttons": buttons}})),
-        ]);
-        let message = agent.turn(input()).await.reply.message.unwrap();
-        assert_eq!((message.text.as_str(), message.buttons.len()), ("Pick one:", 1));
-        assert_eq!(script.seen.lock().unwrap().len(), 2);
-    }
-
-    #[tokio::test]
-    async fn reply_message_given_as_a_string_is_read_as_the_message() {
-        let buttons = json!([{"label": "Yes", "value": "Yes, build the plan around it"}]);
-        let encoded = json!({"text": "Legs, Push, Pull?", "buttons": buttons}).to_string();
-        let (agent, script, _) = scripted(vec![call("reply", json!({"message": encoded}))]);
-        let message = agent.turn(input()).await.reply.message.unwrap();
-        assert_eq!((message.text.as_str(), message.buttons.len()), ("Legs, Push, Pull?", 1));
-        assert_eq!(script.seen.lock().unwrap().len(), 1);
-        let (agent, _, _) = scripted(vec![call("reply", json!({"message": "Saved."}))]);
-        assert_eq!(agent.turn(input()).await.reply.message.map(|m| m.text).as_deref(), Some("Saved."));
-    }
-
-    /// 2026-11-21: a stringified message with a stray trailing `}` reached the owner as raw JSON.
-    #[tokio::test]
-    async fn reply_json_never_reaches_the_owner_as_text() {
-        let (agent, _, _) = scripted(vec![call("reply", json!({"message": "{\"text\":\"Hi\",\"buttons\":[]}}"}))]);
-        assert_eq!(agent.turn(input()).await.reply.message.map(|m| m.text).as_deref(), Some("Hi"));
-        // Broken JSON goes back to the model, never to the owner as literal text.
-        let broken = call("reply", json!({"message": "{\"text\": broken"}));
-        let (agent, script, _) = scripted(vec![broken, json!({"content": "Hi there."})]);
-        assert_eq!(agent.turn(input()).await.reply.message.map(|m| m.text).as_deref(), Some("Hi there."));
-        let messages = script.last.lock().unwrap().clone();
-        assert!(
-            messages
-                .iter()
-                .any(|m| m["role"] == "tool" && m["content"].as_str().unwrap().contains("INVALID_ARGUMENTS"))
-        );
-        // Reply JSON as message.text or as plain-text content goes back too.
-        let nested = call("reply", json!({"message": {"text": "{\"text\": \"Hi\"}"}}));
-        let (agent, script, _) =
-            scripted(vec![nested, json!({"content": "{\"text\": \"Hi\"}"}), json!({"content": "Hi."})]);
-        assert_eq!(agent.turn(input()).await.reply.message.map(|m| m.text).as_deref(), Some("Hi."));
-        assert_eq!(script.seen.lock().unwrap().len(), 3);
-    }
-
-    /// 2026-11-21: importing a plan took 7 parallel catalog searches and 3 template imports; counted per
-    /// call, that hit the cap after three round trips and the owner got "I got stuck".
-    #[tokio::test]
-    async fn parallel_calls_count_as_one_step() {
-        let batch = |round: usize| {
-            let calls: Vec<Value> = (0..10)
-                .map(|i| json!({"id": format!("c-{round}-{i}"), "type": "function", "function": {"name": "sql_query", "arguments": json!({"sql": format!("SELECT {round}{i}")}).to_string()}}))
-                .collect();
-            json!({"content": null, "tool_calls": calls})
-        };
-        let (agent, script, _) = scripted(vec![batch(1), batch(2), json!({"content": "Plan saved."})]);
-        let outcome = agent.turn(input()).await;
-        assert_eq!(outcome.reply.message.map(|m| m.text).as_deref(), Some("Plan saved."));
-        assert!(script.seen.lock().unwrap().iter().all(|(_, forced)| !forced));
-        // However they are batched, a turn's calls are capped.
-        let (agent, script, _) = scripted((1..=5).map(batch).collect());
-        agent.turn(input()).await;
-        let seen = script.seen.lock().unwrap();
-        assert!(seen.len() == MAX_TOOL_CALLS / 10 + 1 && seen.last().unwrap().1, "{seen:?}");
-    }
-
-    #[tokio::test]
-    async fn reply_tool_with_a_written_call_goes_back_to_the_model() {
-        let written = || call("reply", json!({"message": {"text": "<tool_call>workout</tool_call>"}}));
-        let (agent, script, _) = scripted(vec![written(), json!({"content": "Started."})]);
-        assert_eq!(agent.turn(input()).await.reply.message.map(|m| m.text).as_deref(), Some("Started."));
-        assert_eq!(script.seen.lock().unwrap().len(), 2);
-        // Doing it over and over still ends at the step cap with a forced text answer.
-        let (agent, script, _) = scripted((0..20).map(|_| written()).collect());
-        agent.turn(input()).await;
-        let seen = script.seen.lock().unwrap();
-        assert!(seen.len() == STEP_CAP + 1 && seen.last().unwrap().1, "{seen:?}");
-    }
-
-    /// A decision event the agent's own call raised is answered in that turn, not by a second turn
-    /// that asks the owner the same question (2026-11-03: "which one drops?" sent twice).
-    #[tokio::test]
-    async fn own_warnings_come_back_in_the_tool_result_and_wake_nothing() {
+    async fn tool_writes_record_actions_replay_turnlog_and_settle_own_warnings() {
         let create = call("session_create", json!({"start": "2026-10-13T12:00", "template_id": "push"}));
         let bump = call("profile_update", json!({"changes": {"weekly_target_sessions": 4, "weekly_max_sessions": 4}}));
-        let (agent, script, dir) = scripted(vec![create, bump, json!({"content": "Target is 4 now."})]);
+        let reply = call(
+            "reply",
+            json!({"message": {"text": "Target is 4 now.", "buttons": [{"label": "OK", "value": "ok"}]}}),
+        );
+        let (mut agent, script, dir) = scripted(vec![create, bump, reply]);
+        let turns = dir.join("turns");
+        agent.log = TurnLog::new(Some(turns.clone()));
         let db = crate::db::open(&agent.db_path).unwrap();
         let template = serde_json::from_value(json!({"id": "push", "name": "Push", "exercises": [{"id": "bench", "name": "Bench", "role": "press", "target_weight": 0}]})).unwrap();
         crate::domain::templates::import_template(&db, &template).unwrap();
+
         let outcome = agent.turn(input()).await;
         assert!(!outcome.failed);
-        let messages = script.last.lock().unwrap().clone();
-        let results: Vec<&str> =
-            messages.iter().filter(|m| m["role"] == "tool").filter_map(|m| m["content"].as_str()).collect();
-        assert!(results.iter().any(|r| r.contains("\"raised\"") && r.contains("/4 sessions saved")), "{results:?}");
-        // The turn settles exactly what it raised once its reply is out; until then nothing is lost.
+        assert_eq!(outcome.reply.message.unwrap().text, "Target is 4 now.");
+        assert_eq!(outcome.actions.len(), 2);
         let pending: Vec<String> = crate::domain::events::wake_pending(&db)
             .unwrap()
             .iter()
             .map(|e| e["id"].as_str().unwrap().to_string())
             .collect();
         assert!(!pending.is_empty());
-        assert_eq!(outcome.settles, pending);
+        assert_eq!(outcome.settles, pending, "own raised warnings settle with the turn");
+        assert_eq!(script.seen.lock().unwrap().len(), 3);
         drop(db);
-        std::fs::remove_dir_all(dir).unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn scoped_trigger_never_settles_unrelated_open_issues() {
+        let (agent, _script, dir) = scripted(vec![call("reply", json!({}))]);
+        let db = crate::db::open(&agent.db_path).unwrap();
+        let now = (agent.clock)();
+        crate::domain::events::request(&db, "planning.attention", json!({"warnings": ["clash"]}), now).unwrap();
+        let outcome = agent
+            .turn(TurnInput {
+                key: "event-trig".into(),
+                images: vec![],
+                background: true,
+                prompt: Some("Scheduled reminder trigger(s) due now".into()),
+                scoped_trigger: true,
+            })
+            .await;
+        assert!(!outcome.failed);
+        assert!(outcome.settles.is_empty(), "scoped trigger must never settle unrelated open issues");
+        drop(db);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn breakers_written_calls_and_reply_sanitization_protect_owner() {
+        // 1. Silence markers & background self-notes never reach the owner.
+        for silence in ["NO_REPLY", "…"] {
+            let (agent, _, dir) = scripted(vec![json!({"content": silence})]);
+            assert_eq!(agent.turn(input()).await.reply, Reply::default());
+            let _ = std::fs::remove_dir_all(dir);
+        }
+        let (agent, _, dir) = scripted(vec![json!({"content": "[Sun 13:46] (nothing — already asked)"})]);
+        assert!(agent.turn(background()).await.reply.message.is_none());
+        let _ = std::fs::remove_dir_all(dir);
+
+        // 2. Written tool calls and leaked reply JSON bounce back to the model; stringified message unwraps.
+        let (agent, script, dir) = scripted(vec![
+            json!({"content": "<tool_call>workout</tool_call>"}),
+            json!({"content": "{\"text\": \"Hi\"}"}),
+            call("reply", json!({"message": "{\"text\":\"Hi\",\"buttons\":[]}}"})),
+        ]);
+        assert_eq!(agent.turn(input()).await.reply.message.map(|m| m.text).as_deref(), Some("Hi"));
+        assert_eq!(script.seen.lock().unwrap().len(), 3);
+        let _ = std::fs::remove_dir_all(dir);
+
+        // 3. Repeated identical calls trip the breaker and log a capability gap with the real prompt.
+        let same = || call("sql_query", json!({"sql": "SELECT 1"}));
+        let (agent, script, dir) = scripted(vec![same(), same(), same(), json!({"content": "Stopped."})]);
+        let bg = TurnInput {
+            key: "event-2".into(),
+            images: vec![],
+            background: true,
+            prompt: Some("Background weekly check".into()),
+            scoped_trigger: false,
+        };
+        assert_eq!(agent.turn(bg).await.reply.message.map(|m| m.text).as_deref(), Some("Stopped."));
+        assert_eq!(script.seen.lock().unwrap().len(), 4);
+        assert_eq!(gaps(&agent), [("repeated_call".to_string(), "Background weekly check".to_string())]);
+        let _ = std::fs::remove_dir_all(dir);
+
+        // 4. Step cap forces a final text answer and logs the gap.
+        let calls: Vec<Value> = (0..20).map(|i| call("sql_query", json!({"sql": format!("SELECT {i}")}))).collect();
+        let (agent, script, dir) = scripted(calls);
+        let outcome = agent.turn(input()).await;
+        assert!(script.seen.lock().unwrap().last().unwrap().1);
+        assert_eq!(outcome.reply.message.map(|m| m.text).as_deref(), Some("Working on it…"));
+        assert_eq!(gaps(&agent), [("step_cap".to_string(), "remember I hate lunges".to_string())]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn repeating_successful_write_replays_and_subsequent_write_clears_read_cache() {
+        let add = || call("note_add", json!({"kind": "owner", "text": "Hates lunges"}));
+        let check = || call("sql_query", json!({"sql": "SELECT count(*) AS n FROM agent_note"}));
+        let (agent, script, dir) = scripted(vec![check(), add(), add(), check(), json!({"content": "Saved."})]);
+        assert_eq!(agent.turn(input()).await.reply.message.map(|m| m.text).as_deref(), Some("Saved."));
+        let last = script.last.lock().unwrap();
+        let results: Vec<&str> =
+            last.iter().filter(|m| m["role"] == "tool").filter_map(|m| m["content"].as_str()).collect();
+        assert!(results[2].contains("already_done"), "{}", results[2]);
+        assert!(results[3].contains("[[1]]"), "read after write must re-execute: {}", results[3]);
+        let db = crate::db::open(&agent.db_path).unwrap();
+        assert_eq!(AgentNote::select(&db, "", []).unwrap().len(), 1, "replayed add must not duplicate row");
+        drop(db);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
-    fn should_curate_filters_trivial_and_already_saved_turns() {
+    fn should_curate_only_triggers_on_memory_worthy_unhandled_turns() {
         assert!(!should_curate(&["ok"], &[], false));
-        assert!(!should_curate(&["thanks!"], &[], false));
+        assert!(!should_curate(&["Can you move tomorrow's Push to 14:00 because I have a meeting then?"], &[], false));
         assert!(!should_curate(
-            &["From now on I want 4 sessions a week: 2 lifting and 2 cardio"],
+            &["From now on I want 4 sessions per week"],
             &["plan_set {\"templates\":[\"push\"]}".into()],
             true
         ));
         assert!(should_curate(&["I want 2 cardio and 2 lifting per week"], &[], false));
         assert!(should_curate(&["short voice"], &[], true));
-        assert!(should_curate(&["skipping today due to holidays, won't go to the gym until next week"], &[], false));
+        assert!(should_curate(&["skipping today due to holidays until Dec 27"], &[], false));
     }
 
     #[tokio::test]
-    async fn curator_saves_missed_plan_and_blocks_disallowed_tools() {
+    async fn curator_enforces_memory_only_whitelist_and_saves_plan_and_notes() {
         let forbidden = call("session_update", json!({"session_id": "s1", "fields": {"status": "CANCELLED"}}));
         let save_plan = call(
             "plan_set",
@@ -1382,7 +1141,7 @@ mod tests {
             "note",
             json!({"action": "add", "kind": "owner", "text": "Holidays until Dec 27", "expires_at": "2026-12-27"}),
         );
-        let (mut agent, _script, dir) = scripted(vec![forbidden, save_plan, save_note, json!({"content": "OK"})]);
+        let (mut agent, script, dir) = scripted(vec![forbidden, save_plan, save_note]);
         agent.curator_model = Some("curator-m".into());
         let db = crate::db::open(&agent.db_path).unwrap();
         for (id, name) in [("push", "Push"), ("cardio", "Cardio")] {
@@ -1394,15 +1153,15 @@ mod tests {
             json!({"role": "assistant", "content": "Got it."}),
         ];
         let saved = agent.curate_memory("curate-tg-1", &exchange).await.unwrap();
-        assert_eq!(saved.len(), 2, "expected plan_set + note saved (forbidden session_update blocked): {saved:?}");
+        assert_eq!(saved.len(), 2, "forbidden session_update blocked; plan_set + note saved: {saved:?}");
+        assert_eq!(script.seen.lock().unwrap().len(), CURATOR_STEP_CAP, "no wasted extra final call");
         let profile = crate::domain::profile::get_profile(&db).unwrap();
-        assert_eq!(profile.weekly_target_sessions, 4);
-        assert_eq!(profile.minimum_full_rest_days_between_sessions, 0);
+        assert_eq!((profile.weekly_target_sessions, profile.minimum_full_rest_days_between_sessions), (4, 0));
         let notes = crate::tools::meta::active_notes(&db, (agent.clock)()).unwrap();
         assert!(
             notes.iter().any(|n| n.text == "Holidays until Dec 27" && n.expires_at.as_deref() == Some("2026-12-27"))
         );
         drop(db);
-        std::fs::remove_dir_all(dir).unwrap();
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

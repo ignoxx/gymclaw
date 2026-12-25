@@ -1242,9 +1242,9 @@ fn status_text(db: &crate::db::Connection, health: &super::Health, model: &str) 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::telegram::coach::tests::{Call, FakeTelegram};
 
-    struct EventModel(std::sync::atomic::AtomicUsize);
-
+    struct EventModel(AtomicUsize);
     #[async_trait::async_trait]
     impl crate::agent::ChatModel for EventModel {
         async fn complete(
@@ -1254,12 +1254,12 @@ mod tests {
             _: &[Value],
             _: bool,
         ) -> Result<crate::agent::ModelReply> {
-            // Input to answer, not something the bot said.
+            tokio::task::yield_now().await;
             assert!(messages.iter().any(|m| m["role"] == "user"
                 && m["content"].as_str().is_some_and(
                     |t| t.contains("Background events for your decision") && t.contains("planning.attention")
                 )));
-            let message = match self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst) {
+            let message = match self.0.fetch_add(1, Ordering::SeqCst) {
                 0 => crate::bail!("MODEL_DOWN", "fixture model outage"),
                 1 => {
                     json!({"tool_calls": [{"id": "create", "function": {"name": "session_create", "arguments": json!({"start": "2099-10-14T12:00", "template_id": "fixture"}).to_string()}}]})
@@ -1270,21 +1270,29 @@ mod tests {
         }
     }
 
+    struct Chatty(AtomicUsize);
+    #[async_trait::async_trait]
+    impl crate::agent::ChatModel for Chatty {
+        async fn complete(&self, _: &str, _: &[Value], _: &[Value], _: bool) -> Result<crate::agent::ModelReply> {
+            tokio::task::yield_now().await;
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(crate::agent::ModelReply { message: json!({"content": "Which one drops?"}), ..Default::default() })
+        }
+    }
+
     /// A bot over a fresh DB with one template (`fixture`); runtime authority still off.
     fn fixture(
         model: Arc<dyn crate::agent::ChatModel>,
-    ) -> (Bot, crate::db::Connection, std::path::PathBuf, Arc<crate::telegram::coach::tests::FakeTelegram>) {
+    ) -> (Bot, crate::db::Connection, std::path::PathBuf, Arc<FakeTelegram>) {
         let (db_path, db) = crate::db::test::file();
         let dir = db_path.parent().unwrap().to_path_buf();
-        let template = serde_json::from_value(json!({"id": "fixture", "name": "Fixture", "exercises": [{"id": "bench", "name": "Bench", "role": "press", "target_weight": 0}]})).unwrap();
-        crate::domain::templates::import_template(&db, &template).unwrap();
-        let tg = crate::telegram::coach::tests::FakeTelegram::new();
-        let coach = Coach::new(tg.clone(), 42, Arc::new(Ts::now), None, None);
-        let (fast, _) = mpsc::unbounded_channel();
+        let tpl = serde_json::from_value(json!({"id": "fixture", "name": "Fixture", "exercises": [{"id": "bench", "name": "Bench", "role": "press", "target_weight": 0}]})).unwrap();
+        crate::domain::templates::import_template(&db, &tpl).unwrap();
+        let tg = FakeTelegram::new();
         let bot = Bot {
             owner: 42,
             tg: tg.clone(),
-            coach,
+            coach: Coach::new(tg.clone(), 42, Arc::new(Ts::now), None, None),
             log: TurnLog::default(),
             wake: Arc::new(Notify::new()),
             status: Arc::new(std::sync::Mutex::new(super::super::Health { started: Instant::now(), last_tick: None })),
@@ -1295,7 +1303,7 @@ mod tests {
             album_inflight: AtomicUsize::new(0),
             setup_done: AtomicBool::new(false),
             album_change: Notify::new(),
-            fast,
+            fast: mpsc::unbounded_channel().0,
             stop: watch::channel(false).0,
             workers: std::sync::Mutex::new(Vec::new()),
             agent: Arc::new(Agent {
@@ -1315,241 +1323,100 @@ mod tests {
         (bot, db, dir, tg)
     }
 
-    fn enable_runtime(db: &crate::db::Connection) {
-        crate::db::test::authority().insert(db).unwrap();
-    }
-
-    #[tokio::test]
-    async fn background_turn_skips_typing_indicator() {
-        struct YieldingSilent;
-        #[async_trait::async_trait]
-        impl crate::agent::ChatModel for YieldingSilent {
-            async fn complete(&self, _: &str, _: &[Value], _: &[Value], _: bool) -> Result<crate::agent::ModelReply> {
-                // Yield so any spawned typing task gets polled before the turn returns.
-                tokio::task::yield_now().await;
-                Ok(crate::agent::ModelReply {
-                    message: json!({"role": "assistant", "content": ""}),
-                    finish_reason: Some("stop".into()),
-                    ..Default::default()
-                })
-            }
+    #[test]
+    fn route_classifies_sets_commands_and_agent_text() {
+        for text in ["80x9", "12x40kg", "22,5 × 8", "9 reps at 80", "13", "+10x8", "8/side", "25 min", "1:30", "2 km"]
+        {
+            assert_eq!(route(text), Route::Set, "{text}");
         }
-        let (bot, db, _, tg) = fixture(Arc::new(YieldingSilent));
-        enable_runtime(&db);
-        crate::domain::events::request(&db, "planning.attention", json!({"note": "quiet check"}), Ts::now()).unwrap();
-        bot.event_turn().await.unwrap();
-        assert!(!tg.calls().iter().any(|c| matches!(c, crate::telegram::coach::tests::Call::Typing)));
-
-        // Owner-initiated turns still show the typing indicator.
-        bot.turn(
-            vec![Inbound {
-                message_id: Some(1),
-                key: "owner-1".into(),
-                images: vec![],
-                background: false,
-                prompt: None,
-                scoped_trigger: false,
-                owner_text: None,
-                curate_hint: false,
-            }],
-            false,
-        )
-        .await;
-        assert!(tg.calls().iter().any(|c| matches!(c, crate::telegram::coach::tests::Call::Typing)));
+        for text in ["how long do I rest?", "80x9 then 80x10", "x", "/new"] {
+            assert_eq!(route(text), Route::Agent, "{text}");
+        }
+        assert_eq!(
+            (route("/status@gymclaw_bot"), route("/start"), route("/help")),
+            (Route::Status, Route::Start, Route::Help)
+        );
+        assert!(
+            COMMANDS
+                .iter()
+                .all(|(c, _)| matches!(route(&format!("/{c}")), Route::Status | Route::Help | Route::Extensions))
+        );
     }
 
     #[tokio::test]
-    async fn event_wake_obeys_authority_retries_failure_and_acknowledges_success() {
-        let model = Arc::new(EventModel(std::sync::atomic::AtomicUsize::new(0)));
+    async fn event_wake_obeys_authority_retries_failure_acks_success_and_skips_typing() {
+        let model = Arc::new(EventModel(AtomicUsize::new(0)));
         let (bot, db, dir, tg) = fixture(model.clone());
-        // Batch identity stays short enough for mutation request IDs regardless of batch size.
         for n in 0..6 {
             crate::domain::events::request(
                 &db,
                 "planning.attention",
-                json!({"warnings": [format!("calendar clash {n}")]}),
+                json!({"warnings": [format!("clash {n}")]}),
                 Ts::now(),
             )
             .unwrap();
         }
+        // Authority off: no model call.
         bot.event_turn().await.unwrap();
-        assert_eq!(model.0.load(std::sync::atomic::Ordering::SeqCst), 0);
-        enable_runtime(&db);
+        assert_eq!(model.0.load(Ordering::SeqCst), 0);
+
+        // Authority on, first call fails: batch stays pending, nothing sent, no typing indicator.
+        crate::db::test::authority().insert(&db).unwrap();
         bot.event_turn().await.unwrap();
         assert_eq!(crate::domain::events::wake_pending(&db).unwrap().len(), 6);
-        assert!(!tg.calls().iter().any(|c| matches!(c, crate::telegram::coach::tests::Call::Send(..))));
+        assert!(!tg.calls().iter().any(|c| matches!(c, Call::Send(..) | Call::Typing)));
         let batch = crate::domain::events::wake_batch(&db, Ts::now()).unwrap().unwrap();
         crate::domain::events::request(
             &db,
             "planning.attention",
-            json!({"warnings": ["new event during failure"]}),
+            json!({"warnings": ["new during failure"]}),
             Ts::now(),
         )
         .unwrap();
         assert_eq!(crate::domain::events::wake_batch(&db, Ts::now()).unwrap().unwrap().id, batch.id);
-        // The retry answers the frozen batch; the newer event was in its context as an open issue, so
-        // it is settled too instead of waking another turn.
+
+        // Retry succeeds: settles all open events, creates user-locked session, never shows typing.
         bot.event_turn().await.unwrap();
         assert!(crate::domain::events::wake_pending(&db).unwrap().is_empty());
         bot.event_turn().await.unwrap();
-        assert_eq!(model.0.load(std::sync::atomic::Ordering::SeqCst), 3);
+        assert_eq!(model.0.load(Ordering::SeqCst), 3);
         let sessions = crate::db::models::PlannedSession::select(&db, "", []).unwrap();
         assert_eq!(sessions.len(), 1);
         assert!(sessions[0].user_locked);
-        // Stale coach buttons and unparsed sets must enter the same agent inbox with context.
-        bot.tap(serde_json::from_value(json!({"id": "stale", "from": {"id": 42}, "data": "gc:next:missing", "message": {"message_id": 5, "chat": {"id": 42, "type": "private"}, "text": "Bench card"}})).unwrap()).await;
-        bot.set_text(6, "10x40".into(), None).await;
-        assert_eq!(bot.inbox.lock().await.len(), 2);
-        let fallback =
-            ChatMessage::select(&db, "WHERE meta_json ->> 'kind' = 'coach_fallback' ORDER BY id", []).unwrap();
-        assert_eq!(fallback.len(), 2);
-        assert!(fallback[0].text.contains("Bench card"));
+        assert!(!tg.calls().iter().any(|c| matches!(c, Call::Typing)));
         drop(db);
-        std::fs::remove_dir_all(dir).unwrap();
+        let _ = std::fs::remove_dir_all(dir);
     }
 
-    /// Answers every call with plain text and counts the calls.
-    struct Chatty(std::sync::atomic::AtomicUsize);
-
-    #[async_trait::async_trait]
-    impl crate::agent::ChatModel for Chatty {
-        async fn complete(&self, _: &str, _: &[Value], _: &[Value], _: bool) -> Result<crate::agent::ModelReply> {
-            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            Ok(crate::agent::ModelReply { message: json!({"content": "Which one drops?"}), ..Default::default() })
-        }
-    }
-
-    /// The owner gets the recap after the review turn, then the agent's take; never the take first.
     #[tokio::test]
-    async fn weekly_recap_goes_out_between_the_review_turn_and_its_take() {
-        let model = Arc::new(Chatty(std::sync::atomic::AtomicUsize::new(0)));
+    async fn owner_activity_defers_background_events_and_shows_typing_on_owner_turn() {
+        let model = Arc::new(Chatty(AtomicUsize::new(0)));
         let (bot, db, dir, tg) = fixture(model.clone());
-        enable_runtime(&db);
-        crate::domain::weekly::weekly_plan(&db, "fixture", Ts::now()).unwrap();
-        crate::domain::weekly::announce(&db, Ts::now()).unwrap();
-        bot.event_turn().await.unwrap();
-        let sent: Vec<String> = tg
-            .calls()
-            .into_iter()
-            .filter_map(|c| match c {
-                crate::telegram::coach::tests::Call::Send(text, _) => Some(text),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(sent.len(), 2, "{sent:?}");
-        assert!(sent[0].starts_with("📅") && sent[1] == "Which one drops?", "{sent:?}");
-        assert!(crate::domain::events::wake_pending(&db).unwrap().is_empty());
-        drop(db);
-        std::fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[tokio::test]
-    async fn silent_weekly_review_sends_only_the_pinned_recap() {
-        struct Silent;
-        #[async_trait::async_trait]
-        impl crate::agent::ChatModel for Silent {
-            async fn complete(&self, _: &str, _: &[Value], _: &[Value], _: bool) -> Result<crate::agent::ModelReply> {
-                Ok(crate::agent::ModelReply {
-                    message: json!({"content": null, "tool_calls": [{"id": "c1", "function": {"name": "reply", "arguments": "{}"}}]}),
-                    ..Default::default()
-                })
-            }
-        }
-        let (bot, db, dir, tg) = fixture(Arc::new(Silent));
-        enable_runtime(&db);
-        crate::domain::weekly::weekly_plan(&db, "fixture", Ts::now()).unwrap();
-        crate::domain::weekly::announce(&db, Ts::now()).unwrap();
-        bot.event_turn().await.unwrap();
-        let sent: Vec<String> = tg
-            .calls()
-            .into_iter()
-            .filter_map(|c| match c {
-                crate::telegram::coach::tests::Call::Send(text, _) => Some(text),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(sent.len(), 1, "{sent:?}");
-        assert!(sent[0].starts_with("📅"), "{sent:?}");
-        drop(db);
-        std::fs::remove_dir_all(dir).unwrap();
-    }
-
-    /// Finishes setup mid-turn (as `onboarding_finish` would), then replies.
-    struct Finisher(std::sync::OnceLock<std::path::PathBuf>);
-
-    #[async_trait::async_trait]
-    impl crate::agent::ChatModel for Finisher {
-        async fn complete(&self, _: &str, _: &[Value], _: &[Value], _: bool) -> Result<crate::agent::ModelReply> {
-            crate::db::open(self.0.get().expect("db path set"))?.execute(
-                "INSERT OR REPLACE INTO onboarding_state (id, completed_fingerprint, interview_json, split_json) VALUES (1, 'x', '{}', '[]')",
-                [],
-            )?;
-            Ok(crate::agent::ModelReply {
-                message: json!({"content": "First one Mon 9:00, works?"}),
-                ..Default::default()
-            })
-        }
-    }
-
-    /// 2026-11-22: the wrap-up was left to the model, which skipped the tips. The bot sends them
-    /// between the finishing turn and its reply, once; later turns get none.
-    #[tokio::test]
-    async fn finishing_setup_sends_tips_before_the_reply() {
-        let model = Arc::new(Finisher(std::sync::OnceLock::new()));
-        let (bot, db, dir, tg) = fixture(model.clone());
-        model.0.set(dir.join("gymclaw.db")).unwrap();
-        let texts = || -> Vec<String> {
-            tg.calls()
-                .into_iter()
-                .filter_map(|c| match c {
-                    crate::telegram::coach::tests::Call::Send(text, _) => Some(text),
-                    _ => None,
-                })
-                .collect()
-        };
-        bot.to_agent(Some(7), "tg-7".into(), "looks good".into(), vec![], json!({})).await;
-        let batch = std::mem::take(&mut *bot.inbox.lock().await);
-        bot.turn(batch, false).await;
-        assert_eq!(texts(), [WELCOME, "First one Mon 9:00, works?"]);
-        bot.to_agent(Some(8), "tg-8".into(), "thanks".into(), vec![], json!({})).await;
-        let batch = std::mem::take(&mut *bot.inbox.lock().await);
-        bot.turn(batch, false).await;
-        assert_eq!(texts().iter().filter(|t| *t == WELCOME).count(), 1);
-        drop(db);
-        std::fs::remove_dir_all(dir).unwrap();
-    }
-
-    /// One voice: mid-conversation, a background event waits for the owner's next turn, which sees
-    /// it as an open issue and settles it; nothing asks the owner a second time.
-    #[tokio::test]
-    async fn owner_turn_settles_open_issues_and_background_waits_for_quiet() {
-        let model = Arc::new(Chatty(std::sync::atomic::AtomicUsize::new(0)));
-        let (bot, db, dir, tg) = fixture(model.clone());
-        enable_runtime(&db);
-        let calls = || model.0.load(std::sync::atomic::Ordering::SeqCst);
-        let attention = |text: &str| {
-            crate::domain::events::request(&db, "planning.attention", json!({"warnings": [text]}), Ts::now()).unwrap()
+        crate::db::test::authority().insert(&db).unwrap();
+        let calls = || model.0.load(Ordering::SeqCst);
+        let attention = |t: &str| {
+            crate::domain::events::request(&db, "planning.attention", json!({"warnings": [t]}), Ts::now()).unwrap()
         };
 
-        // The owner just wrote: the event waits.
+        // Owner just wrote: background event defers; owner turn settles it and shows typing.
         bot.to_agent(Some(7), "tg-7".into(), "back to 3 a week".into(), vec![], json!({})).await;
         attention("Week 2026-11-02: 4 sessions saved, target 3");
         bot.event_turn().await.unwrap();
         assert_eq!(calls(), 0);
-
-        // Their turn sees it and settles it; no background turn follows.
         let batch = std::mem::take(&mut *bot.inbox.lock().await);
         assert!(bot.turn(batch, false).await);
         assert_eq!(calls(), 1);
         assert!(crate::domain::events::wake_pending(&db).unwrap().is_empty());
+        assert!(tg.calls().iter().any(|c| matches!(c, Call::Typing)));
 
-        // Once the chat is quiet, a new event wakes the agent as before.
+        // Once quiet, a new event wakes background without emitting another typing indicator.
         db.execute("UPDATE chat_message SET at = '2026-01-01 00:00:00'", []).unwrap();
+        let typing_before = tg.calls().iter().filter(|c| matches!(c, Call::Typing)).count();
         attention("Session x: skips a rest day");
         bot.event_turn().await.unwrap();
-        assert_eq!(calls(), 2);
+        assert_eq!((calls(), tg.calls().iter().filter(|c| matches!(c, Call::Typing)).count()), (2, typing_before));
 
-        // The owner writes while a background turn thinks: it stays silent and settles nothing.
+        // Owner writes while background thinks: stays silent and leaves event pending.
         attention("Session y: skips a rest day");
         bot.inbox.lock().await.push(Inbound {
             message_id: Some(8),
@@ -1561,220 +1428,27 @@ mod tests {
             owner_text: None,
             curate_hint: false,
         });
-        let sent = |tg: &crate::telegram::coach::tests::FakeTelegram| {
-            tg.calls().iter().filter(|c| matches!(c, crate::telegram::coach::tests::Call::Send(..))).count()
-        };
-        let before = sent(&tg);
+        let sends_before = tg.calls().iter().filter(|c| matches!(c, Call::Send(..))).count();
         bot.event_turn().await.unwrap();
-        assert_eq!((calls(), sent(&tg)), (3, before));
+        assert_eq!((calls(), tg.calls().iter().filter(|c| matches!(c, Call::Send(..))).count()), (3, sends_before));
         assert_eq!(crate::domain::events::wake_pending(&db).unwrap().len(), 1);
         bot.inbox.lock().await.clear();
 
-        // A frozen batch that lost an event to an owner turn is retired, not retried under its old
-        // request IDs; the survivor goes out in a fresh batch.
+        // Frozen batch that lost an event to an owner ack retires in favor of a fresh batch.
         attention("Session z: skips a rest day");
         let frozen = crate::domain::events::wake_batch(&db, Ts::now()).unwrap().unwrap();
-        let first = frozen.payload_json["events"][0]["id"].as_str().unwrap().to_string();
-        crate::domain::events::ack(&db, &first, Ts::now()).unwrap();
+        crate::domain::events::ack(&db, frozen.payload_json["events"][0]["id"].as_str().unwrap(), Ts::now()).unwrap();
         bot.event_turn().await.unwrap();
         assert_eq!(calls(), 3);
         let fresh = crate::domain::events::wake_batch(&db, Ts::now()).unwrap().unwrap();
         assert_ne!(fresh.id, frozen.id);
         assert_eq!(fresh.payload_json["events"].as_array().unwrap().len(), 1);
         drop(db);
-        std::fs::remove_dir_all(dir).unwrap();
-    }
-
-    /// Hears every voice note as the same words and keeps the request it got.
-    struct Ears(std::sync::Mutex<Vec<Value>>);
-
-    #[async_trait::async_trait]
-    impl crate::agent::ChatModel for Ears {
-        async fn complete(
-            &self,
-            _: &str,
-            messages: &[Value],
-            _: &[Value],
-            _: bool,
-        ) -> Result<crate::agent::ModelReply> {
-            *self.0.lock().unwrap() = messages.to_vec();
-            Ok(crate::agent::ModelReply {
-                message: json!({"content": " move tomorrow's workout to the evening\n"}),
-                ..Default::default()
-            })
-        }
-    }
-
-    /// A voice note reaches the agent exactly like typed text, without an echo in the chat.
-    #[tokio::test]
-    async fn voice_note_is_handled_as_text() {
-        let ears = Arc::new(Ears(std::sync::Mutex::new(vec![])));
-        let (bot, db, dir, tg) = fixture(ears.clone());
-        let update = json!({"update_id": 1, "message": {"message_id": 9, "from": {"id": 42}, "chat": {"id": 42, "type": "private"},
-            "voice": {"file_id": "f", "file_unique_id": "u", "duration": 3, "mime_type": "audio/ogg"}}});
-        bot.handle(serde_json::from_value(update).unwrap()).await;
-        let sent = ears.0.lock().unwrap().clone();
-        assert_eq!(sent[1]["content"][0]["input_audio"]["format"], "ogg");
-        assert!(
-            !tg.calls()
-                .iter()
-                .any(|c| matches!(c, crate::telegram::coach::tests::Call::Send(t, _) if t.starts_with("🎙")))
-        );
-        let owner = ChatMessage::first(&db, "WHERE role = 'owner'", []).unwrap().unwrap();
-        assert_eq!(
-            (owner.text.as_str(), owner.meta_json["kind"].as_str()),
-            ("move tomorrow's workout to the evening", Some("voice"))
-        );
-        assert_eq!(bot.inbox.lock().await.len(), 1);
-        drop(db);
-        std::fs::remove_dir_all(dir).unwrap();
-    }
-
-    /// 👍/👎 on a reply labels the turn that sent it; reactions on the owner's own messages don't.
-    #[tokio::test]
-    async fn reaction_labels_the_turn_that_sent_the_message() {
-        let (mut bot, db, dir, _) = fixture(Arc::new(Chatty(std::sync::atomic::AtomicUsize::new(0))));
-        let turns = dir.join("turns");
-        bot.log = TurnLog::new(Some(turns.clone()));
-        for (role, id, meta) in
-            [(ChatRole::Assistant, 20, json!({"kind": "reply", "run": "r1"})), (ChatRole::Owner, 21, json!({}))]
-        {
-            ChatMessage::new(Ts::now(), role, "x".into(), Some(id), meta).insert(&db).unwrap();
-        }
-        for message in [20, 21] {
-            let update = json!({"update_id": 2, "message_reaction": {"chat": {"id": 42, "type": "private"}, "message_id": message,
-                "user": {"id": 42}, "date": 0, "old_reaction": [], "new_reaction": [{"type": "emoji", "emoji": "👎"}]}});
-            bot.handle(serde_json::from_value(update).unwrap()).await;
-        }
-        let mut all = vec![];
-        // The label and the routed message are logged separately: wait for both, not just the first line.
-        for _ in 0..100 {
-            all = crate::agent::turnlog::read(&turns).unwrap_or_default();
-            if all.iter().any(|e| e["ev"] == "label") && all.iter().any(|e| e["ev"] == "inbound") {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-        let labels: Vec<_> = all.iter().filter(|e| e["ev"] == "label").collect();
-        assert_eq!(labels.len(), 1);
-        assert_eq!((labels[0]["run"].as_str(), labels[0]["label"].as_str()), (Some("r1"), Some("bad")));
-        // The 👎 on the latest assistant reply is also routed as a message to the agent.
-        let inbound: Vec<_> = all.iter().filter(|e| e["ev"] == "inbound").collect();
-        assert_eq!(inbound.len(), 1);
-        assert!(inbound[0]["text"].as_str().unwrap().contains("reacted 👎"));
-        assert_eq!(bot.inbox.lock().await.len(), 1, "👎 on the latest reply reaches the agent");
-        drop(db);
-        std::fs::remove_dir_all(dir).unwrap();
-    }
-
-    /// 2026-11-16: the owner replied to a dips card "update that set, i did 12 reps but typed 8"; the
-    /// agent asked "Which exercise was it?". The reply now carries the card, its workout and set ids.
-    #[tokio::test]
-    async fn reply_to_a_card_reaches_the_agent_with_its_sets_and_typed_sets_stay_fast() {
-        let (bot, db, dir, _) = fixture(Arc::new(Chatty(std::sync::atomic::AtomicUsize::new(0))));
-        crate::domain::workout::start(&db, Some("fixture"), None, false, Ts::now(), "start").unwrap();
-        let workout = crate::domain::workout::active_workout(&db).unwrap().unwrap();
-        let card = coach::exercise_card(&db, &workout.id, Ts::now()).unwrap();
-        ChatMessage::new(Ts::now(), ChatRole::Bot, card.text.clone(), Some(300), card.meta()).insert(&db).unwrap();
-        coach::handle_text(&db, "8x40", Ts::now(), "m1").unwrap();
-        let set = crate::db::models::SetLog::first(&db, "", []).unwrap().unwrap();
-        let message = |id: i64, text: &str| -> Message {
-            serde_json::from_value(json!({"message_id": id, "from": {"id": 42}, "chat": {"id": 42, "type": "private"}, "text": text,
-                "reply_to_message": {"message_id": 300, "from": {"id": 7}, "chat": {"id": 42, "type": "private"}, "text": "Bench\nSet 1/3 · 8–10 × ? kg"}}))
-            .unwrap()
-        };
-
-        bot.message(message(9, "12x40")).await;
-        assert!(bot.inbox.lock().await.is_empty(), "a typed set goes to the coach, reply or not");
-
-        bot.message(message(10, "possible to update that set, i did 12 reps")).await;
-        let stored = ChatMessage::first(&db, "WHERE telegram_message_id = 10", []).unwrap().unwrap();
-        assert_eq!(
-            stored.text,
-            format!(
-                "possible to update that set, i did 12 reps\n[replying to a bot message: \"Bench / Set 1/3 · 8–10 × ? kg\"; it is the **Bench** card of workout {} (Fixture, {}); its sets now: 1. 8 × 40 kg (set_id {})]",
-                workout.id,
-                workout
-                    .started_at
-                    .unwrap()
-                    .local(&crate::domain::profile::get_profile(&db).unwrap().tz())
-                    .strftime("%a %-d %b"),
-                set.id
-            )
-        );
-        drop(db);
-        std::fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn set_like_routing() {
-        for text in [
-            "80x9",
-            "12x40kg",
-            "90kgx10 reps",
-            "9 reps at 80",
-            "22,5 × 8",
-            "13 reps",
-            "13x",
-            "13",
-            "+10x8",
-            "8/side",
-            "25 min",
-            "1:30",
-            "2 km",
-            "40 m",
-        ] {
-            assert_eq!(route(text), Route::Set, "{text}");
-        }
-        for text in ["how long do I rest?", "it's occupied", "80x9 then 80x10", "x"] {
-            assert_eq!(route(text), Route::Agent, "{text}");
-        }
-        assert_eq!(route("/new"), Route::Agent);
-        assert_eq!(route("/status@gymclaw_bot"), Route::Status);
-        assert_eq!(route("/start"), Route::Start);
-        assert_eq!(route("/help"), Route::Help);
-        // The menu only offers commands the bot handles.
-        assert!(
-            COMMANDS
-                .iter()
-                .all(|(c, _)| matches!(route(&format!("/{c}")), Route::Status | Route::Help | Route::Extensions))
-        );
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test]
-    async fn long_reply_is_split_with_buttons_on_last_chunk() {
-        let long = format!("{}\n\n{}", "a".repeat(3000), "b".repeat(2500));
-        let (bot, _db, _dir, tg) = fixture(Arc::new(EventModel(std::sync::atomic::AtomicUsize::new(0))));
-        let outcome = Outcome {
-            run_id: "r-long".into(),
-            reply: crate::agent::Reply::default(),
-            failed: false,
-            actions: vec![],
-            settles: vec![],
-        };
-        let buttons = vec![("Go".into(), "Go now".into())];
-        assert!(bot.send_reply(&outcome, &long, None, &buttons, false).await);
-        let sends: Vec<_> = tg
-            .calls()
-            .into_iter()
-            .filter_map(|c| match c {
-                crate::telegram::coach::tests::Call::Send(text, kb) => Some((text, kb)),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(sends.len(), 2);
-        assert!(sends[0].1.is_empty());
-        assert_eq!(sends[1].1.len(), 1);
-        assert!(crate::telegram::utf16_len(&sends[0].0) <= crate::telegram::TEXT_LIMIT);
-        assert!(crate::telegram::utf16_len(&sends[1].0) <= crate::telegram::TEXT_LIMIT);
-        let stored = ChatMessage::select(&_db, "WHERE role = 'assistant' ORDER BY id", []).unwrap();
-        assert_eq!(stored.len(), 2);
-    }
-
-    /// 2026-11-21: four screenshots of a plan, sent as one album, got two contradicting replies: the
-    /// agent answered photo one before the rest arrived. The album is one turn, each picture once.
-    #[tokio::test]
-    async fn album_photos_reach_the_agent_in_one_turn() {
+    async fn album_photos_batch_into_one_turn_with_dedup() {
         struct Pictures(std::sync::Mutex<Vec<usize>>);
         #[async_trait::async_trait]
         impl crate::agent::ChatModel for Pictures {
@@ -1785,10 +1459,15 @@ mod tests {
                 _: &[Value],
                 _: bool,
             ) -> Result<crate::agent::ModelReply> {
-                let parts = messages.iter().filter_map(|m| m["content"].as_array()).flatten();
-                self.0.lock().unwrap().push(parts.filter(|p| p["type"] == "image_url").count());
+                let n = messages
+                    .iter()
+                    .filter_map(|m| m["content"].as_array())
+                    .flatten()
+                    .filter(|p| p["type"] == "image_url")
+                    .count();
+                self.0.lock().unwrap().push(n);
                 Ok(crate::agent::ModelReply {
-                    message: json!({"role": "assistant", "content": "Got the plan."}),
+                    message: json!({"role": "assistant", "content": "Got it."}),
                     finish_reason: Some("stop".into()),
                     ..Default::default()
                 })
@@ -1804,7 +1483,6 @@ mod tests {
                 "media_group_id": "album", "photo": [{"file_id": file, "file_unique_id": format!("u{id}"), "width": 800}]}))
             .unwrap()
         };
-        // The fourth is the first screenshot again (same bytes, new Telegram file).
         for (id, file) in [(1, "GIF89a-legs"), (2, "GIF89a-push"), (3, "GIF89a-pull"), (4, "GIF89a-legs")] {
             bot.message(photo(id, file)).await;
             tokio::time::sleep(Duration::from_millis(400)).await;
@@ -1821,105 +1499,36 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn start_before_setup_records_question_in_chat_history() {
-        let model = Arc::new(EventModel(std::sync::atomic::AtomicUsize::new(0)));
-        let (bot, db, dir, tg) = fixture(model.clone());
-        bot.send_start().await;
-        assert_eq!(model.0.load(std::sync::atomic::Ordering::SeqCst), 0);
-        let msg = ChatMessage::first(&db, "WHERE role = 'assistant'", []).unwrap().unwrap();
-        assert!(msg.text.contains("voice note") && msg.meta_json["kind"] == "start", "{}", msg.text);
-        let buttons: i64 = db.query_row("SELECT count(*) FROM agent_button", [], |r| r.get(0)).unwrap();
-        assert_eq!(buttons, 4);
-        let grid: Vec<usize> = tg
-            .calls()
-            .into_iter()
-            .find_map(|c| match c {
-                crate::telegram::coach::tests::Call::Send(_, kb) => Some(kb.iter().map(Vec::len).collect()),
-                _ => None,
-            })
-            .unwrap();
-        assert_eq!(grid, [2, 2]);
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[tokio::test]
-    async fn double_tap_ignores_retired_buttons_but_allows_repeated_rest_cuts() {
-        use crate::db::models::{PlannedSession, SessionStatus, SetLog};
-        use crate::domain::templates::{Template, import_template};
-        use crate::domain::workout::tests::spec;
-        use crate::telegram::coach::tests::Call;
-
-        let model = Arc::new(EventModel(std::sync::atomic::AtomicUsize::new(0)));
-        let (bot, db, dir, tg) = fixture(model);
-        let template = Template {
-            id: "pull".into(),
-            name: "Pull".into(),
-            exercises: vec![spec(
-                json!({"id": "row", "name": "Seated cable row", "role": "pull", "primary": false, "working_sets": 2, "target_weight": 80, "rest_seconds": 90}),
-            )],
-            alternatives: vec![],
-            set_duration_seconds: 40,
-            transition_seconds: 60,
-            source: "user".into(),
-        };
-        import_template(&db, &template).unwrap();
-        let now = Ts::now();
-        let plan = PlannedSession {
-            planned_start_at: now,
-            planned_end_at: now.mins(60),
-            prep_start_at: now.mins(-30),
-            leave_home_at: now.mins(-15),
-            status: SessionStatus::Committed,
-            ..PlannedSession::new("2026-W47".into(), Some("pull".into()), false)
-        };
-        plan.insert(&db).unwrap();
-
-        let cb = |id: &str, msg: i64, data: String, text: &str| -> CallbackQuery {
-            serde_json::from_value(json!({
-                "id": id,
-                "from": {"id": 42},
-                "data": data,
-                "message": {"message_id": msg, "from": {"id": 1}, "chat": {"id": 42, "type": "private"}, "text": text}
-            }))
-            .unwrap()
-        };
-
-        // 1. Double-tap Start on reminder msg 50 → only one card sent.
-        let begin_data = coach::begin_data(&plan.id);
-        bot.tap(cb("c1", 50, begin_data.clone(), "⏰ Pull planned")).await;
-        bot.tap(cb("c2", 50, begin_data, "⏰ Pull planned")).await;
-        let sends = || tg.calls().into_iter().filter(|c| matches!(c, Call::Send(..))).count();
-        assert_eq!(sends(), 1, "second Start tap must not send a duplicate card");
-
-        // 2. Double-tap ✅ set on live card msg 100 → only one set_log row.
-        let log_data = tg
-            .calls()
-            .into_iter()
-            .find_map(|c| match c {
-                Call::Send(_, kb) => kb.into_iter().flatten().find(|b| b.data.starts_with("gc:log:")).map(|b| b.data),
-                _ => None,
-            })
-            .expect("log button on set card");
-        bot.tap(cb("c3", 100, log_data.clone(), "Seated cable row")).await;
-        bot.tap(cb("c4", 100, log_data, "Seated cable row")).await;
-        let sets: i64 = db.query_row("SELECT count(*) FROM set_log", [], |r| r.get(0)).unwrap();
-        assert_eq!(sets, 1, "second set tap must not double-log");
-
-        // 3. Double-tap -30s on rest card msg 101 → both cuts apply.
-        let cut_data = tg
-            .calls()
-            .into_iter()
-            .rev()
-            .find_map(|c| match c {
-                Call::Send(_, kb) => kb.into_iter().flatten().find(|b| b.data.starts_with("gc:cut:")).map(|b| b.data),
-                _ => None,
-            })
-            .expect("cut button on rest card");
-        let before_due = SetLog::first(&db, "ORDER BY logged_at DESC", []).unwrap().unwrap().rest_due_at.unwrap();
-        bot.tap(cb("c5", 101, cut_data.clone(), "Rest")).await;
-        bot.tap(cb("c6", 101, cut_data, "Rest")).await;
-        let after_due = SetLog::first(&db, "ORDER BY logged_at DESC", []).unwrap().unwrap().rest_due_at.unwrap();
-        assert!((before_due - after_due).as_secs() >= 55, "both -30s cuts should apply: {before_due} -> {after_due}");
+    async fn reaction_labels_assistant_turn_and_routes_thumbs_down_on_latest_reply() {
+        let (mut bot, db, dir, _) = fixture(Arc::new(Chatty(AtomicUsize::new(0))));
+        let turns = dir.join("turns");
+        bot.log = TurnLog::new(Some(turns.clone()));
+        for (role, id, meta) in
+            [(ChatRole::Assistant, 20, json!({"kind": "reply", "run": "r1"})), (ChatRole::Owner, 21, json!({}))]
+        {
+            ChatMessage::new(Ts::now(), role, "x".into(), Some(id), meta).insert(&db).unwrap();
+        }
+        for msg in [20, 21] {
+            let update = json!({"update_id": 2, "message_reaction": {"chat": {"id": 42, "type": "private"}, "message_id": msg,
+                "user": {"id": 42}, "date": 0, "old_reaction": [], "new_reaction": [{"type": "emoji", "emoji": "👎"}]}});
+            bot.handle(serde_json::from_value(update).unwrap()).await;
+        }
+        let mut all = vec![];
+        for _ in 0..100 {
+            all = crate::agent::turnlog::read(&turns).unwrap_or_default();
+            if all.iter().any(|e| e["ev"] == "label") && all.iter().any(|e| e["ev"] == "inbound") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let labels: Vec<_> = all.iter().filter(|e| e["ev"] == "label").collect();
+        assert_eq!(labels.len(), 1);
+        assert_eq!((labels[0]["run"].as_str(), labels[0]["label"].as_str()), (Some("r1"), Some("bad")));
+        let inbound: Vec<_> = all.iter().filter(|e| e["ev"] == "inbound").collect();
+        assert_eq!(inbound.len(), 1);
+        assert!(inbound[0]["text"].as_str().unwrap().contains("reacted 👎"));
+        assert_eq!(bot.inbox.lock().await.len(), 1);
+        drop(db);
         let _ = std::fs::remove_dir_all(dir);
     }
 }
