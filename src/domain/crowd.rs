@@ -76,7 +76,7 @@ pub(crate) fn weighted_daily_mean<'a>(
         weight_total += weight;
         count += 1;
     }
-    (count > 0).then(|| (weighted_sum / weight_total, count))
+    (count > 0).then_some((weighted_sum / weight_total, count))
 }
 
 /// Recency-weighted mean per local date (repeated polls are not independent days). Returns (mean, days).
