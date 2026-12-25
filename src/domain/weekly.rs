@@ -368,6 +368,13 @@ pub fn rolling_plan(db: &Connection, template_id: &str, now: Ts) -> Result<Value
         "stale_workouts": stale, "refreshed_plans": plans, "warnings": warnings}))
 }
 
+/// Delete notes whose `expires_at` is strictly before today's local date. Returns count removed.
+pub fn prune_expired_notes(db: &Connection, now: Ts) -> Result<usize> {
+    let tz = get_profile(db)?.tz();
+    let today = now.local(&tz).date().to_string();
+    Ok(db.execute("DELETE FROM agent_note WHERE expires_at IS NOT NULL AND expires_at < ?1", [&today])?)
+}
+
 /// The Sunday run: rolling plan, prune expired notes & stale buttons. When the runtime is enabled,
 /// next week is left for the agent to plan cleanly in one `week_set` call on `planning.weekly_briefing`
 /// (with `draft_week` fallback in `release_recap` if the agent doesn't run).
@@ -376,8 +383,7 @@ pub fn weekly_plan(db: &Connection, template_id: &str, now: Ts) -> Result<Value>
         tracing::warn!("agent_button prune failed: {e}");
     }
     let tz = get_profile(db)?.tz();
-    let today = now.local(&tz).date().to_string();
-    let _ = db.execute("DELETE FROM agent_note WHERE expires_at IS NOT NULL AND expires_at < ?1", [&today]);
+    let _ = prune_expired_notes(db, now);
     let next_week = week_of(now, &tz).checked_add(days(7))?;
     rolling_plan(db, template_id, now)?;
     let agent_live = crate::runtime::outbox::runtime_authority(db).is_ok_and(|a| a.enabled);
@@ -449,12 +455,16 @@ pub fn release_recap(db: &Connection, recipient: &str, now: Ts, reviewed: bool) 
         return Ok(None);
     }
     let next_week: Date = week.parse()?;
-    if PlannedSession::first(db, "WHERE week_id = ?1", [week])?.is_none()
+    // Only fall back to code drafting when the agent never handled the briefing before RECAP_HOLD
+    // expired; if the agent ran and intentionally left a holiday week empty, respect that decision.
+    if !reviewed
+        && briefing.handled_at.is_none()
+        && PlannedSession::first(db, "WHERE week_id = ?1", [week])?.is_none()
         && let Ok(authority) = crate::runtime::outbox::runtime_authority(db)
         && let Some(template_id) = authority.template_id.as_deref()
     {
         let key = format!("weekly-plan-fallback:{week}:{template_id}");
-        let _ = draft_week(db, next_week, now, None, Some(&key), Some(template_id), true, &[]);
+        draft_week(db, next_week, now, None, Some(&key), Some(template_id), true, &[])?;
     }
     let (message, effect) = recap(db, next_week, now)?;
     let source = emit(db, "planning.weekly_recap", now, json!({"week_start": week, "effect": effect}))?;

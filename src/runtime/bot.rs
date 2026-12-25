@@ -129,7 +129,7 @@ pub struct Bot {
     owner: i64,
     tg: Arc<dyn Telegram>,
     coach: Arc<Coach>,
-    agent: Agent,
+    agent: Arc<Agent>,
     log: TurnLog,
     /// Wakes the scheduler after anything that may have changed jobs or deliveries.
     wake: Arc<Notify>,
@@ -168,7 +168,7 @@ impl Bot {
             owner,
             tg,
             coach,
-            agent,
+            agent: Arc::new(agent),
             log,
             wake,
             status,
@@ -535,7 +535,9 @@ impl Bot {
             json!({"ev": "inbound", "session": SESSION, "channel": "telegram", "msg": message_id.map(|m| m.to_string()),
             "sentAt": Ts::now().0.as_millisecond(), "chars": text.chars().count(), "text": scrub(&text, 4000)}),
         );
-        let curate_hint = matches!(meta.get("kind").and_then(Value::as_str), Some("voice" | "reaction"));
+        let curate_hint = meta.get("kind").and_then(Value::as_str) == Some("voice")
+            || (meta.get("kind").and_then(Value::as_str) == Some("reaction")
+                && meta.get("emoji").and_then(Value::as_str) == Some("👎"));
         let owner_text = Some(text.clone());
         self.remember(ChatRole::Owner, text, message_id, meta).await;
         self.inbox.lock().await.push(Inbound {
@@ -998,28 +1000,33 @@ impl Bot {
             .await
             .inspect_err(|e| tracing::warn!("seen events not settled: {e}"))
             .is_ok();
-        // Post-turn silent Memory Curator (runs after the owner already received their reply, so 0ms
-        // added latency; skipped if the user already queued another message or during setup).
+        // Post-turn silent Memory Curator: spawned asynchronously with a bounded timeout so it
+        // adds 0ms latency and never blocks incoming Telegram messages in the serial agent loop.
         if !background && !outcome.failed && !in_setup && self.agent.curator_model.is_some() {
             let owner_texts: Vec<&str> = batch.iter().filter_map(|b| b.owner_text.as_deref()).collect();
             let curate_hint = batch.iter().any(|b| b.curate_hint);
-            if crate::agent::should_curate(&owner_texts, &outcome.actions, curate_hint)
-                && self.inbox.lock().await.is_empty()
-            {
-                let recent = blocking(self.db(), |db| {
-                    let mut hist = crate::agent::context::history(db)?;
-                    if hist.len() > 6 {
-                        hist = hist.split_off(hist.len() - 6);
+            if crate::agent::should_curate(&owner_texts, &outcome.actions, curate_hint) {
+                let agent = self.agent.clone();
+                let key = format!("curate-{}", last.key);
+                tokio::spawn(async move {
+                    let recent = blocking(&agent.db_path, |db| {
+                        let mut hist = crate::agent::context::history(db)?;
+                        if hist.len() > 6 {
+                            hist = hist.split_off(hist.len() - 6);
+                        }
+                        Ok(hist)
+                    })
+                    .await;
+                    if let Ok(recent) = recent
+                        && !recent.is_empty()
+                    {
+                        match tokio::time::timeout(Duration::from_secs(30), agent.curate_memory(&key, &recent)).await {
+                            Ok(Ok(_)) => {}
+                            Ok(Err(e)) => tracing::warn!("memory curator failed: {e}"),
+                            Err(_) => tracing::warn!("memory curator timed out"),
+                        }
                     }
-                    Ok(hist)
-                })
-                .await;
-                if let Ok(recent) = recent
-                    && !recent.is_empty()
-                    && let Err(e) = self.agent.curate_memory(&format!("curate-{}", last.key), &recent).await
-                {
-                    tracing::warn!("memory curator failed: {e}");
-                }
+                });
             }
         }
         self.wake.notify_one();
@@ -1291,7 +1298,7 @@ mod tests {
             fast,
             stop: watch::channel(false).0,
             workers: std::sync::Mutex::new(Vec::new()),
-            agent: Agent {
+            agent: Arc::new(Agent {
                 db_path,
                 data_dir: dir.clone(),
                 recipient: Some("1".into()),
@@ -1303,7 +1310,7 @@ mod tests {
                 coach: None,
                 log: TurnLog::default(),
                 clock: Arc::new(Ts::now),
-            },
+            }),
         };
         (bot, db, dir, tg)
     }

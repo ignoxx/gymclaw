@@ -192,52 +192,60 @@ pub struct WeekSet {
 
 impl Tool for WeekSet {
     const NAME: &'static str = "week_set";
-    const DESCRIPTION: &'static str = "Set a whole week's upcoming sessions in one atomic call (preferred for Sunday planning or replanning a whole week). Replaces unstarted open slots in that week when `replace_open` is true and returns all warnings (calendar clashes, rest days).";
+    const DESCRIPTION: &'static str = "Set a whole week's upcoming sessions in one atomic call (preferred for Sunday planning or replanning a whole week). Replaces unstarted, unlocked upcoming slots when `replace_open` is true and returns all warnings (calendar clashes, rest days).";
 
     fn run(self, cx: &mut Ctx) -> Result<Value> {
         let week = monday_of(cx, &Some(self.day))?;
         let week_str = week.to_string();
-        if self.replace_open {
-            let open = PlannedSession::select(
-                cx.db,
-                "WHERE week_id = ?1 AND status IN ('TENTATIVE', 'COMMITTED') ORDER BY planned_start_at",
-                [&week_str],
-            )?;
-            for mut s in open {
-                let trained = crate::db::models::WorkoutSession::first(
+        let intent = json!({"week": week_str, "replace_open": self.replace_open, "sessions": self.sessions.len()});
+        let patches: Vec<replanning::SessionPatch> = self
+            .sessions
+            .into_iter()
+            .map(|slot| {
+                SessionFields {
+                    start: Some(slot.start),
+                    end: slot.end,
+                    template_id: Some(slot.template_id),
+                    status: slot.status,
+                }
+                .patch(cx)
+            })
+            .collect::<Result<_>>()?;
+        let replace_open = self.replace_open;
+        let now = cx.now;
+        let req_id = cx.request_id.clone();
+        // Whole week_set runs inside one idempotent mutation so retries never wipe newly created slots.
+        crate::domain::core::mutate(cx.db, "planning.week_set", &req_id, intent, now, || {
+            if replace_open {
+                let open = PlannedSession::select(
                     cx.db,
-                    "WHERE planned_session_id = ?1 AND started_at IS NOT NULL",
-                    [&s.id],
-                )?
-                .is_some();
-                if !trained {
-                    replanning::retire_session(cx.db, &mut s, SessionStatus::Cancelled, cx.now)?;
+                    "WHERE week_id = ?1 AND status IN ('TENTATIVE', 'COMMITTED') AND planned_end_at > ?2 AND NOT user_locked ORDER BY planned_start_at",
+                    (&week_str, now),
+                )?;
+                for mut s in open {
+                    let trained = crate::db::models::WorkoutSession::first(
+                        cx.db,
+                        "WHERE planned_session_id = ?1 AND started_at IS NOT NULL",
+                        [&s.id],
+                    )?
+                    .is_some();
+                    if !trained {
+                        replanning::retire_session(cx.db, &mut s, SessionStatus::Cancelled, now)?;
+                    }
                 }
             }
-        }
-        let mut warnings = Vec::new();
-        for (idx, slot) in self.sessions.into_iter().enumerate() {
-            let fields = SessionFields {
-                start: Some(slot.start),
-                end: slot.end,
-                template_id: Some(slot.template_id),
-                status: slot.status,
-            };
-            let res = replanning::edit_session(
-                cx.db,
-                None,
-                fields.patch(cx)?,
-                cx.now,
-                &format!("{}:slot-{idx}", cx.request_id),
-            )?;
-            if let Some(ws) = res.pointer("/data/warnings").and_then(Value::as_array) {
-                warnings.extend(ws.iter().filter_map(Value::as_str).map(String::from));
+            let mut warnings = Vec::new();
+            for (idx, patch) in patches.into_iter().enumerate() {
+                let res = replanning::edit_session(cx.db, None, patch, now, &format!("{req_id}:slot-{idx}"))?;
+                if let Some(ws) = res.pointer("/data/warnings").and_then(Value::as_array) {
+                    warnings.extend(ws.iter().filter_map(Value::as_str).map(String::from));
+                }
             }
-        }
-        replanning::commit_upcoming(cx.db, cx.now)?;
-        let mut data = get_week(cx.db, week)?;
-        data["warnings"] = json!(warnings);
-        Ok(data)
+            replanning::commit_upcoming(cx.db, now)?;
+            let mut data = get_week(cx.db, week)?;
+            data["warnings"] = json!(warnings);
+            Ok(data)
+        })
     }
 }
 

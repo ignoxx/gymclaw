@@ -30,9 +30,6 @@ const SECRET_COLUMNS: [(&str, &str); 3] = [
     ("planned_session", "calendar_event_id"),
     ("runtime_settings", "calendar_writes_enabled"),
 ];
-/// Google Calendar sync tables nothing reads or writes since the ICS-only switch, kept until a follow-up
-/// drops them; out of the model's schema and denied to `sql_query`, so it can't read stale state.
-const UNUSED_TABLES: [&str; 3] = ["calendar_event_snapshot", "calendar_sync_state", "calendar_write"];
 const MAX_ROWS: usize = 200;
 
 /// Read-only pragmas the model may use to inspect the schema.
@@ -85,7 +82,7 @@ impl Tool for SqlQuery {
         db.authorizer(Some(|ctx: AuthContext<'_>| match ctx.action {
             AuthAction::Select | AuthAction::Recursive | AuthAction::Function { .. } => Authorization::Allow,
             AuthAction::Read { table_name, column_name } => {
-                if SECRET_TABLES.contains(&table_name) || UNUSED_TABLES.contains(&table_name) {
+                if SECRET_TABLES.contains(&table_name) {
                     Authorization::Deny
                 } else if SECRET_COLUMNS.contains(&(table_name, column_name)) {
                     Authorization::Ignore
@@ -136,7 +133,7 @@ pub fn schema(db: &Connection) -> Result<Vec<(String, String)>> {
         .collect::<rusqlite::Result<Vec<_>>>()?;
     Ok(rows
         .into_iter()
-        .filter(|(t, _)| !SECRET_TABLES.contains(&t.as_str()) && !UNUSED_TABLES.contains(&t.as_str()))
+        .filter(|(t, _)| !SECRET_TABLES.contains(&t.as_str()))
         .map(|(t, cols)| {
             let visible = cols
                 .split(", ")
@@ -423,15 +420,14 @@ pub fn active_notes(db: &Connection, now: crate::time::Ts) -> Result<Vec<AgentNo
 
 /// Delete notes whose `expires_at` is strictly before today's local date. Returns count removed.
 pub fn prune_expired(db: &Connection, now: crate::time::Ts) -> Result<usize> {
-    let today = local_today(db, now)?;
-    Ok(db.execute("DELETE FROM agent_note WHERE expires_at IS NOT NULL AND expires_at < ?1", [&today])?)
+    crate::domain::weekly::prune_expired_notes(db, now)
 }
 
 /// Characters each kind of note may use in total. Memory goes into every prompt, so it stays small and
 /// the agent has to choose: a new note past the budget fails until older ones are condensed.
 pub fn budget(kind: NoteKind) -> usize {
     match kind {
-        NoteKind::Owner => 2400,
+        NoteKind::Owner => 2000,
         NoteKind::Learned => 1200,
     }
 }

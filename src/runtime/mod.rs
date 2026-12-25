@@ -179,7 +179,7 @@ pub async fn serve(config: Config) -> Result<()> {
         chat_model: config.model.clone(),
         vision_model: config.model_vision,
         audio_model: config.model_audio,
-        curator_model: Some(config.model_curator),
+        curator_model: config.model_curator,
     });
 
     tracing::info!("gymclaw serving owner {} with {}", config.owner_id, config.model);

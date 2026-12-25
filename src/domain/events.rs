@@ -14,9 +14,8 @@ use crate::time::Ts;
 /// Only decisions wake the model. Delivery/permission issues stay open until explicitly resolved;
 /// acknowledging a model wake must not imply the owner granted authority. A no-show is sent by the
 /// outbox as the session's own message; the owner's answer reaches the agent. `extension.trigger` is a
-/// trigger the agent set itself; `agent.reflect` (`extensions::reflect`) asks it to learn from a hard turn,
-/// and is never open, so it runs only once the chat is quiet.
-const KINDS: [Kind; 11] = [
+/// conditional trigger the agent set itself.
+const KINDS: [Kind; 10] = [
     Kind { name: "notifications.delivery_unknown", open: true, wake: false, mid_workout: false },
     Kind { name: "notifications.delivery_failed", open: true, wake: false, mid_workout: false },
     Kind { name: "planning.attention", open: true, wake: true, mid_workout: false },
@@ -27,7 +26,6 @@ const KINDS: [Kind; 11] = [
     Kind { name: "planning.memory_review", open: false, wake: true, mid_workout: false },
     Kind { name: "workout.stale", open: true, wake: true, mid_workout: true },
     Kind { name: "extension.trigger", open: true, wake: true, mid_workout: false },
-    Kind { name: "agent.reflect", open: false, wake: true, mid_workout: false },
 ];
 
 struct Kind {

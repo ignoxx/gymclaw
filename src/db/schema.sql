@@ -1,21 +1,6 @@
--- Generated from baseline.sql plus every migration (user_version 18); don't edit. When a
+-- Generated from baseline.sql plus every migration (user_version 19); don't edit. When a
 -- migration changes the schema, `cargo test schema_snapshot` rewrites this file: review and
 -- commit it. Fresh databases are created from this file.
-
-CREATE TABLE activity (
-	id VARCHAR PRIMARY KEY,
-	kind TEXT NOT NULL,
-	started_at DATETIME NOT NULL,
-	minutes INTEGER NOT NULL CHECK (minutes > 0),
-	intensity VARCHAR NOT NULL CHECK (intensity IN ('easy', 'moderate', 'hard')),
-	notes TEXT,
-	weekly BOOLEAN NOT NULL DEFAULT 0,
-	until_at DATETIME,
-	removed_at DATETIME,
-	created_at DATETIME NOT NULL
-);
-
-CREATE INDEX ix_activity_started_at ON activity (started_at);
 
 CREATE TABLE agent_button (
 	id VARCHAR PRIMARY KEY,
@@ -23,16 +8,6 @@ CREATE TABLE agent_button (
 	value TEXT NOT NULL,
 	created_at DATETIME NOT NULL
 );
-
-CREATE TABLE agent_data (
-	id INTEGER PRIMARY KEY AUTOINCREMENT,
-	collection VARCHAR NOT NULL,
-	at DATETIME NOT NULL,
-	data_json JSON NOT NULL,
-	created_at DATETIME NOT NULL
-);
-
-CREATE INDEX ix_agent_data_collection_at ON agent_data (collection, at);
 
 CREATE TABLE agent_event (
 	id VARCHAR NOT NULL, 
@@ -90,49 +65,6 @@ CREATE TABLE calendar_credential (
 	credentials_json JSON NOT NULL, 
 	PRIMARY KEY (id), 
 	CHECK (id = 1)
-);
-
-CREATE TABLE calendar_event_snapshot (
-	calendar_event_id VARCHAR NOT NULL, 
-	etag VARCHAR, 
-	title VARCHAR NOT NULL, 
-	start_at DATETIME NOT NULL, 
-	end_at DATETIME NOT NULL, 
-	status VARCHAR NOT NULL, 
-	gymclaw_managed BOOLEAN NOT NULL, 
-	gymclaw_session_id VARCHAR, 
-	user_locked BOOLEAN NOT NULL, 
-	raw_json JSON NOT NULL, 
-	PRIMARY KEY (calendar_event_id)
-);
-
-CREATE TABLE calendar_sync_state (
-	id INTEGER NOT NULL, 
-	calendar_id VARCHAR NOT NULL, 
-	timezone VARCHAR NOT NULL, 
-	sync_token VARCHAR, 
-	last_synced_at DATETIME, 
-	source VARCHAR NOT NULL, 
-	PRIMARY KEY (id), 
-	CHECK (id = 1)
-);
-
-CREATE TABLE calendar_write (
-	id VARCHAR NOT NULL, 
-	planned_session_id VARCHAR NOT NULL, 
-	revision INTEGER NOT NULL, 
-	action VARCHAR NOT NULL, 
-	event_id VARCHAR NOT NULL, 
-	expected_etag VARCHAR, 
-	body_json JSON NOT NULL, 
-	status VARCHAR NOT NULL, 
-	created_at DATETIME NOT NULL, 
-	handled_at DATETIME, 
-	PRIMARY KEY (id), 
-	UNIQUE (planned_session_id, revision, action), 
-	CHECK (status IN ('PENDING','APPLIED','CONFLICT','CANCELLED')), 
-	CHECK (action IN ('CREATE','UPDATE','DELETE')), 
-	FOREIGN KEY(planned_session_id) REFERENCES planned_session (id)
 );
 
 CREATE TABLE capability_gap (
@@ -224,28 +156,6 @@ CREATE TABLE extension_version (
 	author VARCHAR NOT NULL CHECK (author IN ('agent', 'owner')),
 	created_at DATETIME NOT NULL,
 	UNIQUE (extension_id, version)
-);
-
-CREATE TABLE goal (
-	id VARCHAR PRIMARY KEY,
-	text TEXT NOT NULL,
-	kind VARCHAR NOT NULL CHECK (kind IN ('lift', 'body_weight', 'cardio_minutes_week', 'sessions_week', 'other')),
-	exercise_id VARCHAR CHECK (kind != 'lift' OR exercise_id IS NOT NULL),
-	target DOUBLE,
-	target_date VARCHAR,
-	status VARCHAR NOT NULL CHECK (status IN ('ACTIVE', 'DONE', 'DROPPED')),
-	block_text TEXT,
-	created_at DATETIME NOT NULL,
-	updated_at DATETIME NOT NULL,
-	closed_at DATETIME
-);
-
-CREATE TABLE gym_location (
-	name VARCHAR NOT NULL,
-	equipment_json JSON NOT NULL,
-	notes TEXT,
-	updated_at DATETIME NOT NULL,
-	PRIMARY KEY (name)
 );
 
 CREATE VIEW lift_history AS

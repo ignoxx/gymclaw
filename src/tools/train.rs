@@ -584,7 +584,7 @@ pub struct PlanSet {
     /// Target sessions per week (syncs user_profile atomically so weekly audits/recaps match the plan).
     #[serde(default)]
     pub weekly_target_sessions: Option<i64>,
-    /// Minimum full rest days between sessions (0 allows back-to-back days; defaults to 0 when target >= 4).
+    /// Minimum full rest days between sessions (pass explicitly when changing rest-day spacing, e.g. 0 for back-to-back cardio/lifting).
     #[serde(default)]
     pub rest_days: Option<i64>,
 }
@@ -611,7 +611,8 @@ impl Tool for PlanSet {
                 if target < profile.weekly_min_sessions {
                     changes.insert("weekly_min_sessions".into(), json!(target));
                 }
-                if self.rest_days.is_none() && target >= 4 && profile.minimum_full_rest_days_between_sessions > 0 {
+                // Only auto-relax rest days when >4 sessions/week literally cannot fit with 1 full rest day.
+                if self.rest_days.is_none() && target > 4 && profile.minimum_full_rest_days_between_sessions > 0 {
                     changes.insert("minimum_full_rest_days_between_sessions".into(), json!(0));
                 }
             }

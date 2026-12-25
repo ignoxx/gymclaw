@@ -92,15 +92,16 @@ pub fn system(db: &Connection, now: Ts) -> Result<(String, String, Vec<String>)>
 }
 
 /// Minimal system prompt for scheduled `extension.trigger` turns: no 28-tool catalog, no DB schema,
-/// and no unrelated conversation history. Keeps reminder turns tiny (~2k tokens) and prevents chat bleed.
+/// and no unrelated conversation history. Keeps reminder turns tiny (~2k tokens), prevents chat bleed,
+/// and returns empty `shown` so a scoped trigger turn never settles unrelated open issues.
 pub fn trigger_system(db: &Connection, now: Ts) -> Result<(String, String, Vec<String>)> {
     let stable = "\
 You are gymclaw handling a scheduled reminder trigger for the owner in a Telegram DM.
 Follow ONLY the trigger's instruction below, using the current state snapshot.
 Keep any message to one short, direct line with no greeting. If the instruction's condition does not apply right now, stay silent (call reply with no fields).
 Do not comment on unrelated sessions or past chat.".to_string();
-    let (now_state, shown) = snapshot(db, now)?;
-    Ok((stable, format!("\n\n## Now\n{now_state}"), shown))
+    let (now_state, _shown) = snapshot(db, now)?;
+    Ok((stable, format!("\n\n## Now\n{now_state}"), vec![]))
 }
 
 /// Compact system prompt for the silent post-turn Memory Curator (Hermes/Muse pattern).
@@ -416,23 +417,28 @@ pub fn name_sessions(db: &Connection, text: &str) -> Result<String> {
 /// Background event dumps (`agent_event`), code-sent cards/reminders, routine trigger pings
 /// (`trigger_reminder`), and typed sets stay out so real conversation spans weeks instead of days.
 ///
-/// When an assistant reply actually mutated DB state (`actions` non-empty), a compact one-line summary
-/// follows it so later turns know what was saved without bloating history with "saved no changes" noise.
+/// Silent background turns that mutated DB state (`role = 'bot', kind = 'agent_actions'`) stay in
+/// as compact `[at, system]` lines so later turns always know what was saved.
 pub fn history(db: &Connection) -> Result<Vec<Value>> {
     let tz = get_profile(db)?.tz();
     let rows = ChatMessage::select(
         db,
         "WHERE ((role = 'owner' AND coalesce(meta_json ->> 'kind', '') != 'set')
-             OR (role = 'assistant' AND coalesce(meta_json ->> 'kind', '') != 'trigger_reminder'))
+             OR (role = 'assistant' AND coalesce(meta_json ->> 'kind', '') != 'trigger_reminder')
+             OR (role = 'bot' AND meta_json ->> 'kind' = 'agent_actions'))
          ORDER BY id DESC LIMIT ?1",
         rusqlite::params![HISTORY],
     )?;
-    let mut out = vec![];
+    let mut out: Vec<Value> = vec![];
     for m in rows.into_iter().rev() {
         let at = m.at.local(&tz).strftime("%a %H:%M").to_string();
         match m.role {
             ChatRole::Owner => out.push(json!({"role": "user", "content": format!("[{at}] {}", m.text)})),
             ChatRole::Assistant => {
+                // Keep user/assistant alternation clean when a proactive background reply follows another assistant message.
+                if out.last().is_some_and(|prev| prev["role"] == "assistant") {
+                    out.push(json!({"role": "user", "content": format!("[{at}, system] Proactive follow-up.")}));
+                }
                 out.push(json!({"role": "assistant", "content": m.text}));
                 if let Some(actions) = m.meta_json.get("actions").and_then(Value::as_array) {
                     let saved_list: Vec<&str> = actions.iter().filter_map(Value::as_str).collect();
@@ -441,7 +447,9 @@ pub fn history(db: &Connection) -> Result<Vec<Value>> {
                     }
                 }
             }
-            ChatRole::Bot => {}
+            ChatRole::Bot => {
+                out.push(json!({"role": "user", "content": format!("[{at}, system] {}", m.text)}));
+            }
         }
     }
     Ok(out)
@@ -516,6 +524,7 @@ mod tests {
                 "Friday is Cardio now.".to_string(),
                 format!("[Thu 11:35, system] That turn saved (sessions as they were before it):\n- {action}"),
                 "Friday Push stays.".into(),
+                "[Thu 11:35, system] Proactive follow-up.".into(),
                 "Before this was recorded.".into(),
             ]
         );

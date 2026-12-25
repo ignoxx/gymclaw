@@ -22,7 +22,7 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::domain::extensions::{GapSource, Lesson, REFLECT_AFTER};
+use crate::domain::extensions::GapSource;
 use crate::error::{Error, Result};
 use crate::runtime::{blocking, in_tx};
 use crate::telegram::Media;
@@ -166,6 +166,15 @@ fn leaked_reply(text: &str) -> Option<String> {
     Some(words.unwrap_or_default().to_string())
 }
 
+#[derive(Default)]
+struct RunAcc {
+    asked: String,
+    state: FailureState,
+    calls_log: Vec<Value>,
+    settles: Vec<String>,
+    actions: Vec<String>,
+}
+
 /// How a turn ended. A failure is a reply with the sanitized line.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Outcome {
@@ -259,8 +268,9 @@ pub fn curator_tool_specs() -> Vec<Value> {
 }
 
 /// Decide whether a completed owner turn should trigger the silent post-turn Memory Curator.
-/// Skips turns that already wrote to memory (`note`, `plan_set`, `profile_update`) and short trivial turns.
-pub fn should_curate(owner_texts: &[&str], actions: &[String], has_voice_or_reaction: bool) -> bool {
+/// Skips turns that already wrote to memory (`note`, `plan_set`, `profile_update`) and ordinary
+/// scheduling chatter; fires only on voice notes, 👎 reactions, or explicit preference/plan/exception cues.
+pub fn should_curate(owner_texts: &[&str], actions: &[String], has_voice_or_bad_reaction: bool) -> bool {
     let already_saved = actions.iter().any(|a| {
         a.starts_with("note ")
             || a.starts_with("note_add ")
@@ -272,21 +282,36 @@ pub fn should_curate(owner_texts: &[&str], actions: &[String], has_voice_or_reac
     if already_saved {
         return false;
     }
-    if has_voice_or_reaction {
+    if has_voice_or_bad_reaction {
         return true;
     }
-    let combined = owner_texts.join(" ");
-    let trimmed = combined.trim();
-    if trimmed.is_empty() {
+    let lower = owner_texts.join(" ").to_lowercase();
+    if lower.trim().is_empty() {
         return false;
     }
-    if trimmed.chars().count() >= 45 {
-        return true;
-    }
-    let lower = trimmed.to_lowercase();
     const CUES: [&str; 22] = [
-        "prefer", "always", "never", "want", "remember", "don't", "dont", "per week", "a week", "times", "rest day",
-        "holiday", "vacation", "travel", "injur", "hurt", "pain", "plan", "cardio", "told u", "told you", "schedule",
+        "from now on",
+        "every week",
+        "per week",
+        "times a week",
+        "rest day",
+        "remember",
+        "prefer",
+        "always ",
+        "never ",
+        "holiday",
+        "vacation",
+        "travel",
+        "injur",
+        "hurt",
+        "pain",
+        "sleep",
+        "wake up",
+        "switch to",
+        "change my plan",
+        "training plan",
+        "told u",
+        "told you",
     ];
     CUES.iter().any(|cue| lower.contains(cue))
 }
@@ -438,13 +463,9 @@ impl Agent {
     pub async fn turn(&self, input: TurnInput) -> Outcome {
         let run_id = crate::db::new_id();
         let started = Instant::now();
-        let mut state = FailureState::default();
-        let mut calls_log = vec![];
-        let mut settles = vec![];
-        let mut actions = vec![];
-        // Snapshot the owner's message that started this turn, before the model runs (the owner
-        // may send more messages while we're working, e.g. "thanks"). Background turns skip this.
-        let asked_text = if !input.background {
+        let asked = if let Some(ephemeral) = &input.prompt {
+            ephemeral.clone()
+        } else if !input.background {
             blocking(&self.db_path, |db| {
                 Ok::<String, crate::error::Error>(
                     crate::db::models::ChatMessage::first(db, "WHERE role = 'owner' ORDER BY id DESC", [])?
@@ -456,67 +477,42 @@ impl Agent {
         } else {
             String::new()
         };
-        let result = tokio::time::timeout(
-            DEADLINE,
-            self.run(&input, &run_id, &mut state, &mut calls_log, &mut settles, &mut actions),
-        )
-        .await;
+        let mut acc = RunAcc { asked, ..RunAcc::default() };
+        let result = tokio::time::timeout(DEADLINE, self.run(&input, &run_id, &mut acc)).await;
         let deadline = result.is_err();
         let (reply, failed, error) = match result {
             Ok(Ok(reply)) => (reply, false, None),
             Ok(Err(e)) => {
-                state.error = format!("{}: {e}", e.code());
-                (Reply::text(format_failure(&state)), true, Some(state.error.clone()))
+                acc.state.error = format!("{}: {e}", e.code());
+                (Reply::text(format_failure(&acc.state)), true, Some(acc.state.error.clone()))
             }
             Err(_) => {
-                self.gap(GapSource::Deadline, &run_id, state.ran.len()).await;
-                state.error = "turn deadline exceeded".into();
-                (Reply::text(format_failure(&state)), true, Some(state.error.clone()))
+                self.gap(GapSource::Deadline, &acc.asked, &run_id, acc.state.ran.len()).await;
+                acc.state.error = "turn deadline exceeded".into();
+                (Reply::text(format_failure(&acc.state)), true, Some(acc.state.error.clone()))
             }
         };
         let text = reply.message.as_ref().map(|m| m.text.as_str()).unwrap_or_default();
         // Outcome labels that need no owner input: failures and steps where tools were withheld.
-        let mut flags: Vec<&str> = calls_log.iter().filter_map(|c| c["forced"].as_str()).collect();
+        let mut flags: Vec<&str> = acc.calls_log.iter().filter_map(|c| c["forced"].as_str()).collect();
         if failed {
             flags.push(if deadline { "deadline" } else { "failed" });
         }
         flags.sort_unstable();
         flags.dedup();
-        let forced = flags.iter().copied().find(|f| matches!(*f, "step_cap" | "breaker" | "deadline"));
         self.log.log(json!({
             "ev": "run_end", "run": run_id, "session": "telegram:owner", "trigger": trigger(&input), "ok": !failed,
-            "error": error.map(|e| scrub(&e, 500)), "diagnosis": failed.then(|| diagnose(&state)), "ms": started.elapsed().as_millis() as u64, "calls": calls_log,
+            "error": error.map(|e| scrub(&e, 500)), "diagnosis": failed.then(|| diagnose(&acc.state)), "ms": started.elapsed().as_millis() as u64, "calls": acc.calls_log,
             "noReply": (reply.message.is_none() && reply.react.is_none()).then_some(true), "reply": scrub(text, 4000),
             "flags": (!flags.is_empty()).then_some(flags),
         }));
         if failed {
-            settles.clear();
+            acc.settles.clear();
         }
-        // A hard owner turn is worth a playbook; background and failed turns (model/network errors) aren't.
-        if !input.background && !failed && (state.ran.len() >= REFLECT_AFTER || forced.is_some()) {
-            let (run, tools, forced, now, asked) =
-                (run_id.clone(), state.ran.clone(), forced.map(String::from), (self.clock)(), asked_text);
-            let raised = blocking(&self.db_path, move |db| {
-                let lesson = Lesson::Hard { forced: forced.as_deref(), tools: &tools, asked: &asked };
-                crate::domain::extensions::reflect(db, &run, lesson, now)
-            })
-            .await;
-            if let Err(e) = raised {
-                tracing::warn!("reflection not raised: {e}");
-            }
-        }
-        Outcome { reply, failed, run_id, settles, actions }
+        Outcome { reply, failed, run_id, settles: acc.settles, actions: acc.actions }
     }
 
-    async fn run(
-        &self,
-        input: &TurnInput,
-        run_id: &str,
-        state: &mut FailureState,
-        calls_log: &mut Vec<Value>,
-        settles: &mut Vec<String>,
-        actions: &mut Vec<String>,
-    ) -> Result<Reply> {
+    async fn run(&self, input: &TurnInput, run_id: &str, acc: &mut RunAcc) -> Result<Reply> {
         let now = (self.clock)();
         let scoped = input.scoped_trigger;
         let ((stable, now_state, shown), history, tz, setup_done) = in_tx(&self.db_path, move |db| {
@@ -525,7 +521,7 @@ impl Agent {
             Ok((sys, hist, crate::domain::profile::get_profile(db)?.tz(), crate::domain::onboarding::finished(db)?))
         })
         .await?;
-        settles.extend(shown);
+        acc.settles.extend(shown);
         let system = format!("{stable}{now_state}");
         let mut messages = vec![json!({"role": "system", "content": [
             {"type": "text", "text": stable}, {"type": "text", "text": now_state},
@@ -566,24 +562,24 @@ impl Agent {
             let capped = steps >= STEP_CAP || called >= MAX_TOOL_CALLS;
             let force_text = capped || looping;
             let forced = force_text.then_some(if capped { "step_cap" } else { "breaker" });
-            state.observed_input = true;
+            acc.state.observed_input = true;
             let call_started = Instant::now();
             let sent = trajectory(&messages[logged..], logged, &stable_blob);
             let from = std::mem::replace(&mut logged, messages.len());
             let reply = match self.model.complete(model, &messages, &specs, force_text).await {
                 Ok(r) => r,
                 Err(e) => {
-                    self.log.log(json!({"ev": "model_call", "run": run_id, "call": calls_log.len(), "provider": "openrouter", "model": model,
+                    self.log.log(json!({"ev": "model_call", "run": run_id, "call": acc.calls_log.len(), "provider": "openrouter", "model": model,
                         "ms": call_started.elapsed().as_millis() as u64, "outcome": "error", "error": scrub(&e.to_string(), 500),
                         "from": from, "messages": sent, "forced": forced}));
                     return Err(e);
                 }
             };
-            state.stop = reply.finish_reason.clone();
-            state.output = reply.usage.output;
-            state.reasoning = reply.usage.reasoning;
+            acc.state.stop = reply.finish_reason.clone();
+            acc.state.output = reply.usage.output;
+            acc.state.reasoning = reply.usage.reasoning;
             let tool_calls = reply.message["tool_calls"].as_array().cloned().unwrap_or_default();
-            self.log.log(json!({"ev": "model_call", "run": run_id, "call": calls_log.len(), "provider": reply.provider, "model": model,
+            self.log.log(json!({"ev": "model_call", "run": run_id, "call": acc.calls_log.len(), "provider": reply.provider, "model": model,
                 "ms": reply.ms as u64, "ttfbMs": reply.ttfb_ms as u64, "outcome": "completed", "reqBytes": reply.req_bytes, "resBytes": reply.res_bytes,
                 "from": from, "messages": sent, "settings": reply.settings, "forced": forced,
                 "message": redact(&reply.message), "generationId": reply.generation_id}));
@@ -595,15 +591,16 @@ impl Agent {
             call["stop"] = json!(reply.finish_reason);
             call["toolCalls"] = json!(tool_calls.len());
             call["forced"] = json!(forced);
-            calls_log.push(call);
+            acc.calls_log.push(call);
 
             let content = reply.message["content"].as_str();
             if tool_calls.is_empty() || force_text {
                 if force_text {
                     self.gap(
                         if looping { GapSource::RepeatedCall } else { GapSource::StepCap },
+                        &acc.asked,
                         run_id,
-                        state.ran.len(),
+                        acc.state.ran.len(),
                     )
                     .await;
                 }
@@ -692,13 +689,13 @@ impl Agent {
                             };
                             (Error::domain("REPEATED_CALL", message).to_json(), false)
                         } else {
-                            let request_id = format!("{}-{}", input.key, state.ran.len() + 1);
+                            let request_id = format!("{}-{}", input.key, acc.state.ran.len() + 1);
                             let Ran { value: result, ok, saved, raised, changes } =
                                 self.tool(&name, args, request_id).await;
-                            state.ran.push(if ok { name.clone() } else { format!("{name} (failed)") });
-                            settles.extend(raised);
+                            acc.state.ran.push(if ok { name.clone() } else { format!("{name} (failed)") });
+                            acc.settles.extend(raised);
                             let wrote = saved.is_some();
-                            actions.extend(saved);
+                            acc.actions.extend(saved);
                             changed = changes;
                             if let Some(entry) = seen.get_mut(&key) {
                                 if ok {
@@ -782,11 +779,10 @@ impl Agent {
         }));
         let mut saved_actions = Vec::new();
         let mut step_calls = 0usize;
-        for step in 0..=CURATOR_STEP_CAP {
-            let force_text = step == CURATOR_STEP_CAP;
-            let reply = self.model.complete(model, &messages, &specs, force_text).await?;
+        for _ in 0..CURATOR_STEP_CAP {
+            let reply = self.model.complete(model, &messages, &specs, false).await?;
             let tool_calls = reply.message["tool_calls"].as_array().cloned().unwrap_or_default();
-            if tool_calls.is_empty() || force_text {
+            if tool_calls.is_empty() {
                 break;
             }
             messages.push(json!({
@@ -833,11 +829,12 @@ impl Agent {
 
     /// Logs a capability gap for a turn that ran out of room (step cap, deadline, repeated call), for
     /// review. Never fails the turn.
-    async fn gap(&self, source: GapSource, run_id: &str, calls: usize) {
-        let (run, now) = (run_id.to_string(), (self.clock)());
-        let logged =
-            blocking(&self.db_path, move |db| crate::domain::extensions::log_turn_gap(db, source, &run, calls, now))
-                .await;
+    async fn gap(&self, source: GapSource, asked: &str, run_id: &str, calls: usize) {
+        let (asked, run, now) = (asked.to_string(), run_id.to_string(), (self.clock)());
+        let logged = blocking(&self.db_path, move |db| {
+            crate::domain::extensions::log_turn_gap(db, source, &asked, &run, calls, now)
+        })
+        .await;
         if let Err(e) = logged {
             tracing::warn!("capability gap not logged: {e}");
         }
@@ -1213,11 +1210,6 @@ mod tests {
         // The script's 13th message still has tool calls; with tools forbidden its text is the answer.
         assert_eq!(outcome.reply.message.map(|m| m.text).as_deref(), Some("Working on it…"));
         assert_eq!(gaps(&agent), [("step_cap".to_string(), "remember I hate lunges".to_string())]);
-        // It also wakes the agent later to save the steps as a playbook.
-        let db = crate::db::open(&agent.db_path).unwrap();
-        let woken = crate::domain::events::wake_pending(&db).unwrap();
-        assert_eq!(woken[0]["payload"]["forced"], "step_cap");
-        assert_eq!(woken[0]["payload"]["tools"].as_array().unwrap().len(), STEP_CAP);
     }
 
     #[tokio::test]
@@ -1382,7 +1374,8 @@ mod tests {
             json!({
                 "templates": ["push", "cardio"],
                 "plan": "4 a week: 2 lifting + 2 cardio; cardio needs no rest days",
-                "weekly_target_sessions": 4
+                "weekly_target_sessions": 4,
+                "rest_days": 0
             }),
         );
         let save_note = call(
