@@ -1,20 +1,17 @@
-//! History import from other apps and workouts rebuilt for the equipment at hand.
+//! History import from other apps (CSV, screenshots, pasted logs).
 use std::collections::BTreeMap;
 
 use schemars::JsonSchema;
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::Value;
 
 use super::{Ctx, Listed, Tool, ToolDef, def};
-use crate::domain::equipment::{self, Choice};
 use crate::domain::import::{self, PastWorkout, Unit};
 use crate::domain::profile::get_profile;
-use crate::domain::templates::{get_template, import_template};
-use crate::domain::workout::todays_session;
 use crate::error::Result;
 
 pub fn tools() -> Vec<ToolDef> {
-    vec![def::<HistoryImport>(), def::<WorkoutRebuild>()]
+    vec![def::<HistoryImport>()]
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -51,69 +48,5 @@ impl Tool for HistoryImport {
             _ => crate::bail!("ARGUMENT_REQUIRED", "Pass either file or workouts"),
         };
         import::import(cx.db, &history, &self.exercises, self.dry_run, cx.now, &cx.request_id)
-    }
-}
-
-#[derive(Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct WorkoutRebuild {
-    /// Default: today's session's.
-    pub template_id: Option<String>,
-    /// Saved place, e.g. "home"; with equipment it is saved (empty list deletes).
-    pub location: Option<String>,
-    /// Catalog equipment, e.g. ["Dumbbell","Pull-up Bar"]; bodyweight is implied.
-    pub equipment: Option<Vec<String>>,
-    /// Saved with the location, e.g. "dumbbells up to 24 kg".
-    pub notes: Option<String>,
-    /// Exercise id → guide_id or "keep".
-    #[serde(default)]
-    pub swaps: BTreeMap<String, String>,
-    /// New template id to save it as.
-    pub save_as: Option<String>,
-}
-
-impl Tool for WorkoutRebuild {
-    const NAME: &'static str = "workout_rebuild";
-    const DESCRIPTION: &'static str = "Rebuild a workout for the equipment at hand (hotel, home, travel): exercises that don't fit swap to the closest \
-        same-muscle one that does, each with its own history. Returns a proposal; adjust with swaps, save_as, then point the session at it.";
-
-    fn run(self, cx: &mut Ctx) -> Result<Value> {
-        let place = match (&self.location, &self.equipment) {
-            (Some(name), Some(equipment)) => {
-                equipment::save_location(cx.db, name, equipment, self.notes.as_deref(), cx.now)?;
-                if equipment.is_empty() {
-                    return Ok(json!({"deleted": name}));
-                }
-                equipment::location(cx.db, name)?
-            }
-            (Some(name), None) => equipment::location(cx.db, name)?,
-            (None, Some(equipment)) => crate::db::models::GymLocation {
-                name: "today".into(),
-                equipment_json: crate::db::Json(equipment::equipment_names(equipment)?),
-                notes: self.notes.clone(),
-                updated_at: cx.now,
-            },
-            (None, None) => crate::bail!("ARGUMENT_REQUIRED", "Pass location or equipment"),
-        };
-        let template_id = match &self.template_id {
-            Some(id) => Some(id.clone()),
-            None => todays_session(cx.db, cx.now)?.and_then(|s| s.workout_template_id),
-        }
-        .ok_or_else(|| crate::error::Error::domain("ARGUMENT_REQUIRED", "No workout today; pass template_id"))?;
-        let template = get_template(cx.db, &template_id)?;
-        let choices: BTreeMap<String, Choice> = self
-            .swaps
-            .iter()
-            .map(|(k, v)| (k.clone(), if v.eq_ignore_ascii_case("keep") { Choice::Keep } else { Choice::Use(v) }))
-            .collect();
-        let (mut rebuilt, exercises) = equipment::rebuild(cx.db, &template, &place.equipment_json, &choices)?;
-        let mut result = json!({"template_id": template_id, "location": place, "exercises": exercises});
-        if let Some(id) = &self.save_as {
-            rebuilt.id = id.clone();
-            rebuilt.name = format!("{} ({})", template.name, place.name);
-            import_template(cx.db, &rebuilt)?;
-            result["saved"] = json!(id);
-        }
-        Ok(result)
     }
 }

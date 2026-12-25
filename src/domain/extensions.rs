@@ -82,21 +82,21 @@ fn is_false(b: &bool) -> bool {
 /// When it fires, in the owner's local time.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct When {
+    /// daily (at), weekly (day+at), once (date+at), or session/workout_started/workout_finished (minutes offset, optional workout template_id).
     pub on: Repeat,
-    /// Local "HH:MM"; daily, weekly and once.
+    /// Local "HH:MM" (daily/weekly/once).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub at: Option<String>,
     /// Weekly only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub day: Option<Day>,
-    /// Once only: the local date, "YYYY-MM-DD".
+    /// Once only: local "YYYY-MM-DD".
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub date: Option<String>,
-    /// Session, workout_started, workout_finished: minutes from that moment, negative before it
-    /// (-60 = an hour before the session, 60 = an hour after the workout). Default 0; within a day.
+    /// Offset in minutes for session/workout_* (e.g. -60 before, 60 after).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub minutes: Option<i64>,
-    /// Session, workout_started, workout_finished: only this workout (template id); every one when absent.
+    /// Optional template_id filter for session/workout_*.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workout: Option<String>,
 }
@@ -106,13 +106,9 @@ pub struct When {
 pub enum Repeat {
     Daily,
     Weekly,
-    /// One local date and time ("remind me tomorrow at 9"); turns itself off afterwards.
     Once,
-    /// Each planned session's start time (+ `minutes`); a cancelled one doesn't count.
     Session,
-    /// Each workout's actual start (+ `minutes`).
     WorkoutStarted,
-    /// Each workout's end (+ `minutes`).
     WorkoutFinished,
 }
 

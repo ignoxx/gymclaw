@@ -45,56 +45,38 @@ pub fn tools() -> Vec<ToolDef> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum WorkoutAction {
-    /// Read the running workout; sends nothing.
     Status,
-    /// Next (or the given) planned session: one image with every exercise plus the plan. For "what's on today".
     Preview,
-    /// No args: today's planned session. template_id/planned_session_id only to start something else.
-    /// Replaces a running workout with nothing logged, on its session.
     Start,
-    /// `text` like "10x40" (10 reps at 40 kg), "25 min" or "2 km" logs a set on `which` (default the current
-    /// exercise; another one leaves the coach where it is); with `workout_id` and `which`, into that workout.
     Log,
-    /// Resend the current card.
     Card,
-    /// Show up to 3 same-muscle alternatives as buttons (only before the first set).
     Swap,
-    /// `exercise`: the owner is doing this now (any exercise, any time); finishes or replaces the current one.
     Switch,
-    /// `exercise`: what the owner is or was really doing (the current exercise, logged or not, or a logged one);
-    /// `which` (default current/latest), `workout_id`: see below. Moves sets and next weight.
-    /// "I always did X": once per past workout.
     Relabel,
-    /// `seconds` between sets for this workout; `remember` also makes it the default.
     Rest,
-    /// Do the current exercise later.
     Later,
-    /// Move on to the next exercise.
     Next,
-    /// End early, save, show the summary. Fails with nothing logged: log first.
     End,
-    /// Delete a workout with nothing logged (running, or `workout_id`); reopens its session.
     Discard,
 }
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Workout {
+    /// status | preview (next/given session image) | start (today's or template_id/planned_session_id) | log (text like "10x40"/"25 min", optional which/workout_id/warmup) | card | swap (3 alternatives) | switch (exercise) | relabel (exercise, optional which/workout_id) | rest (seconds, optional remember) | later | next | end | discard (empty workout).
     pub action: WorkoutAction,
-    // Undocumented fields (template_id, seconds, remember) are described on their action.
     pub template_id: Option<String>,
-    /// log: the set, reps first, e.g. "10x40" (bodyweight: "13 reps").
+    /// log: set text, e.g. "10x40", "13 reps", "25 min", "2 km".
     pub text: Option<String>,
-    /// start/preview: a specific planned session.
+    /// start/preview: planned_session.id.
     pub planned_session_id: Option<String>,
     /// switch/relabel: guide_id or exact exercise name.
     pub exercise: Option<String>,
-    /// relabel: the exercise to correct (logged or current); log: the exercise the set is for.
+    /// log/relabel: target exercise (default current/latest).
     pub which: Option<String>,
-    /// log: the owner says this set was the warm-up.
     #[serde(default)]
     pub warmup: bool,
-    /// relabel/log/discard: a past workout (workout_session.id from sql_query); default the running or latest one.
+    /// relabel/log/discard: past workout_session.id (default running/latest).
     pub workout_id: Option<String>,
     pub seconds: Option<i64>,
     #[serde(default)]
@@ -294,11 +276,7 @@ pub struct SetEdit {
 
 impl Tool for SetEdit {
     const NAME: &'static str = "set_edit";
-    const DESCRIPTION: &'static str = "Fix any logged set when the owner says it was logged wrong, during or long after the workout: \
-        its weight, reps, minutes or meters, warm-up or working, which exercise it was for, or delete it. Name it by \
-        which + set (1-based working set number, e.g. which=\"Dumbbell curl\", set=1) or a set_id from a replied card. \
-        Renumbers the sets left, recomputes next weights the workout set, and updates the chat: a running workout's current card is sent \
-        again (the result's `card`; don't restate it), a finished workout's summary card is edited.";
+    const DESCRIPTION: &'static str = "Fix or delete a logged set (weight, reps, minutes, meters, warmup, exercise) by `which` + 1-based working `set` number, or `set_id`. Renumbers sets, recomputes next weights, and updates the live/summary card.";
 
     fn run(self, cx: &mut Ctx) -> Result<Value> {
         let set_id = match (
@@ -394,13 +372,8 @@ impl Tool for TemplateGet {
 
 #[derive(Deserialize, JsonSchema)]
 pub struct TemplateImport {
-    /// The whole plan. guide_id: the catalog picture; omit it for a name that is a catalog exercise (also as
-    /// Strong/Hevy write it, "Bench Press (Barbell)"): it's matched on save. For other names, including other
-    /// languages and other apps' names, catalog_search the English movement ("Latzug" → "lat pulldown") and
-    /// set guide_id to the match. name: the matched catalog exercise's name; keep the owner's own name only
-    /// when they ask for it or to tell two variants of one movement apart. Every exercise must have
-    /// a valid catalog guide_id (no exercises without pictures). The first primary exercise needs warmup_weight.
-    pub template: Template,
+    /// Whole template JSON: `{id, name, exercises: [{id, name, role, guide_id, working_sets, rep_min, rep_max, target_weight, ...}], alternatives?: [...]}`. Every exercise needs a catalog `guide_id` (or exact English catalog name).
+    pub template: Value,
 }
 
 impl Tool for TemplateImport {
@@ -409,7 +382,8 @@ impl Tool for TemplateImport {
     const DESCRIPTION: &'static str = "Save a whole workout plan (new, or replacing one with the same id). For small changes use template_edit_exercise.";
 
     fn run(self, cx: &mut Ctx) -> Result<Value> {
-        let mut template = self.template;
+        let mut template: Template = serde_json::from_value(self.template)
+            .map_err(|e| crate::error::Error::domain("INVALID_ARGUMENTS", format!("template: {e}")))?;
         let raw_bad: Vec<(String, String)> = template
             .exercises
             .iter()
@@ -604,23 +578,50 @@ pub struct PlanSet {
     /// Every template in the plan, e.g. ["push", "pull", "legs", "cardio"]. Also the default
     /// rotation order for sessions you haven't given a workout.
     pub templates: Vec<String>,
-    /// The plan in the owner's words: what they train, how often, what rotates, e.g. "3 a week, one
-    /// always cardio, the others rotate push/pull/legs". Omit to keep the saved text.
+    /// The plan in the owner's words: what they train, how often, what rotates, e.g. "4 a week: 2 lifting
+    /// (rotating push/pull/legs) + 2 cardio; cardio needs no rest days". Omit to keep the saved text.
     pub plan: Option<String>,
+    /// Target sessions per week (syncs user_profile atomically so weekly audits/recaps match the plan).
+    #[serde(default)]
+    pub weekly_target_sessions: Option<i64>,
+    /// Minimum full rest days between sessions (0 allows back-to-back days; defaults to 0 when target >= 4).
+    #[serde(default)]
+    pub rest_days: Option<i64>,
 }
 
 impl Tool for PlanSet {
     const NAME: &'static str = "plan_set";
-    const DESCRIPTION: &'static str = "Set the owner's training plan: in setup, and whenever the owner changes what they train or how often. \
-        You plan workouts by it.";
+    const DESCRIPTION: &'static str = "Set the owner's training plan and weekly target: in setup, and whenever the owner changes what they train, how often, or rest-day spacing. Syncs both the plan and profile targets atomically.";
 
     fn run(self, cx: &mut Ctx) -> Result<Value> {
-        onboarding::update(
+        let mut res = onboarding::update(
             cx.db,
             Update::ConfirmPlan { templates: &self.templates, plan: self.plan.as_deref() },
             cx.now,
             &cx.request_id,
-        )
+        )?;
+        if self.weekly_target_sessions.is_some() || self.rest_days.is_some() {
+            let profile = get_profile(cx.db)?;
+            let mut changes = Map::new();
+            if let Some(target) = self.weekly_target_sessions {
+                changes.insert("weekly_target_sessions".into(), json!(target));
+                if target > profile.weekly_max_sessions {
+                    changes.insert("weekly_max_sessions".into(), json!(target));
+                }
+                if target < profile.weekly_min_sessions {
+                    changes.insert("weekly_min_sessions".into(), json!(target));
+                }
+                if self.rest_days.is_none() && target >= 4 && profile.minimum_full_rest_days_between_sessions > 0 {
+                    changes.insert("minimum_full_rest_days_between_sessions".into(), json!(0));
+                }
+            }
+            if let Some(rest) = self.rest_days {
+                changes.insert("minimum_full_rest_days_between_sessions".into(), json!(rest));
+            }
+            let updated = crate::domain::profile::update_profile(cx.db, &changes)?;
+            res["profile"] = serde_json::to_value(updated)?;
+        }
+        Ok(res)
     }
 }
 
@@ -755,8 +756,8 @@ mod tests {
         let (db_path, db) = crate::db::test::file();
         let data_dir = db_path.parent().unwrap();
         let now = crate::time::Ts::parse("2026-10-13T10:00:00Z", None).unwrap();
-        let make = |name: &str, guide_id: Option<&str>| {
-            let tpl: Template = serde_json::from_value(json!({
+        let make = |name: &str, guide_id: Option<&str>| TemplateImport {
+            template: json!({
                 "id": "push",
                 "name": "Push",
                 "exercises": [{
@@ -767,9 +768,7 @@ mod tests {
                     "guide_id": guide_id,
                     "target_weight": 50
                 }]
-            }))
-            .unwrap();
-            TemplateImport { template: tpl }
+            }),
         };
         let mut cx = Ctx { db: &db, now, request_id: "r1".into(), data_dir, recipient: None, effects: vec![] };
         let err = make("Brustpresse", None).run(&mut cx).unwrap_err();

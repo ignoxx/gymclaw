@@ -5,10 +5,10 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
 use super::{Ctx, Listed, Tool, ToolDef, def};
-use crate::db::models::{BlockKind, PlannedSession};
+use crate::db::models::{BlockKind, PlannedSession, SessionStatus};
 use crate::domain::calendar::{get_week, week_of};
 use crate::domain::profile::{get_profile, update_profile};
-use crate::domain::{activities, availability, crowd, events, personal_calendar, replanning, scheduling};
+use crate::domain::{availability, crowd, events, personal_calendar, replanning, scheduling};
 use crate::error::Result;
 use crate::providers::http::Net;
 use crate::time::Ts;
@@ -18,10 +18,10 @@ pub fn tools() -> Vec<ToolDef> {
         def::<GetWeek>(),
         def::<SessionCreate>(),
         def::<SessionUpdate>(),
+        def::<WeekSet>(),
         def::<PlanWeek>(),
         def::<ProfileGet>(),
         def::<ProfileUpdate>(),
-        def::<Availability>(),
         def::<Crowd>(),
         def::<PersonalCalendar>(),
         def::<AvailabilityAdd>(),
@@ -70,13 +70,19 @@ pub struct GetWeek {
 
 impl Tool for GetWeek {
     const NAME: &'static str = "get_week";
-    const DESCRIPTION: &'static str = "All planned sessions of a week (any status) with times, workout and crowd forecast, plus training outside the gym (activities).";
+    const DESCRIPTION: &'static str = "All planned sessions of a week (any status) with times, workout and crowd forecast, plus personal calendar busy blocks.";
 
     fn run(self, cx: &mut Ctx) -> Result<Value> {
         let week = monday_of(cx, &self.day)?;
         let mut data = get_week(cx.db, week)?;
         let tz = get_profile(cx.db)?.tz();
-        data["activities"] = activities::in_week(cx.db, week, &tz)?.iter().map(|o| o.data()).collect();
+        let start = Ts(week.to_zoned(tz.clone())?.timestamp());
+        let end = start + jiff::SignedDuration::from_hours(7 * 24);
+        let busy: Vec<Value> = crate::domain::calendar_busy::busy_intervals(cx.db, start, end)?
+            .into_iter()
+            .map(|b| json!({"start": b.start, "end": b.end}))
+            .collect();
+        data["busy"] = json!(busy);
         Ok(data)
     }
 }
@@ -145,11 +151,93 @@ pub struct SessionUpdate {
 
 impl Tool for SessionUpdate {
     const NAME: &'static str = "session_update";
-    const DESCRIPTION: &'static str = "Edit any upcoming session's exact time, duration, template or status; cancel with status CANCELLED. Owner/agent edits lock it and affect no other sessions. Rescheduling a missed (or already-begun skipped) session keeps that outcome and returns a new make-up session (new id, follows_session_id). Report warnings. Use sql_query/get_week to choose a session, time or template first.";
+    const DESCRIPTION: &'static str = "Edit one session's time, template, or status (CANCELLED/SKIPPED/COMMITTED). Rescheduling a missed/skipped session creates a make-up session. Report warnings.";
 
     fn run(self, cx: &mut Ctx) -> Result<Value> {
         let id = session_id(cx, &self.session_id)?;
         replanning::edit_session(cx.db, Some(&id), self.fields.patch(cx)?, cx.now, &cx.request_id)
+    }
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct WeekSlot {
+    /// Exact start, owner-local unless an offset is supplied, e.g. "2026-12-15T12:45".
+    pub start: String,
+    /// A real workout template id, e.g. "push", "pull", "legs", "cardio".
+    pub template_id: String,
+    /// Optional exact end. Default: start + preferred workout minutes.
+    #[serde(default)]
+    pub end: Option<String>,
+    /// Optional status (default TENTATIVE, or COMMITTED within 48h).
+    #[serde(default)]
+    pub status: Option<SessionStatus>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct WeekSet {
+    /// Any date in the target week (YYYY-MM-DD).
+    pub day: String,
+    /// The complete desired upcoming sessions for that week.
+    pub sessions: Vec<WeekSlot>,
+    /// Cancel existing open unstarted slots in that week before creating the new ones (default true).
+    #[serde(default = "default_true")]
+    pub replace_open: bool,
+}
+
+impl Tool for WeekSet {
+    const NAME: &'static str = "week_set";
+    const DESCRIPTION: &'static str = "Set a whole week's upcoming sessions in one atomic call (preferred for Sunday planning or replanning a whole week). Replaces unstarted open slots in that week when `replace_open` is true and returns all warnings (calendar clashes, rest days).";
+
+    fn run(self, cx: &mut Ctx) -> Result<Value> {
+        let week = monday_of(cx, &Some(self.day))?;
+        let week_str = week.to_string();
+        if self.replace_open {
+            let open = PlannedSession::select(
+                cx.db,
+                "WHERE week_id = ?1 AND status IN ('TENTATIVE', 'COMMITTED') ORDER BY planned_start_at",
+                [&week_str],
+            )?;
+            for mut s in open {
+                let trained = crate::db::models::WorkoutSession::first(
+                    cx.db,
+                    "WHERE planned_session_id = ?1 AND started_at IS NOT NULL",
+                    [&s.id],
+                )?
+                .is_some();
+                if !trained {
+                    replanning::retire_session(cx.db, &mut s, SessionStatus::Cancelled, cx.now)?;
+                }
+            }
+        }
+        let mut warnings = Vec::new();
+        for (idx, slot) in self.sessions.into_iter().enumerate() {
+            let fields = SessionFields {
+                start: Some(slot.start),
+                end: slot.end,
+                template_id: Some(slot.template_id),
+                status: slot.status,
+            };
+            let res = replanning::edit_session(
+                cx.db,
+                None,
+                fields.patch(cx)?,
+                cx.now,
+                &format!("{}:slot-{idx}", cx.request_id),
+            )?;
+            if let Some(ws) = res.pointer("/data/warnings").and_then(Value::as_array) {
+                warnings.extend(ws.iter().filter_map(Value::as_str).map(String::from));
+            }
+        }
+        replanning::commit_upcoming(cx.db, cx.now)?;
+        let mut data = get_week(cx.db, week)?;
+        data["warnings"] = json!(warnings);
+        Ok(data)
     }
 }
 
@@ -162,6 +250,7 @@ pub struct PlanWeek {
 }
 
 impl Tool for PlanWeek {
+    const LISTED: Listed = Listed::Never;
     const NAME: &'static str = "plan_week";
     const DESCRIPTION: &'static str =
         "Fill a week with sessions around the existing ones (normally automatic on Sundays and in the rolling plan).";
@@ -429,13 +518,6 @@ impl Tool for PersonalCalendarDisconnect {
         personal_calendar::disconnect(cx.db, cx.now)
     }
 }
-
-super::action_tool!(
-    pub enum Availability,
-    "availability",
-    "Add or remove an away, sick or busy block (suppresses reminders; conflicting sessions are returned as warnings for session_update).",
-    { Add(AvailabilityAdd), Remove(AvailabilityRemove) }
-);
 
 super::action_tool!(
     pub enum Crowd,

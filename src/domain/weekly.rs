@@ -21,7 +21,7 @@ use crate::domain::replanning::{commit_upcoming, inspect_weeks, retire_session};
 use crate::domain::scheduling::draft_week;
 use crate::domain::templates::get_template;
 use crate::domain::workout::{format_time, g};
-use crate::domain::{activities, goals, highlights, trends};
+use crate::domain::{highlights, trends};
 use crate::error::Result;
 use crate::time::Ts;
 
@@ -368,15 +368,20 @@ pub fn rolling_plan(db: &Connection, template_id: &str, now: Ts) -> Result<Value
         "stale_workouts": stale, "refreshed_plans": plans, "warnings": warnings}))
 }
 
-/// The Sunday run: rolling plan, then a draft of next week when it is still empty. The scheduler then
-/// wakes the agent for its review (`announce`).
+/// The Sunday run: rolling plan, prune expired notes & stale buttons. When the runtime is enabled,
+/// next week is left for the agent to plan cleanly in one `week_set` call on `planning.weekly_briefing`
+/// (with `draft_week` fallback in `release_recap` if the agent doesn't run).
 pub fn weekly_plan(db: &Connection, template_id: &str, now: Ts) -> Result<Value> {
     if let Err(e) = prune_agent_buttons(db, now) {
         tracing::warn!("agent_button prune failed: {e}");
     }
-    let next_week = week_of(now, &get_profile(db)?.tz()).checked_add(days(7))?;
+    let tz = get_profile(db)?.tz();
+    let today = now.local(&tz).date().to_string();
+    let _ = db.execute("DELETE FROM agent_note WHERE expires_at IS NOT NULL AND expires_at < ?1", [&today]);
+    let next_week = week_of(now, &tz).checked_add(days(7))?;
     rolling_plan(db, template_id, now)?;
-    if PlannedSession::first(db, "WHERE week_id = ?1", [next_week.to_string()])?.is_none() {
+    let agent_live = crate::runtime::outbox::runtime_authority(db).is_ok_and(|a| a.enabled);
+    if !agent_live && PlannedSession::first(db, "WHERE week_id = ?1", [next_week.to_string()])?.is_none() {
         let key = format!("weekly-plan:{next_week}:{template_id}");
         draft_week(db, next_week, now, None, Some(&key), Some(template_id), true, &[])?;
     }
@@ -394,24 +399,24 @@ pub fn announce(db: &Connection, now: Ts) -> Result<Value> {
     }
     let previous = next_week.checked_sub(days(7))?;
     let recent = recent_sessions(db, previous.checked_sub(days(7 * (REVIEW_WEEKS - 1)))?, next_week, &tz)?;
-    let mut payload = json!({"week_start": next_week.to_string(), "audit": audit_week(db, previous, now)?, "recent_sessions": recent, "instruction": WEEKLY_REVIEW});
-    // Trends, goals and activities ride on this one wake instead of the standing context; empty ones stay out.
-    let activities: Vec<String> = [previous, next_week]
-        .iter()
-        .map(|week| activities::in_week(db, *week, &tz))
-        .collect::<Result<Vec<_>>>()?
-        .iter()
-        .flatten()
-        .map(|o| o.line(&tz))
+    let next_start = Ts(next_week.to_zoned(tz.clone())?.timestamp());
+    let next_end = next_start + SignedDuration::from_hours(7 * 24);
+    let busy: Vec<String> = crate::domain::calendar_busy::busy_intervals(db, next_start, next_end)?
+        .into_iter()
+        .map(|b| format!("{}–{}", b.start.local(&tz).strftime("%a %-d %b %H:%M"), b.end.local(&tz).strftime("%H:%M")))
         .collect();
-    for (key, value) in [
-        ("trends", json!(trends::weekly(db, previous, &tz)?)),
-        ("goals", json!(goals::review(db, previous, &tz)?)),
-        ("activities", json!(activities)),
-    ] {
-        if value.as_array().is_some_and(|a| !a.is_empty()) {
-            payload[key] = value;
-        }
+    let mut payload = json!({
+        "week_start": next_week.to_string(),
+        "audit": audit_week(db, previous, now)?,
+        "recent_sessions": recent,
+        "instruction": WEEKLY_REVIEW,
+    });
+    if !busy.is_empty() {
+        payload["next_week_busy"] = json!(busy);
+    }
+    let lift_trends = trends::weekly(db, previous, &tz)?;
+    if !lift_trends.is_empty() {
+        payload["trends"] = json!(lift_trends);
     }
     let mut event = emit(db, "planning.weekly_briefing", now, payload)?;
     event.correlation_id = Some(key);
@@ -425,8 +430,8 @@ const RECAP_HOLD: jiff::SignedDuration = jiff::SignedDuration::from_mins(30);
 
 /// Queue the latest week's recap, rendered from the plan as it stands now, once per week. `reviewed`:
 /// the agent's weekly-review turn just ended (well or not), so it goes now and the agent's take
-/// follows it; otherwise it goes once the review is settled or `RECAP_HOLD` has passed. Returns the
-/// delivery to send.
+/// follows it; otherwise it goes once the review is settled or `RECAP_HOLD` has passed. If the agent
+/// left next week completely empty (e.g. outage/failure), falls back to `draft_week` before sending.
 pub fn release_recap(db: &Connection, recipient: &str, now: Ts, reviewed: bool) -> Result<Option<String>> {
     let Some(briefing) =
         AgentEvent::first(db, "WHERE type = 'planning.weekly_briefing' ORDER BY created_at DESC, rowid DESC", [])?
@@ -443,7 +448,15 @@ pub fn release_recap(db: &Connection, recipient: &str, now: Ts, reviewed: bool) 
     if queued.is_some() || !due {
         return Ok(None);
     }
-    let (message, effect) = recap(db, week.parse()?, now)?;
+    let next_week: Date = week.parse()?;
+    if PlannedSession::first(db, "WHERE week_id = ?1", [week])?.is_none()
+        && let Ok(authority) = crate::runtime::outbox::runtime_authority(db)
+        && let Some(template_id) = authority.template_id.as_deref()
+    {
+        let key = format!("weekly-plan-fallback:{week}:{template_id}");
+        let _ = draft_week(db, next_week, now, None, Some(&key), Some(template_id), true, &[]);
+    }
+    let (message, effect) = recap(db, next_week, now)?;
     let source = emit(db, "planning.weekly_recap", now, json!({"week_start": week, "effect": effect}))?;
     let delivery = crate::runtime::outbox::prepare_event_message(db, &source.id, &message, now, recipient)?;
     Ok(delivery["id"].as_str().map(String::from))
@@ -495,28 +508,17 @@ pub fn announce_memory_review(db: &Connection, now: Ts) -> Result<Option<String>
 
 /// How the agent answers the weekly briefing. It rides on the event, so the guidance costs context once a
 /// week instead of on every call.
-const WEEKLY_REVIEW: &str = "Weekly briefing: code drafted next week from a plain rotation that knows none of the \
-    owner's rules. Right after this turn the owner gets the pinned recap with next week as you leave it.\n\
-    1. Week vs plan: check next week's sessions against the training plan and your notes: which workouts (the mix \
-    and count the plan asks for), and on which days and slots (ones they usually miss). Fix it with session_update.\n\
-    2. Trends, goals and activities, when this event has them: plan next week around them (a deload where a lift stalls \
-    and grinds, lighter legs after a long run) and keep each goal's block current (goal update).\n\
-    3. Reply: stay silent by default (reply with no fields) — the pinned recap already shows the week's numbers and \
-    next week's schedule, and a separate memory review runs right after. Speak ONLY if something is genuinely the \
-    owner's call (a concise question). Never repeat the plan, the numbers, or a week summary.";
+const WEEKLY_REVIEW: &str = "Weekly planning: right after this turn the owner gets the pinned recap showing next week as you leave it.\n\
+    1. Plan next week in ONE `week_set` call matching the owner's training plan, notes, rotation (longest-ago lift first), preferred slots/days, and avoiding `next_week_busy` calendar blocks.\n\
+    2. If `trends` flags a stalled lift, consider mentioning a deload or rep bump briefly.\n\
+    3. Reply: stay silent by default (`reply` with no fields) — the pinned recap already shows the numbers and next week's schedule. Speak ONLY if something genuinely needs the owner's input (one short line/question). Never repeat the plan or recap.";
 
 /// How the agent runs the separate Sunday memory audit, after the recap has gone out.
-const MEMORY_REVIEW: &str = "Weekly memory review (separate from next week's plan, which was already sent): audit \
-    everything stored about the owner — Owner notes, Learned notes, Profile/Preferences, Training plan, Goals, \
-    Extensions, and capability_gaps — against recent_sessions (including actual start times vs planned times).\n\
-    1. Fix your own items directly: save learned notes for patterns that held for at least two weeks, delete expired \
-    exceptions, merge duplicate or contradicting learned notes, update stale goal blocks, disable obsolete triggers, \
-    and delete resolved capability_gaps with capability_gap_delete (anything your current tools or extensions can now do).\n\
-    2. Owner notes and preferences are the owner's words: never silently rewrite them when behaviour disagrees (e.g. a \
-    note says \"avoid 13:00+\" while recent_sessions show they actually start around 13:45). Ask in one short line \
-    whether to update them.\n\
-    3. Reply: send one concise message ONLY if you have a question for the owner or changed a learned note/rule they \
-    should know about. Otherwise reply with no fields (stay silent). Never repeat the week's plan or recap.";
+const MEMORY_REVIEW: &str = "Weekly memory consolidation (separate from next week's plan, which was already sent): audit \
+    Owner notes, Learned notes, Training plan, Profile, and Extensions against `recent_sessions` and `recent_owner_messages`.\n\
+    1. Use `note` (action `batch`) to delete expired/obsolete notes, merge contradicting or duplicate notes, and add learned patterns that held for 2+ weeks.\n\
+    2. If the owner clearly changed their split/frequency/rules in chat and `plan_set` or notes missed it, update them now.\n\
+    3. Ask in one short line ONLY when behaviour contradicts an explicit owner preference and it's genuinely ambiguous. Otherwise stay silent (`reply` with no fields). Never repeat the recap.";
 
 /// Weeks of sessions the Sunday review looks back on.
 const REVIEW_WEEKS: i64 = 4;
@@ -708,18 +710,6 @@ pub fn recap(db: &Connection, week_start: Date, now: Ts) -> Result<(String, Opti
     let targets = new_targets(db, previous, &tz)?;
     if !targets.is_empty() {
         lines.push(format!("🎯 New targets: {}", targets.join(", ")));
-    }
-    let outside: Vec<String> = activities::in_week(db, previous, &tz)?
-        .iter()
-        .map(|o| format!("{} {} {} min", o.activity.kind, o.at.local(&tz).strftime("%a"), o.activity.minutes))
-        .collect();
-    if !outside.is_empty() {
-        lines.push(format!("🏃 {}", outside.join(" · ")));
-    }
-    for goal in goals::active(db)? {
-        if let Some(line) = goals::line(&goal, goals::progress(db, &goal, previous, &tz)?) {
-            lines.push(format!("🏁 {line}"));
-        }
     }
     if let Some(weight) = crate::domain::body::briefing_line(db, now)? {
         lines.push(weight);

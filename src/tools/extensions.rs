@@ -4,13 +4,12 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::{Ctx, Listed, Tool, ToolDef, def};
-use crate::domain::extensions::{self as ext, Author, GapSource, Spec};
+use crate::domain::extensions::{self as ext, Author, GapSource, Spec, When};
 use crate::error::Result;
 
 pub fn tools() -> Vec<ToolDef> {
     vec![
         def::<ExtensionTool>(),
-        def::<DataTool>(),
         def::<ExtensionSave>(),
         def::<ExtensionEdit>(),
         def::<DataAdd>(),
@@ -147,6 +146,7 @@ pub struct CapabilityGapLog {
 }
 
 impl Tool for CapabilityGapLog {
+    const LISTED: Listed = Listed::Never;
     const NAME: &'static str = "capability_gap";
     const DESCRIPTION: &'static str = "When no tool or extension can do what the owner asked, log it for the developer, \
 then offer the owner the closest thing you can do.";
@@ -164,6 +164,7 @@ pub struct CapabilityGapDelete {
 }
 
 impl Tool for CapabilityGapDelete {
+    const LISTED: Listed = Listed::Never;
     const NAME: &'static str = "capability_gap_delete";
     const DESCRIPTION: &'static str =
         "Delete a capability_gap entry that your current tools or extensions can now handle.";
@@ -174,16 +175,46 @@ impl Tool for CapabilityGapDelete {
     }
 }
 
+#[derive(Deserialize, JsonSchema)]
+pub struct TriggerSave {
+    /// Short stable name, e.g. "vitamins" or "weigh-in". Saving the same name creates a new version.
+    pub name: String,
+    pub when: When,
+    /// Fixed text sent directly via outbox with 0 LLM tokens (preferred for plain reminders).
+    #[serde(default)]
+    pub message: Option<String>,
+    /// Instruction for the agent when a decision/check is needed (required if `message` is omitted).
+    #[serde(default)]
+    pub instruction: String,
+    /// For direct `message` triggers: skip on days with a planned or finished workout.
+    #[serde(default)]
+    pub skip_on_workout_day: bool,
+    /// Fire even during a live workout (default false: waits until workout ends).
+    #[serde(default)]
+    pub mid_workout: bool,
+}
+
+impl Tool for TriggerSave {
+    const LISTED: Listed = Listed::Never;
+    const NAME: &'static str = "trigger_save";
+    const DESCRIPTION: &'static str = "Save a scheduled reminder trigger.";
+
+    fn run(self, cx: &mut Ctx) -> Result<Value> {
+        let spec = Spec::Trigger {
+            when: self.when,
+            instruction: self.instruction,
+            message: self.message,
+            skip_on_workout_day: self.skip_on_workout_day,
+            mid_workout: self.mid_workout,
+        };
+        let saved = ext::save(cx.db, &self.name, spec, author(cx), cx.now)?;
+        Ok(shown(&saved))
+    }
+}
+
 super::action_tool!(
     pub enum ExtensionTool,
     "extension",
-    "Save a playbook, collection or trigger (daily/weekly/once/session/workout_finished), or edit an extension to toggle or roll back versions.",
-    { Save(ExtensionSave), Edit(ExtensionEdit) }
-);
-
-super::action_tool!(
-    pub enum DataTool,
-    "data",
-    "Log a row into one of your collections or delete a row logged by mistake.",
-    { Add(DataAdd), Delete(DataDelete) }
+    "Save or toggle a scheduled reminder trigger (daily/weekly/once/session/workout_finished). Set `message` (+ optional `skip_on_workout_day`) for instant zero-LLM reminders; use `instruction` only when a check/decision is needed.",
+    { Save(TriggerSave), Edit(ExtensionEdit) }
 );
