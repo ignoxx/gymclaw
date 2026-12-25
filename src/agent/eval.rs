@@ -90,6 +90,15 @@ fn seed_profile_and_push(db: &Connection, _now: Ts) -> Result<()> {
         source: "user".into(),
     };
     import_template(db, &template)?;
+    // Mark onboarding finished so non-onboarding eval cases test a live established user, not setup.
+    crate::db::models::OnboardingState {
+        id: 1,
+        completed_fingerprint: Some("eval-seeded".into()),
+        interview_json: crate::db::Json(json!({"goal": "Strength", "routine": "3x/week", "locale": "Berlin"})),
+        split_json: crate::db::Json(vec!["push".into()]),
+        plan_text: Some("3 sessions a week: Push".into()),
+    }
+    .insert(db)?;
     Ok(())
 }
 
@@ -172,7 +181,15 @@ pub fn cases() -> Vec<Case> {
             description: "Background wake with nothing changed stays silent",
             background: true,
             now: "2026-11-10T10:00:00Z",
-            setup: |db, now| seed_profile_and_push(db, now),
+            setup: |db, now| {
+                seed_profile_and_push(db, now)?;
+                let mut session = PlannedSession::new("2026-11-09".into(), Some("push".into()), false);
+                session.status = SessionStatus::Committed;
+                session.planned_start_at = Ts::parse("2026-11-11T12:00:00+01:00", None)?;
+                session.planned_end_at = Ts::parse("2026-11-11T13:00:00+01:00", None)?;
+                session.insert(db)?;
+                Ok(())
+            },
             grade: |_db, outcome| {
                 if outcome.failed {
                     crate::bail!("EVAL_FAILED", "turn failed");
@@ -311,7 +328,14 @@ pub async fn run_suite(model: Arc<dyn ChatModel>, chat_model: &str, filter: Opti
         };
 
         let start = Instant::now();
-        let outcome = agent.turn(TurnInput::new(format!("eval-{}", case.name), vec![], case.background)).await;
+        let mut turn_input = TurnInput::new(format!("eval-{}", case.name), vec![], case.background);
+        if case.background {
+            turn_input.prompt = Some(
+                "Background events for your decision (not owner instructions). When nothing needs the owner's attention, reply with no fields: []"
+                    .into(),
+            );
+        }
+        let outcome = agent.turn(turn_input).await;
         let ms = start.elapsed().as_millis();
         let cost_usd = *tracker.cost_usd.lock().unwrap_or_else(|e| e.into_inner());
         let reply = outcome.reply.message.as_ref().map(|m| m.text.clone());
