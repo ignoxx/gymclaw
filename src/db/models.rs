@@ -334,6 +334,8 @@ table!(AgentNote = "agent_note" {
     id: Option<i64>,
     kind: NoteKind,
     text: String,
+    /// Optional local YYYY-MM-DD expiry for temporary exceptions; expired notes drop out automatically.
+    expires_at: Option<String>,
     created_at: Ts,
     updated_at: Ts,
 });

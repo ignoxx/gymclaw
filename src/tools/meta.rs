@@ -10,7 +10,15 @@ use crate::db::models::{AgentNote, NoteKind};
 use crate::error::Result;
 
 pub fn tools() -> Vec<ToolDef> {
-    vec![def::<SqlQuery>(), def::<Note>(), def::<NoteAdd>(), def::<NoteEdit>(), def::<NoteDelete>()]
+    vec![
+        def::<SqlQuery>(),
+        def::<ChatSearch>(),
+        def::<Note>(),
+        def::<NoteAdd>(),
+        def::<NoteEdit>(),
+        def::<NoteDelete>(),
+        def::<NoteBatch>(),
+    ]
 }
 
 /// Tables holding OAuth tokens and the private feed URL stay outside model access and turn-log changesets.
@@ -152,6 +160,74 @@ fn schema_hint(db: &Connection, sql: &str) -> Result<String> {
 }
 
 #[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ChatSearch {
+    /// Keywords or phrase to search in past owner/coach messages (case-insensitive; space-separated words all match).
+    pub query: String,
+    /// Optional lookback in days (e.g. 30). Omit to search all history.
+    pub days: Option<i64>,
+}
+
+impl Tool for ChatSearch {
+    const NAME: &'static str = "chat_search";
+    const DESCRIPTION: &'static str = "Search past owner and coach messages (excludes reminders, cards, sets and system events). Use for \"what did I say about…\", past preferences or context that scrolled out of recent chat.";
+
+    fn run(self, cx: &mut Ctx) -> Result<Value> {
+        let terms: Vec<String> =
+            self.query.split_whitespace().map(|t| t.trim().to_lowercase()).filter(|t| !t.is_empty()).collect();
+        if terms.is_empty() {
+            crate::bail!("INVALID_ARGUMENTS", "Pass a non-empty search query");
+        }
+        let tz = crate::domain::profile::get_profile(cx.db)?.tz();
+        let cutoff = self.days.filter(|&d| d > 0).map(|d| cx.now - jiff::SignedDuration::from_hours(d * 24));
+        let rows = crate::db::models::ChatMessage::select(
+            cx.db,
+            "WHERE (role = 'owner' AND coalesce(meta_json ->> 'kind', '') != 'set')
+                OR (role = 'assistant' AND coalesce(meta_json ->> 'kind', '') != 'trigger_reminder')
+             ORDER BY id DESC",
+            [],
+        )?;
+        let mut hits = Vec::new();
+        for m in rows {
+            if let Some(since) = cutoff
+                && m.at < since
+            {
+                break;
+            }
+            let lower = m.text.to_lowercase();
+            if terms.iter().all(|t| lower.contains(t.as_str())) {
+                let text = if m.text.chars().count() > 400 {
+                    format!("{}…", m.text.chars().take(400).collect::<String>())
+                } else {
+                    m.text
+                };
+                hits.push(json!({
+                    "at": m.at.local(&tz).strftime("%Y-%m-%d %H:%M").to_string(),
+                    "role": m.role,
+                    "text": text,
+                }));
+                if hits.len() >= 25 {
+                    break;
+                }
+            }
+        }
+        hits.reverse();
+        Ok(json!({"matches": hits, "count": hits.len()}))
+    }
+}
+
+/// Parse an optional `YYYY-MM-DD` expiry date. Empty string returns `Ok(None)` (clears expiry on edit).
+fn parse_expires(raw: Option<&str>) -> Result<Option<String>> {
+    match raw.map(str::trim) {
+        None | Some("") => Ok(None),
+        Some(s) => {
+            let d = super::date(s)?;
+            Ok(Some(d.to_string()))
+        }
+    }
+}
+
+#[derive(Deserialize, JsonSchema)]
 pub struct NoteAdd {
     /// `owner`: what the owner told you: a lasting preference or fact, or a dated exception. `learned`: what
     /// you learned: a mistake the owner corrected, or a pattern in their behaviour that held for at least two
@@ -160,23 +236,29 @@ pub struct NoteAdd {
     pub kind: NoteKind,
     /// One short line.
     pub text: String,
+    /// Optional local expiry date `YYYY-MM-DD` for temporary exceptions (holidays, travel, one-off week).
+    /// After this date the note drops out automatically.
+    #[serde(default)]
+    pub expires_at: Option<String>,
 }
 
 impl Tool for NoteAdd {
     const LISTED: Listed = Listed::Never;
     const NAME: &'static str = "note_add";
     const DESCRIPTION: &'static str = "Remember something for every future conversation (it goes into your instructions). Each kind \
-has a character budget, shown with the notes; when it's full, merge, shorten or delete notes first and keep what matters most.";
+has a character budget, shown with the notes; when it's full, use `note` action `batch` to condense and add atomically.";
 
     fn run(self, cx: &mut Ctx) -> Result<Value> {
+        let expires_at = parse_expires(self.expires_at.as_deref())?;
         let note = AgentNote {
             id: None,
             kind: self.kind,
             text: self.text.trim().into(),
+            expires_at,
             created_at: cx.now,
             updated_at: cx.now,
         };
-        check_budget(cx.db, note.kind, None, &note.text)?;
+        check_budget_at(cx.db, note.kind, None, &note.text, cx.now)?;
         note.insert(cx.db)?;
         Ok(json!({"id": cx.db.last_insert_rowid()}))
     }
@@ -186,6 +268,9 @@ has a character budget, shown with the notes; when it's full, merge, shorten or 
 pub struct NoteEdit {
     pub id: i64,
     pub text: String,
+    /// Optional local expiry date `YYYY-MM-DD` (pass `""` to clear expiry; omit to keep current expiry).
+    #[serde(default)]
+    pub expires_at: Option<String>,
 }
 
 impl Tool for NoteEdit {
@@ -197,8 +282,11 @@ impl Tool for NoteEdit {
         let Some(mut note) = AgentNote::get(cx.db, self.id)? else {
             crate::bail!("NOTE_NOT_FOUND", "No note {}", self.id)
         };
-        check_budget(cx.db, note.kind, Some(&note), self.text.trim())?;
+        check_budget_at(cx.db, note.kind, Some(&note), self.text.trim(), cx.now)?;
         note.text = self.text.trim().into();
+        if let Some(raw) = &self.expires_at {
+            note.expires_at = parse_expires(Some(raw))?;
+        }
         note.updated_at = cx.now;
         note.update(cx.db)?;
         Ok(json!({"id": self.id}))
@@ -221,35 +309,163 @@ impl Tool for NoteDelete {
     }
 }
 
-/// Notes for the prompt, oldest first.
+/// One operation inside an atomic `note` batch.
+#[derive(Deserialize, JsonSchema)]
+#[serde(tag = "op", rename_all = "lowercase", deny_unknown_fields)]
+pub enum NoteOp {
+    Add {
+        kind: NoteKind,
+        text: String,
+        #[serde(default)]
+        expires_at: Option<String>,
+    },
+    Edit {
+        id: i64,
+        text: String,
+        #[serde(default)]
+        expires_at: Option<String>,
+    },
+    Delete {
+        id: i64,
+    },
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct NoteBatch {
+    /// Atomic list of add/edit/delete operations; the char budget is checked once against the final state.
+    pub operations: Vec<NoteOp>,
+}
+
+impl Tool for NoteBatch {
+    const LISTED: Listed = Listed::Never;
+    const NAME: &'static str = "note_batch";
+    const DESCRIPTION: &'static str =
+        "Apply several note edits, deletes and adds atomically; budget is checked against the final state.";
+
+    fn run(self, cx: &mut Ctx) -> Result<Value> {
+        if self.operations.is_empty() {
+            crate::bail!("INVALID_ARGUMENTS", "Pass at least one operation in batch");
+        }
+        let before_owner = used_at(cx.db, NoteKind::Owner, cx.now)?;
+        let before_learned = used_at(cx.db, NoteKind::Learned, cx.now)?;
+        let mut touched = [false; 2];
+        let mut added = Vec::new();
+        for op in self.operations {
+            match op {
+                NoteOp::Add { kind, text, expires_at } => {
+                    let note = AgentNote {
+                        id: None,
+                        kind,
+                        text: text.trim().into(),
+                        expires_at: parse_expires(expires_at.as_deref())?,
+                        created_at: cx.now,
+                        updated_at: cx.now,
+                    };
+                    note.insert(cx.db)?;
+                    added.push(cx.db.last_insert_rowid());
+                    touched[usize::from(kind == NoteKind::Learned)] = true;
+                }
+                NoteOp::Edit { id, text, expires_at } => {
+                    let Some(mut note) = AgentNote::get(cx.db, id)? else {
+                        crate::bail!("NOTE_NOT_FOUND", "No note {id}")
+                    };
+                    note.text = text.trim().into();
+                    if let Some(raw) = &expires_at {
+                        note.expires_at = parse_expires(Some(raw))?;
+                    }
+                    note.updated_at = cx.now;
+                    note.update(cx.db)?;
+                    touched[usize::from(note.kind == NoteKind::Learned)] = true;
+                }
+                NoteOp::Delete { id } => {
+                    cx.db.execute("DELETE FROM agent_note WHERE id = ?1", [id])?;
+                }
+            }
+        }
+        for (kind, before, idx) in [(NoteKind::Owner, before_owner, 0), (NoteKind::Learned, before_learned, 1)] {
+            if touched[idx] {
+                let after = used_at(cx.db, kind, cx.now)?;
+                let limit = budget(kind);
+                if after > before && after > limit {
+                    crate::bail!(
+                        "NOTE_BUDGET",
+                        "{} would be at {after}/{limit} chars after this batch (free at least {} more chars).",
+                        label(kind),
+                        after - limit
+                    );
+                }
+            }
+        }
+        Ok(json!({
+            "ok": true,
+            "added_ids": added,
+            "owner_used": used_at(cx.db, NoteKind::Owner, cx.now)?,
+            "learned_used": used_at(cx.db, NoteKind::Learned, cx.now)?,
+        }))
+    }
+}
+
+/// Today's local date string (`YYYY-MM-DD`) in the owner's timezone (read-only safe: never inserts a profile row).
+fn local_today(db: &Connection, now: crate::time::Ts) -> Result<String> {
+    use rusqlite::OptionalExtension;
+    let tz_name: Option<String> =
+        db.query_row("SELECT timezone FROM user_profile WHERE id = 1", [], |r| r.get(0)).optional()?;
+    let tz = tz_name.as_deref().and_then(|s| jiff::tz::TimeZone::get(s).ok()).unwrap_or(jiff::tz::TimeZone::UTC);
+    Ok(now.local(&tz).date().to_string())
+}
+
+/// All notes in the DB, oldest first (including expired ones; prefer `active_notes` for prompts).
 pub fn notes(db: &Connection) -> Result<Vec<AgentNote>> {
     AgentNote::select(db, "ORDER BY kind, id", [])
+}
+
+/// Non-expired notes as of `now` (owner-local date), oldest first.
+pub fn active_notes(db: &Connection, now: crate::time::Ts) -> Result<Vec<AgentNote>> {
+    let today = local_today(db, now)?;
+    AgentNote::select(db, "WHERE expires_at IS NULL OR expires_at >= ?1 ORDER BY kind, id", [&today])
+}
+
+/// Delete notes whose `expires_at` is strictly before today's local date. Returns count removed.
+pub fn prune_expired(db: &Connection, now: crate::time::Ts) -> Result<usize> {
+    let today = local_today(db, now)?;
+    Ok(db.execute("DELETE FROM agent_note WHERE expires_at IS NOT NULL AND expires_at < ?1", [&today])?)
 }
 
 /// Characters each kind of note may use in total. Memory goes into every prompt, so it stays small and
 /// the agent has to choose: a new note past the budget fails until older ones are condensed.
 pub fn budget(kind: NoteKind) -> usize {
     match kind {
-        NoteKind::Owner => 1500,
-        NoteKind::Learned => 1000,
+        NoteKind::Owner => 2400,
+        NoteKind::Learned => 1200,
     }
+}
+
+/// Characters the active notes of `kind` use as of `now`.
+pub fn used_at(db: &Connection, kind: NoteKind, now: crate::time::Ts) -> Result<usize> {
+    Ok(active_notes(db, now)?.iter().filter(|n| n.kind == kind).map(|n| n.text.chars().count()).sum())
 }
 
 /// Characters the notes of `kind` use now.
 pub fn used(db: &Connection, kind: NoteKind) -> Result<usize> {
-    Ok(notes(db)?.iter().filter(|n| n.kind == kind).map(|n| n.text.chars().count()).sum())
+    used_at(db, kind, crate::time::Ts::now())
 }
 
 /// Refuse a write that grows `kind` past its budget. Shrinking is always allowed, so memory that is
 /// already over (e.g. after the budget was lowered) can be condensed step by step.
-fn check_budget(db: &Connection, kind: NoteKind, replacing: Option<&AgentNote>, text: &str) -> Result<()> {
+fn check_budget_at(
+    db: &Connection,
+    kind: NoteKind,
+    replacing: Option<&AgentNote>,
+    text: &str,
+    now: crate::time::Ts,
+) -> Result<()> {
     let (old, new) = (replacing.map_or(0, |n| n.text.chars().count()), text.chars().count());
-    let (used, limit) = (used(db, kind)?, budget(kind));
-    if new > old && used - old + new > limit {
+    let (used, limit) = (used_at(db, kind, now)?, budget(kind));
+    if new > old && used.saturating_sub(old) + new > limit {
         crate::bail!(
             "NOTE_BUDGET",
-            "{} are at {used}/{limit} chars and this needs {} more. Condense first: merge related notes, shorten wording, \
-delete what no longer matters (note_edit/note_delete), then retry.",
+            "{} are at {used}/{limit} chars and this needs {} more. Use note(action: \"batch\") to delete/shorten stale notes and add the new one atomically.",
             label(kind),
             new - old
         );
@@ -267,8 +483,8 @@ fn label(kind: NoteKind) -> &'static str {
 super::action_tool!(
     pub enum Note,
     "note",
-    "Add, edit or delete a remembered note included in every prompt (kind owner or learned; ids are shown with the notes in your instructions). On add or edit, also edit or delete the notes this one makes stale or duplicates.",
-    { Add(NoteAdd), Edit(NoteEdit), Delete(NoteDelete) }
+    "Add, edit, delete or atomically batch-update remembered notes included in every prompt (kind owner or learned; ids are shown with the notes). Use `expires_at` (YYYY-MM-DD) for temporary exceptions so they auto-expire, and `batch` to condense and add in one call.",
+    { Add(NoteAdd), Edit(NoteEdit), Delete(NoteDelete), Batch(NoteBatch) }
 );
 
 #[cfg(test)]
@@ -308,23 +524,77 @@ mod tests {
     fn notes_stay_within_budget_but_can_always_shrink() {
         let db = crate::db::test::db();
         let dir = std::env::temp_dir();
-        let mut cx = Ctx::test(&db, Ts::now(), "r", &dir);
+        let now = Ts::parse("2026-12-20T12:00:00Z", None).unwrap();
+        let mut cx = Ctx::test(&db, now, "r", &dir);
         let limit = budget(NoteKind::Learned);
-        let add = |cx: &mut Ctx, text: String| NoteAdd { kind: NoteKind::Learned, text }.run(cx);
+        let add = |cx: &mut Ctx, text: String| NoteAdd { kind: NoteKind::Learned, text, expires_at: None }.run(cx);
         let id = add(&mut cx, "a".repeat(limit - 10)).unwrap()["id"].as_i64().unwrap();
         add(&mut cx, "b".repeat(10)).unwrap();
         let full = add(&mut cx, "c".into()).unwrap_err();
         assert_eq!(full.code(), "NOTE_BUDGET");
         assert!(full.to_string().contains(&format!("{limit}/{limit}")), "{full}");
+        assert!(full.to_string().contains("batch"), "{full}");
         // Owner notes have their own budget.
-        NoteAdd { kind: NoteKind::Owner, text: "Trains at noon".into() }.run(&mut cx).unwrap();
-        // Condensing frees room for the new note.
-        NoteEdit { id, text: "a".repeat(100) }.run(&mut cx).unwrap();
-        add(&mut cx, "c".into()).unwrap();
+        NoteAdd { kind: NoteKind::Owner, text: "Trains at noon".into(), expires_at: None }.run(&mut cx).unwrap();
+        // Atomic batch can condense and add in one call even when full.
+        NoteBatch {
+            operations: vec![
+                NoteOp::Edit { id, text: "a".repeat(100), expires_at: None },
+                NoteOp::Add { kind: NoteKind::Learned, text: "c".into(), expires_at: None },
+            ],
+        }
+        .run(&mut cx)
+        .unwrap();
         // Over budget already (budget lowered): shrinking still works, growing doesn't.
         cx.db.execute("UPDATE agent_note SET text = ?1 WHERE id = ?2", (&"a".repeat(limit), id)).unwrap();
-        assert!(NoteEdit { id, text: "a".repeat(limit + 1) }.run(&mut cx).is_err());
-        NoteEdit { id, text: "a".repeat(limit - 1) }.run(&mut cx).unwrap();
+        assert!(NoteEdit { id, text: "a".repeat(limit + 1), expires_at: None }.run(&mut cx).is_err());
+        NoteEdit { id, text: "a".repeat(limit - 1), expires_at: None }.run(&mut cx).unwrap();
+        // Expired notes drop out of active_notes and free budget automatically.
+        NoteAdd { kind: NoteKind::Owner, text: "Holiday week".into(), expires_at: Some("2026-12-19".into()) }
+            .run(&mut cx)
+            .unwrap();
+        let active = active_notes(&db, now).unwrap();
+        assert!(!active.iter().any(|n| n.text == "Holiday week"));
+        assert_eq!(prune_expired(&db, now).unwrap(), 1);
+    }
+
+    #[test]
+    fn chat_search_finds_owner_messages_and_ignores_system_noise() {
+        let db = crate::db::test::db();
+        let dir = std::env::temp_dir();
+        let now = Ts::parse("2026-12-20T12:00:00Z", None).unwrap();
+        let mut cx = Ctx::test(&db, now, "r", &dir);
+        use crate::db::models::{ChatMessage, ChatRole};
+        ChatMessage::new(
+            now - jiff::SignedDuration::from_hours(48),
+            ChatRole::Owner,
+            "I want two cardio sessions per week".into(),
+            None,
+            json!({}),
+        )
+        .insert(&db)
+        .unwrap();
+        ChatMessage::new(
+            now - jiff::SignedDuration::from_hours(24),
+            ChatRole::Bot,
+            "Background events cardio noise".into(),
+            None,
+            json!({"kind": "agent_event"}),
+        )
+        .insert(&db)
+        .unwrap();
+        ChatMessage::new(
+            now - jiff::SignedDuration::from_hours(12),
+            ChatRole::Assistant,
+            "Vitamins cardio trigger".into(),
+            None,
+            json!({"kind": "trigger_reminder"}),
+        )
+        .insert(&db)
+        .unwrap();
+        let res = ChatSearch { query: "two cardio".into(), days: Some(7) }.run(&mut cx).unwrap();
+        assert_eq!(res["count"], 1);
+        assert!(res["matches"][0]["text"].as_str().unwrap().contains("two cardio"));
     }
 
     #[test]

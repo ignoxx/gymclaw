@@ -1,4 +1,4 @@
--- Generated from baseline.sql plus every migration (user_version 17); don't edit. When a
+-- Generated from baseline.sql plus every migration (user_version 18); don't edit. When a
 -- migration changes the schema, `cargo test schema_snapshot` rewrites this file: review and
 -- commit it. Fresh databases are created from this file.
 
@@ -57,7 +57,7 @@ CREATE TABLE "agent_note" (
 	text TEXT NOT NULL,
 	created_at DATETIME NOT NULL,
 	updated_at DATETIME NOT NULL
-);
+, expires_at TEXT);
 
 CREATE TABLE availability_block (
 	id VARCHAR NOT NULL, 

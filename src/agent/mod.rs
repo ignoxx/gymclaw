@@ -188,6 +188,17 @@ pub struct TurnInput {
     pub images: Vec<Media>,
     /// Woken by background events, not by the owner: notes to itself ("nothing to report") are dropped.
     pub background: bool,
+    /// Ephemeral user-role prompt for background/event turns (sent to the model without polluting `chat_message`).
+    pub prompt: Option<String>,
+    /// Lightweight scheduled trigger turn: minimal prompt, no full chat history, tiny tool subset.
+    pub scoped_trigger: bool,
+}
+
+impl TurnInput {
+    /// Standard turn input with no ephemeral prompt or trigger scoping.
+    pub fn new(key: impl Into<String>, images: Vec<Media>, background: bool) -> TurnInput {
+        TurnInput { key: key.into(), images, background, prompt: None, scoped_trigger: false }
+    }
 }
 
 pub struct Agent {
@@ -214,6 +225,18 @@ pub fn tool_specs(setup_done: bool) -> Vec<Value> {
             tools::Listed::Never => false,
             tools::Listed::InSetup => !setup_done,
         })
+        .map(|t| json!({"type": "function", "function": {"name": t.name, "description": t.description, "parameters": (t.schema)()}}))
+        .collect();
+    specs.push(json!({"type": "function", "function": {"name": REPLY, "description": "Finish the turn: what the owner gets. Call it once, last. With no fields the owner gets nothing.", "parameters": tools::schema::<Reply>()}}));
+    specs
+}
+
+/// Minimal tool set for scoped `extension.trigger` turns.
+fn trigger_tool_specs() -> Vec<Value> {
+    const ALLOWED: [&str; 2] = ["get_week", "workout"];
+    let mut specs: Vec<Value> = tools::all()
+        .iter()
+        .filter(|t| ALLOWED.contains(&t.name))
         .map(|t| json!({"type": "function", "function": {"name": t.name, "description": t.description, "parameters": (t.schema)()}}))
         .collect();
     specs.push(json!({"type": "function", "function": {"name": REPLY, "description": "Finish the turn: what the owner gets. Call it once, last. With no fields the owner gets nothing.", "parameters": tools::schema::<Reply>()}}));
@@ -447,13 +470,11 @@ impl Agent {
         actions: &mut Vec<String>,
     ) -> Result<Reply> {
         let now = (self.clock)();
+        let scoped = input.scoped_trigger;
         let ((stable, now_state, shown), history, tz, setup_done) = in_tx(&self.db_path, move |db| {
-            Ok((
-                context::system(db, now)?,
-                context::history(db)?,
-                crate::domain::profile::get_profile(db)?.tz(),
-                crate::domain::onboarding::finished(db)?,
-            ))
+            let sys = if scoped { context::trigger_system(db, now)? } else { context::system(db, now)? };
+            let hist = if scoped { vec![] } else { context::history(db)? };
+            Ok((sys, hist, crate::domain::profile::get_profile(db)?.tz(), crate::domain::onboarding::finished(db)?))
         })
         .await?;
         settles.extend(shown);
@@ -464,9 +485,12 @@ impl Agent {
         let history_chars = Value::Array(history.clone()).to_string().len();
         let history_len = history.len();
         messages.extend(history);
+        if let Some(ephemeral) = &input.prompt {
+            messages.push(json!({"role": "user", "content": ephemeral}));
+        }
         let images = media::attach(&mut messages, &input.images).await;
         let model = if images > 0 { &self.vision_model } else { &self.chat_model };
-        let specs = tool_specs(setup_done);
+        let specs = if scoped { trigger_tool_specs() } else { tool_specs(setup_done) };
         let prompt = messages
             .iter()
             .rev()
@@ -567,6 +591,8 @@ impl Agent {
             steps += 1;
             called += tool_calls.len();
             let mut finished: Option<Reply> = None;
+            let mut step_failed = false;
+            let mut reply_msg_idx: Option<usize> = None;
             for tc in &tool_calls {
                 let id = tc["id"].as_str().unwrap_or_default().to_string();
                 let name = tc.pointer("/function/name").and_then(Value::as_str).unwrap_or_default().to_string();
@@ -642,6 +668,9 @@ impl Agent {
                         }
                     }
                 };
+                if name != REPLY && !ok {
+                    step_failed = true;
+                }
                 crate::time::localize(&mut result, &tz);
                 self.log_tool(
                     run_id,
@@ -653,7 +682,23 @@ impl Agent {
                     started,
                     changed,
                 );
+                if name == REPLY && ok {
+                    reply_msg_idx = Some(messages.len());
+                }
                 messages.push(json!({"role": "tool", "tool_call_id": id, "content": cut(result.to_string())}));
+            }
+            // Never deliver an optimistic parallel `reply` when a sibling tool call in the same step
+            // failed: force the model to see the error, recover (e.g. condense notes), or tell the truth.
+            if finished.is_some() && step_failed {
+                finished = None;
+                if let Some(idx) = reply_msg_idx {
+                    messages[idx]["content"] = json!(Error::domain(
+                        "SIBLING_TOOL_FAILED",
+                        "A sibling tool call in this step failed; your reply was NOT sent. Fix the failed call or tell the owner accurately what happened, then reply again.",
+                    )
+                    .to_json()
+                    .to_string());
+                }
             }
             if let Some(mut reply) = finished {
                 // Silence wins over buttons: "NO_REPLY" with buttons sends nothing.
@@ -802,11 +847,33 @@ mod tests {
     }
 
     fn input() -> TurnInput {
-        TurnInput { key: "tg-5".into(), images: vec![], background: false }
+        TurnInput::new("tg-5", vec![], false)
     }
 
     fn background() -> TurnInput {
-        TurnInput { key: "event-1".into(), images: vec![], background: true }
+        TurnInput::new("event-1", vec![], true)
+    }
+
+    #[tokio::test]
+    async fn parallel_reply_is_held_back_when_sibling_tool_fails() {
+        // Simulates Dec 13 (note_add fails NOTE_BUDGET alongside reply 👍) and Dec 20 (session_update fails alongside reply).
+        let parallel = json!({
+            "role": "assistant",
+            "content": null,
+            "tool_calls": [
+                {"id": "c1", "type": "function", "function": {"name": "note_edit", "arguments": json!({"id": 999, "text": "missing"}).to_string()}},
+                {"id": "c2", "type": "function", "function": {"name": "reply", "arguments": json!({"react": "👍"}).to_string()}},
+            ]
+        });
+        let honest = call("reply", json!({"message": {"text": "Couldn't save that note yet."}}));
+        let (agent, script, dir) = scripted(vec![parallel, honest]);
+        let outcome = agent.turn(input()).await;
+        assert!(!outcome.failed);
+        assert_eq!(outcome.reply.react, None, "optimistic parallel reaction must not be delivered");
+        assert_eq!(outcome.reply.message.unwrap().text, "Couldn't save that note yet.");
+        let calls = script.seen.lock().unwrap();
+        assert_eq!(calls.len(), 2, "model must get a second step after sibling failure");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test]

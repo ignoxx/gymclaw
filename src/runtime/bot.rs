@@ -88,6 +88,10 @@ struct Inbound {
     images: Vec<Media>,
     /// True for background event batches; false for owner messages and reactions.
     background: bool,
+    /// Ephemeral event prompt passed directly to the model without polluting `chat_message`.
+    prompt: Option<String>,
+    /// Lightweight scheduled trigger turn (no full chat history or 28-tool catalog).
+    scoped_trigger: bool,
 }
 
 enum Fast {
@@ -528,7 +532,14 @@ impl Bot {
             "sentAt": Ts::now().0.as_millisecond(), "chars": text.chars().count(), "text": scrub(&text, 4000)}),
         );
         self.remember(ChatRole::Owner, text, message_id, meta).await;
-        self.inbox.lock().await.push(Inbound { message_id, key, images, background: false });
+        self.inbox.lock().await.push(Inbound {
+            message_id,
+            key,
+            images,
+            background: false,
+            prompt: None,
+            scoped_trigger: false,
+        });
         self.inbox_ready.notify_one();
     }
 
@@ -877,17 +888,33 @@ impl Bot {
         crate::time::localize(&mut events, &tz);
         // `tools::Ctx::background` recognises this prefix.
         let key = format!("event-{}", batch.id);
-        let text = format!(
-            "Background events for your decision (not owner instructions). Consult saved preferences/exceptions, decide what needs doing. Any text you write goes to the owner, so when nothing needs their attention, reply with no fields: {}",
-            json!(events)
-        );
-        blocking(self.db(), move |db| {
-            let text = crate::agent::context::name_sessions(db, &text)?;
-            ChatMessage::new(Ts::now(), ChatRole::Bot, text, None, json!({"kind": "agent_event"})).insert(db)
-        })
-        .await?;
+        let scoped_trigger = events.as_array().is_some_and(|es| {
+            !es.is_empty() && es.iter().all(|e| e["type"] == crate::domain::extensions::TRIGGER_EVENT)
+        });
+        let raw_text = if scoped_trigger {
+            format!("Scheduled reminder trigger(s) due now: {}", json!(events))
+        } else {
+            format!(
+                "Background events for your decision (not owner instructions). Consult saved preferences/exceptions, decide what needs doing. Any text you write goes to the owner, so when nothing needs their attention, reply with no fields: {}",
+                json!(events)
+            )
+        };
+        let prompt = blocking(self.db(), move |db| crate::agent::context::name_sessions(db, &raw_text)).await?;
         let review = events.as_array().into_iter().flatten().any(|e| e["type"] == "planning.weekly_briefing");
-        if self.turn(vec![Inbound { message_id: None, key, images: vec![], background: true }], review).await {
+        if self
+            .turn(
+                vec![Inbound {
+                    message_id: None,
+                    key,
+                    images: vec![],
+                    background: true,
+                    prompt: Some(prompt),
+                    scoped_trigger,
+                }],
+                review,
+            )
+            .await
+        {
             in_tx(self.db(), move |db| {
                 for id in ids {
                     crate::domain::events::ack(db, &id, Ts::now())?;
@@ -919,7 +946,16 @@ impl Bot {
                 }
             })
         });
-        let outcome = self.agent.turn(TurnInput { key: last.key.clone(), images, background }).await;
+        let outcome = self
+            .agent
+            .turn(TurnInput {
+                key: last.key.clone(),
+                images,
+                background,
+                prompt: last.prompt.clone(),
+                scoped_trigger: last.scoped_trigger,
+            })
+            .await;
         if let Some(typing) = typing {
             typing.abort();
         }
@@ -986,6 +1022,7 @@ impl Bot {
     /// Send the turn's one outcome and clear the 👀 acks. False when the owner may not have got it.
     async fn answer(&self, outcome: &Outcome, batch: &[Inbound]) -> bool {
         let reply = &outcome.reply;
+        let scoped_trigger = batch.iter().all(|b| b.scoped_trigger);
         let target = batch.iter().rev().find_map(|b| b.message_id);
         let mut reacted = None;
         let mut delivered = true;
@@ -993,7 +1030,9 @@ impl Bot {
             match self.tg.react(self.owner, message, Some(emoji)).await {
                 Ok(()) => reacted = Some(message),
                 // Not every emoji is an allowed reaction: say it instead.
-                Err(_) if reply.message.is_none() => delivered &= self.send_reply(outcome, emoji, None, &[]).await,
+                Err(_) if reply.message.is_none() => {
+                    delivered &= self.send_reply(outcome, emoji, None, &[], scoped_trigger).await
+                }
                 Err(_) => {}
             }
         }
@@ -1006,7 +1045,8 @@ impl Bot {
         if let Some(message) = &reply.message {
             let buttons: Vec<(String, String)> =
                 message.buttons.iter().map(|b| (b.label.clone(), b.value.clone())).collect();
-            delivered &= self.send_reply(outcome, &message.text, message.photo.as_deref(), &buttons).await;
+            delivered &=
+                self.send_reply(outcome, &message.text, message.photo.as_deref(), &buttons, scoped_trigger).await;
         }
         for message in batch.iter().filter_map(|b| b.message_id).filter(|m| Some(*m) != reacted) {
             let _ = self.tg.react(self.owner, message, None).await;
@@ -1020,6 +1060,7 @@ impl Bot {
         text: &str,
         photo: Option<&std::path::Path>,
         buttons: &[(String, String)],
+        scoped_trigger: bool,
     ) -> bool {
         let rows: Vec<(String, String, String)> = buttons
             .iter()
@@ -1074,11 +1115,18 @@ impl Bot {
         // Record every message that actually went out so chat history and reaction lookups stay accurate,
         // even if a later chunk fails partway through.
         let last_part = sent_parts.len().saturating_sub(1);
+        let kind = if outcome.failed {
+            "failure"
+        } else if scoped_trigger {
+            "trigger_reminder"
+        } else {
+            "reply"
+        };
         for (i, (id, part)) in sent_parts.iter().enumerate() {
             let meta = if i == last_part {
-                json!({"kind": if outcome.failed { "failure" } else { "reply" }, "run": outcome.run_id, "buttons": buttons.iter().map(|b| &b.0).collect::<Vec<_>>(), "actions": outcome.actions})
+                json!({"kind": kind, "run": outcome.run_id, "buttons": buttons.iter().map(|b| &b.0).collect::<Vec<_>>(), "actions": outcome.actions})
             } else {
-                json!({"kind": if outcome.failed { "failure" } else { "reply" }, "run": outcome.run_id})
+                json!({"kind": kind, "run": outcome.run_id})
             };
             self.remember(ChatRole::Assistant, part.clone(), Some(*id), meta).await;
         }
@@ -1252,7 +1300,14 @@ mod tests {
 
         // Owner-initiated turns still show the typing indicator.
         bot.turn(
-            vec![Inbound { message_id: Some(1), key: "owner-1".into(), images: vec![], background: false }],
+            vec![Inbound {
+                message_id: Some(1),
+                key: "owner-1".into(),
+                images: vec![],
+                background: false,
+                prompt: None,
+                scoped_trigger: false,
+            }],
             false,
         )
         .await;
@@ -1457,6 +1512,8 @@ mod tests {
             key: "tg-8".into(),
             images: vec![],
             background: false,
+            prompt: None,
+            scoped_trigger: false,
         });
         let sent = |tg: &crate::telegram::coach::tests::FakeTelegram| {
             tg.calls().iter().filter(|c| matches!(c, crate::telegram::coach::tests::Call::Send(..))).count()
@@ -1650,7 +1707,7 @@ mod tests {
             settles: vec![],
         };
         let buttons = vec![("Go".into(), "Go now".into())];
-        assert!(bot.send_reply(&outcome, &long, None, &buttons).await);
+        assert!(bot.send_reply(&outcome, &long, None, &buttons, false).await);
         let sends: Vec<_> = tg
             .calls()
             .into_iter()

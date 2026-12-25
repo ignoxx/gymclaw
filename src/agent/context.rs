@@ -75,7 +75,7 @@ pub fn system(db: &Connection, now: Ts) -> Result<(String, String, Vec<String>)>
     let mut out = String::from(SYSTEM_PROMPT);
     let schema: Vec<String> = meta::schema(db)?.into_iter().map(|(_, line)| line).collect();
     write!(out, "\n\n## Database (for sql_query)\n{}", schema.join("\n")).unwrap();
-    let notes = meta::notes(db)?;
+    let notes = meta::active_notes(db, now)?;
     let tz = crate::domain::profile::get_profile(db)?.tz();
     for (kind, title) in [(NoteKind::Owner, "Owner notes"), (NoteKind::Learned, "Learned from the owner's behaviour")] {
         let lines: Vec<String> = notes
@@ -83,8 +83,9 @@ pub fn system(db: &Connection, now: Ts) -> Result<(String, String, Vec<String>)>
             .filter(|n| n.kind == kind)
             // The date lets the agent tell which of two conflicting notes is newer.
             .map(|n| {
+                let until = n.expires_at.as_deref().map_or(String::new(), |d| format!(" (until {d})"));
                 format!(
-                    "- [{} · {}] {}",
+                    "- [{} · {}{until}] {}",
                     n.id.unwrap_or_default(),
                     n.updated_at.local(&tz).strftime("%-d %b %Y"),
                     n.text
@@ -94,8 +95,8 @@ pub fn system(db: &Connection, now: Ts) -> Result<(String, String, Vec<String>)>
         if !lines.is_empty() {
             write!(
                 out,
-                "\n\n## {title} ({}/{} chars; ids for note_edit/note_delete)\n{}",
-                meta::used(db, kind)?,
+                "\n\n## {title} ({}/{} chars; ids for note edit/delete/batch)\n{}",
+                meta::used_at(db, kind, now)?,
                 meta::budget(kind),
                 lines.join("\n")
             )
@@ -107,6 +108,18 @@ pub fn system(db: &Connection, now: Ts) -> Result<(String, String, Vec<String>)>
     }
     let (now_state, shown) = snapshot(db, now)?;
     Ok((out, format!("\n\n## Now\n{now_state}"), shown))
+}
+
+/// Minimal system prompt for scheduled `extension.trigger` turns: no 28-tool catalog, no DB schema,
+/// and no unrelated conversation history. Keeps reminder turns tiny (~2k tokens) and prevents chat bleed.
+pub fn trigger_system(db: &Connection, now: Ts) -> Result<(String, String, Vec<String>)> {
+    let stable = "\
+You are gymclaw handling a scheduled reminder trigger for the owner in a Telegram DM.
+Follow ONLY the trigger's instruction below, using the current state snapshot.
+Keep any message to one short, direct line with no greeting. If the instruction's condition does not apply right now, stay silent (call reply with no fields).
+Do not comment on unrelated sessions or past chat.".to_string();
+    let (now_state, shown) = snapshot(db, now)?;
+    Ok((stable, format!("\n\n## Now\n{now_state}"), shown))
 }
 
 /// Fresh state the model would otherwise have to look up every turn, and the wake events among its
@@ -298,7 +311,9 @@ pub fn snapshot(db: &Connection, now: Ts) -> Result<(String, Vec<String>)> {
     // pushed reminders out.
     let sent = ChatMessage::select(
         db,
-        "WHERE role = 'bot' AND telegram_message_id IS NOT NULL AND at > ?1 AND meta_json ->> 'removed' IS NULL
+        "WHERE ((role = 'bot' AND telegram_message_id IS NOT NULL)
+             OR (role = 'assistant' AND meta_json ->> 'kind' = 'trigger_reminder' AND telegram_message_id IS NOT NULL))
+          AND at > ?1 AND meta_json ->> 'removed' IS NULL
          AND (meta_json ->> 'kind' IS NOT 'coach' OR id = (SELECT max(id) FROM chat_message WHERE meta_json ->> 'kind' = 'coach'
               AND telegram_message_id IS NOT NULL AND meta_json ->> 'removed' IS NULL))
          ORDER BY id DESC LIMIT 5",
@@ -363,24 +378,20 @@ pub fn name_sessions(db: &Connection, text: &str) -> Result<String> {
     Ok(out)
 }
 
-/// The last `HISTORY` rows of conversation as OpenAI messages, oldest first: the owner (user), the agent
-/// (assistant) and background-event prompts (user, marked system). Owner turns carry their local time.
-/// Code-sent messages (reminders, coach cards, briefings) are not turns: as assistant turns the model
-/// wrote reminders and fake owner lines itself, and a workout's cards filled the window. `snapshot`
-/// lists the recent ones instead. Typed sets aren't either: the coach logged them, and a workout's worth
-/// filled a third of the window.
+/// The last `HISTORY` rows of real human-coach conversation as OpenAI messages, oldest first.
+/// Background event dumps (`agent_event`), code-sent cards/reminders, routine trigger pings
+/// (`trigger_reminder`), and typed sets stay out so real conversation spans weeks instead of days.
 ///
-/// Each agent reply is followed by what that turn really saved (`actions`, see `Outcome`). Without it
-/// the model trusted its own earlier words: on 2026-11-11 it said "Friday Push (swapped from Pull)"
-/// without saving it, and the next day built on that Push; it also never undid a wrong edit the owner
-/// objected to, because it couldn't see it had made one.
+/// When an assistant reply actually mutated DB state (`actions` non-empty), a compact one-line summary
+/// follows it so later turns know what was saved without bloating history with "saved no changes" noise.
 pub fn history(db: &Connection) -> Result<Vec<Value>> {
     let tz = get_profile(db)?.tz();
     let rows = ChatMessage::select(
         db,
-        "WHERE (role != 'bot' OR meta_json ->> 'kind' IN ('agent_event', ?2)) AND meta_json ->> 'kind' IS NOT 'set'
+        "WHERE ((role = 'owner' AND coalesce(meta_json ->> 'kind', '') != 'set')
+             OR (role = 'assistant' AND coalesce(meta_json ->> 'kind', '') != 'trigger_reminder'))
          ORDER BY id DESC LIMIT ?1",
-        rusqlite::params![HISTORY, SILENT_ACTIONS],
+        rusqlite::params![HISTORY],
     )?;
     let mut out = vec![];
     for m in rows.into_iter().rev() {
@@ -390,10 +401,13 @@ pub fn history(db: &Connection) -> Result<Vec<Value>> {
             ChatRole::Assistant => {
                 out.push(json!({"role": "assistant", "content": m.text}));
                 if let Some(actions) = m.meta_json.get("actions").and_then(Value::as_array) {
-                    out.push(json!({"role": "user", "content": format!("[{at}, system] {}", saved(actions.iter().filter_map(Value::as_str)))}));
+                    let saved_list: Vec<&str> = actions.iter().filter_map(Value::as_str).collect();
+                    if !saved_list.is_empty() {
+                        out.push(json!({"role": "user", "content": format!("[{at}, system] {}", saved(saved_list))}));
+                    }
                 }
             }
-            ChatRole::Bot => out.push(json!({"role": "user", "content": format!("[{at}, system] {}", m.text)})),
+            ChatRole::Bot => {}
         }
     }
     Ok(out)
@@ -468,7 +482,6 @@ mod tests {
                 "Friday is Cardio now.".to_string(),
                 format!("[Thu 11:35, system] That turn saved (sessions as they were before it):\n- {action}"),
                 "Friday Push stays.".into(),
-                "[Thu 11:35, system] That turn saved no changes.".into(),
                 "Before this was recorded.".into(),
             ]
         );

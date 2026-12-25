@@ -1634,7 +1634,8 @@ function renderMemory(memory) {
       });
       forget.addEventListener('blur', () => { item.classList.remove('armed'); forget.textContent = '×'; });
       const text = editable(note.text, '', next => toolCall('note_edit', { id: note.id, text: next }));
-      item.append(text, el('time', '', ago(note.updated_at)), forget);
+      const stamp = note.expires_at ? `until ${note.expires_at} · ${ago(note.updated_at)}` : ago(note.updated_at);
+      item.append(text, el('time', '', stamp), forget);
       list.append(item);
     }
     const add = el('li', 'note add');

@@ -56,11 +56,18 @@ pub enum Spec {
         /// One line: what a row means and its data fields, e.g. "creatine taken; data {grams}".
         summary: String,
     },
-    /// Wakes you with the instruction. You decide then; when nothing needs saying, stay silent.
+    /// Wakes you with the instruction (or sends `message` directly with zero LLM tokens).
     Trigger {
         when: When,
-        /// What to check and when to message, e.g. "If agent_data has no creatine row today, ask whether they took it."
+        /// What to check and when to message, e.g. "Ask if they took creatine." (required unless `message` is set).
+        #[serde(default)]
         instruction: String,
+        /// Fixed text to send directly via the outbox with 0 LLM tokens (use for plain reminders like vitamins or Monday weigh-in).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        message: Option<String>,
+        /// For direct `message` triggers: stay silent on days that already have a planned or finished workout.
+        #[serde(default, skip_serializing_if = "is_false")]
+        skip_on_workout_day: bool,
         /// Fire even while a workout is running. Default false (waits until the workout finishes).
         #[serde(default, skip_serializing_if = "is_false")]
         mid_workout: bool,
@@ -241,9 +248,16 @@ impl Spec {
     pub fn summary(&self) -> String {
         match self {
             Spec::Playbook { summary, .. } | Spec::Collection { summary } => summary.clone(),
-            Spec::Trigger { when, instruction, mid_workout } => {
-                let tag = if *mid_workout { " (mid-workout)" } else { "" };
-                format!("{}{tag}: {}", when.phrase(), short(instruction, 120))
+            Spec::Trigger { when, instruction, message, skip_on_workout_day, mid_workout } => {
+                let mut tags = String::new();
+                if *skip_on_workout_day {
+                    tags.push_str(" (rest days)");
+                }
+                if *mid_workout {
+                    tags.push_str(" (mid-workout)");
+                }
+                let text = message.as_deref().filter(|m| !m.trim().is_empty()).unwrap_or(instruction);
+                format!("{}{tags}: {}", when.phrase(), short(text, 120))
             }
         }
     }
@@ -266,8 +280,11 @@ impl Spec {
                 steps.iter().try_for_each(|s| line(s, 300, "each step"))
             }
             Spec::Collection { summary } => line(summary, 160, "summary"),
-            Spec::Trigger { when, instruction, .. } => {
-                line(instruction, 500, "instruction")?;
+            Spec::Trigger { when, instruction, message, .. } => {
+                match message.as_deref().map(str::trim).filter(|m| !m.is_empty()) {
+                    Some(msg) => line(msg, 500, "message")?,
+                    None => line(instruction, 500, "instruction")?,
+                }
                 when.slot().map(drop)
             }
         }
@@ -514,10 +531,30 @@ pub fn prompt(db: &Connection) -> Result<Option<String>> {
     Ok(Some(out))
 }
 
-/// Raises an `extension.trigger` wake for every enabled trigger whose slot has come: at most one per
-/// trigger and slot (a local day or week, or one finished workout), none for a slot more than `GRACE`
-/// ago or before its latest save, and at most `DAILY_FIRES` per local day. Returns how many fired.
-pub fn fire_due(db: &Connection, now: Ts) -> Result<usize> {
+/// Whether today (owner-local date) already has an active planned session or finished workout.
+fn has_workout_today(db: &Connection, now: Ts, tz: &jiff::tz::TimeZone) -> Result<bool> {
+    let today = now.local(tz).date();
+    let start = Ts(today.to_zoned(tz.clone())?.timestamp());
+    let end = start + SignedDuration::from_hours(24);
+    let planned: i64 = db.query_row(
+        "SELECT count(*) FROM planned_session WHERE planned_start_at >= ?1 AND planned_start_at < ?2 AND status NOT IN ('CANCELLED', 'SKIPPED')",
+        [start, end],
+        |r| r.get(0),
+    )?;
+    if planned > 0 {
+        return Ok(true);
+    }
+    let done: i64 = db.query_row(
+        "SELECT count(*) FROM workout_session WHERE started_at >= ?1 AND started_at < ?2",
+        [start, end],
+        |r| r.get(0),
+    )?;
+    Ok(done > 0)
+}
+
+/// Raises `extension.trigger` wakes (and queues deterministic `message` reminders directly to the outbox
+/// when `recipient` is provided, using 0 LLM tokens). Returns how many triggers fired.
+pub fn fire_due_with_outbox(db: &Connection, recipient: Option<&str>, now: Ts) -> Result<usize> {
     let tz = crate::domain::profile::get_profile(db)?.tz();
     let local = now.local(&tz);
     let midnight = Ts(local.date().to_zoned(tz.clone())?.timestamp());
@@ -528,7 +565,9 @@ pub fn fire_due(db: &Connection, now: Ts) -> Result<usize> {
     )?;
     let mut fired = 0;
     for trigger in Extension::select(db, "WHERE enabled AND kind = 'trigger' ORDER BY id", [])? {
-        let Spec::Trigger { when, instruction, mid_workout } = &*trigger.spec_json else { continue };
+        let Spec::Trigger { when, instruction, message, skip_on_workout_day, mid_workout } = &*trigger.spec_json else {
+            continue;
+        };
         // (slot key, extra payload) of each slot that is due now.
         let mut due: Vec<(String, Value)> = vec![];
         // A slot that passed before the latest save (a time moved earlier, switched back on) waits for next time.
@@ -609,6 +648,31 @@ pub fn fire_due(db: &Connection, now: Ts) -> Result<usize> {
             if AgentEvent::first(db, "WHERE correlation_id = ?1", [&key])?.is_some() {
                 continue;
             }
+            let direct = message.as_deref().map(str::trim).filter(|m| !m.is_empty());
+            if let (Some(msg), Some(to)) = (direct, recipient) {
+                if !*mid_workout && crate::domain::workout::live(db, now)? {
+                    continue;
+                }
+                let skipped = *skip_on_workout_day && has_workout_today(db, now, &tz)?;
+                let mut event = crate::domain::core::emit(
+                    db,
+                    TRIGGER_EVENT,
+                    now,
+                    json!({"trigger_id": trigger.id(), "trigger": trigger.name, "direct": true, "skipped": skipped}),
+                )?;
+                event.correlation_id = Some(key);
+                event.handled_at = Some(now);
+                event.update(db)?;
+                if !skipped {
+                    crate::runtime::outbox::prepare_event_message(db, &event.id, msg, now, to)?;
+                }
+                fired_today += 1;
+                fired += 1;
+                if matches!(&slot, Slot::Once(_)) {
+                    spent = true;
+                }
+                continue;
+            }
             let mut payload = json!({"trigger_id": trigger.id(), "trigger": trigger.name, "instruction": instruction});
             if *mid_workout {
                 payload["mid_workout"] = json!(true);
@@ -630,6 +694,11 @@ pub fn fire_due(db: &Connection, now: Ts) -> Result<usize> {
         }
     }
     Ok(fired)
+}
+
+/// Raises `extension.trigger` wakes without direct outbox delivery (used by unit tests).
+pub fn fire_due(db: &Connection, now: Ts) -> Result<usize> {
+    fire_due_with_outbox(db, None, now)
 }
 
 /// Records a request no tool could handle.
@@ -837,6 +906,8 @@ mod tests {
         let spec = |instruction: &str| Spec::Trigger {
             when: When::daily("07:00"),
             instruction: instruction.into(),
+            message: None,
+            skip_on_workout_day: false,
             mid_workout: false,
         };
         let first = save(&db, "weigh-in", spec("Ask for today's weight"), Author::Agent, now).unwrap();
@@ -876,6 +947,8 @@ mod tests {
         let after = Spec::Trigger {
             when: When::event(Repeat::WorkoutFinished, 0, None),
             instruction: "Ask how the shoulder felt".into(),
+            message: None,
+            skip_on_workout_day: false,
             mid_workout: false,
         };
         save(&db, "shoulder", after, Author::Agent, now).unwrap();
@@ -883,6 +956,8 @@ mod tests {
         let later = Spec::Trigger {
             when: When::event(Repeat::WorkoutFinished, 60, None),
             instruction: "Vitamins and creatine".into(),
+            message: None,
+            skip_on_workout_day: false,
             mid_workout: false,
         };
         save(&db, "vitamins", later, Author::Agent, now).unwrap();
@@ -900,7 +975,13 @@ mod tests {
         assert_eq!(wakes(&db)[1]["payload"]["trigger"], "vitamins");
         assert!(wakes(&db)[1]["payload"].get("mid_workout").is_none());
         // Opt-in mid_workout trigger tags both its prompt summary and fired event payload.
-        let water = Spec::Trigger { when: When::daily("11:00"), instruction: "Drink water".into(), mid_workout: true };
+        let water = Spec::Trigger {
+            when: When::daily("11:00"),
+            instruction: "Drink water".into(),
+            message: None,
+            skip_on_workout_day: false,
+            mid_workout: true,
+        };
         save(&db, "water", water, Author::Agent, now).unwrap();
         assert!(prompt(&db).unwrap().unwrap().contains("water: daily 11:00 (mid-workout): Drink water"));
         assert_eq!(fire_due(&db, at("2026-11-15T10:00:30Z")).unwrap(), 1);
@@ -908,8 +989,13 @@ mod tests {
         assert_eq!(water_wake["payload"]["mid_workout"], true);
 
         for i in 0..DAILY_FIRES {
-            let spec =
-                Spec::Trigger { when: When::daily("12:00"), instruction: format!("check {i}"), mid_workout: false };
+            let spec = Spec::Trigger {
+                when: When::daily("12:00"),
+                instruction: format!("check {i}"),
+                message: None,
+                skip_on_workout_day: false,
+                mid_workout: false,
+            };
             save(&db, &format!("t{i}"), spec, Author::Agent, now).unwrap();
         }
         assert_eq!(fire_due(&db, at("2026-11-15T11:00:00Z")).unwrap() as i64, DAILY_FIRES - 3);
@@ -925,6 +1011,8 @@ mod tests {
         let chalk = |date: &str| Spec::Trigger {
             when: When::once(date, "09:00"),
             instruction: "Remind them to buy chalk".into(),
+            message: None,
+            skip_on_workout_day: false,
             mid_workout: false,
         };
         assert_eq!(
@@ -953,6 +1041,8 @@ mod tests {
         let belt = |workout: &str| Spec::Trigger {
             when: When::event(Repeat::Session, -60, Some(workout)),
             instruction: "Remind them to bring the belt".into(),
+            message: None,
+            skip_on_workout_day: false,
             mid_workout: false,
         };
         assert_eq!(save(&db, "belt", belt("legs"), Author::Agent, now).unwrap_err().code(), "INVALID_EXTENSION");
@@ -980,6 +1070,8 @@ mod tests {
         let nudge = Spec::Trigger {
             when: When::event(Repeat::Session, 15, None),
             instruction: "If the workout hasn't started, nudge".into(),
+            message: None,
+            skip_on_workout_day: false,
             mid_workout: false,
         };
         save(&db, "late", nudge, Author::Agent, at("2026-11-16T12:00:00Z")).unwrap();
@@ -1045,10 +1137,44 @@ mod tests {
 
     #[test]
     fn trigger_times_must_be_local_clock_times() {
-        let bad = Spec::Trigger { when: When::daily("9am"), instruction: "x".into(), mid_workout: false };
+        let bad = Spec::Trigger {
+            when: When::daily("9am"),
+            instruction: "x".into(),
+            message: None,
+            skip_on_workout_day: false,
+            mid_workout: false,
+        };
         assert_eq!(
             save(&crate::db::test::db(), "x", bad, Author::Agent, Ts::now()).unwrap_err().code(),
             "INVALID_EXTENSION"
         );
+    }
+
+    #[test]
+    fn direct_message_triggers_send_via_outbox_with_zero_llm_wakes() {
+        let db = crate::db::test::db();
+        let now = at("2026-12-20T08:00:00Z");
+        let spec = Spec::Trigger {
+            when: When::daily("14:00"),
+            instruction: String::new(),
+            message: Some("**Vitamins and creatine** today, rest day.".into()),
+            skip_on_workout_day: true,
+            mid_workout: false,
+        };
+        save(&db, "vitamins", spec, Author::Agent, now).unwrap();
+        // Rest day: queues direct outbox delivery and leaves 0 unhandled LLM wake events.
+        assert_eq!(fire_due_with_outbox(&db, Some("42"), at("2026-12-20T13:00:30Z")).unwrap(), 1);
+        assert!(wakes(&db).is_empty(), "direct trigger must not wake the LLM");
+        let pending = crate::runtime::outbox::pending(&db, "42").unwrap();
+        assert_eq!(pending.len(), 1);
+
+        // Next day has a planned workout: skip_on_workout_day suppresses delivery silently.
+        let mut s = PlannedSession::new("2026-12-21".into(), Some("push".into()), false);
+        s.planned_start_at = at("2026-12-21T11:45:00Z");
+        s.planned_end_at = at("2026-12-21T12:45:00Z");
+        s.insert(&db).unwrap();
+        assert_eq!(fire_due_with_outbox(&db, Some("42"), at("2026-12-21T13:00:30Z")).unwrap(), 1);
+        assert!(wakes(&db).is_empty());
+        assert_eq!(crate::runtime::outbox::pending(&db, "42").unwrap().len(), 1, "no second delivery on workout day");
     }
 }

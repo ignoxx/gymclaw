@@ -169,8 +169,10 @@ impl Scheduler {
             Ok(data)
         });
         note(&mut first_error, "watch", watch.await);
-        // The agent's own triggers queue wake events; the agent worker picks them up within a minute.
-        let triggers = in_tx(&self.db_path, |db| crate::domain::extensions::fire_due(db, Ts::now()));
+        // The agent's own triggers queue direct reminders (0 LLM tokens) or scoped wake events.
+        let r = recipient.clone();
+        let triggers =
+            in_tx(&self.db_path, move |db| crate::domain::extensions::fire_due_with_outbox(db, Some(&r), Ts::now()));
         note(&mut first_error, "triggers", triggers.await);
         // Commits per step (plan, review event), so no outer transaction.
         note(&mut first_error, "weekly", blocking(&self.db_path, |db| weekly_if_due(db, Ts::now())).await);

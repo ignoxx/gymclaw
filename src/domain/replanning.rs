@@ -217,9 +217,11 @@ pub fn edit_session(
         )?
         .is_some();
         // A missed or skipped slot can still be rescheduled (owner is running late, or makes it up later).
+        // An unstarted past-end slot can always be marked SKIPPED or CANCELLED (mark_missed waits until midnight).
         let outcome = session.status == SessionStatus::Missed
             || (session.status == SessionStatus::Skipped && session.planned_start_at <= now);
-        if id.is_some() && (trained || (session.planned_end_at <= now && !outcome)) {
+        let closing = matches!(patch.status, Some(SessionStatus::Skipped | SessionStatus::Cancelled));
+        if id.is_some() && (trained || (session.planned_end_at <= now && !outcome && !closing)) {
             crate::bail!(
                 "SESSION_NOT_EDITABLE",
                 "Use workout tools for a running or historical workout; session edits are for upcoming slots"
@@ -250,7 +252,7 @@ pub fn edit_session(
             profile.preferred_workout_minutes
         };
         let end = patch.end.unwrap_or_else(|| start.mins(duration));
-        if end <= start || end <= now {
+        if end <= start || (!closing && end <= now) {
             crate::bail!("INVALID_SESSION_TIME", "End must follow start and be in the future");
         }
         if let Some(template) = &patch.template_id {
@@ -338,6 +340,28 @@ mod tests {
 
     use crate::db::test::db;
     use crate::domain::scheduling::draft_week;
+
+    /// 2026-12-20 & 2026-12-24: unstarted COMMITTED sessions stay open until midnight (`mark_missed`).
+    /// Tapping Skip or cancelling them after `planned_end_at` must succeed instead of returning `SESSION_NOT_EDITABLE`.
+    #[test]
+    fn past_end_unstarted_session_can_be_skipped_or_cancelled() {
+        let db = crate::db::test::with_short_template();
+        let mut s = PlannedSession::new("2026-12-14".into(), Some("short".into()), true);
+        s.status = SessionStatus::Committed;
+        s.planned_start_at = Ts::parse("2026-12-20T11:45:00Z", None).unwrap();
+        s.planned_end_at = Ts::parse("2026-12-20T12:45:00Z", None).unwrap();
+        s.insert(&db).unwrap();
+        let afternoon = Ts::parse("2026-12-20T15:58:00Z", None).unwrap();
+        edit_session(
+            &db,
+            Some(&s.id),
+            SessionPatch { status: Some(SessionStatus::Skipped), ..Default::default() },
+            afternoon,
+            "skip-past-end",
+        )
+        .unwrap();
+        assert_eq!(PlannedSession::get(&db, &s.id).unwrap().unwrap().status, SessionStatus::Skipped);
+    }
 
     /// 2026-10-12: "move today's workout to tomorrow, don't update the others". The owner's move skips a
     /// rest day; replanning must not cancel or move the other sessions to "repair" that.

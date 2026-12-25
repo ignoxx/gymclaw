@@ -227,9 +227,7 @@ pub async fn run_suite(model: Arc<dyn ChatModel>, chat_model: &str, filter: Opti
         };
 
         let start = Instant::now();
-        let outcome = agent
-            .turn(TurnInput { key: format!("eval-{}", case.name), images: vec![], background: case.background })
-            .await;
+        let outcome = agent.turn(TurnInput::new(format!("eval-{}", case.name), vec![], case.background)).await;
         let ms = start.elapsed().as_millis();
         let cost_usd = *tracker.cost_usd.lock().unwrap_or_else(|e| e.into_inner());
         let reply = outcome.reply.message.as_ref().map(|m| m.text.clone());

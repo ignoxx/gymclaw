@@ -266,8 +266,7 @@ async fn replay(db_path: PathBuf, key: &str, at: &str, model: String, provider: 
         log: TurnLog::default(),
         clock: Arc::new(move || now),
     };
-    let outcome =
-        agent.turn(TurnInput { key: format!("replay-{}", db::new_id()), images: vec![], background: false }).await;
+    let outcome = agent.turn(TurnInput::new(format!("replay-{}", db::new_id()), vec![], false)).await;
     Ok(
         json!({"failed": outcome.failed, "reply": outcome.reply.message.map(|m| m.text), "react": outcome.reply.react, "saved": outcome.actions}),
     )
