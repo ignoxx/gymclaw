@@ -71,7 +71,9 @@ pub fn disconnect(db: &Connection, now: Ts) -> Result<Value> {
 pub fn refresh(db: &Connection, now: Ts, force: bool, transport: &dyn Transport, strict: bool) -> Result<Value> {
     let quiet = |extra: Value| {
         let mut base = json!({"refreshed": false, "warnings": [], "events": [], "user_message_hint": null});
-        base.as_object_mut().unwrap().extend(extra.as_object().cloned().unwrap_or_default());
+        if let Some(map) = base.as_object_mut() {
+            map.extend(extra.as_object().cloned().unwrap_or_default());
+        }
         base
     };
     let Some(mut state) = PersonalCalendarState::get(db, 1)? else { return Ok(quiet(json!({}))) };

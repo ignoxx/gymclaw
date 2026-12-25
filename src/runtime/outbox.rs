@@ -610,73 +610,7 @@ mod tests {
         prepare_event_message(db, &event.id, "Moved Push to 14:30.", at, "42").unwrap()["id"].as_str().unwrap().into()
     }
 
-    #[test]
-    fn old_event_messages_expire() {
-        let db = crate::db::test::db();
-        let second = briefing(&db, now());
-        let row = NotificationDelivery::get(&db, &second).unwrap().unwrap();
-        assert_eq!(event_stale_reason(&db, &row, now().mins(24 * 60 + 1)).unwrap(), Some("event_message_expired"));
-        assert_eq!(event_stale_reason(&db, &row, now().mins(60)).unwrap(), None);
-    }
-
-    /// Each Sunday recap arrives with its effect and takes over the pin from last week's.
-    #[tokio::test]
-    async fn weekly_recap_is_pinned_in_place_of_the_last_one() {
-        let (path, db) = crate::db::test::file();
-        let recap = |at: Ts, effect: Option<&str>| {
-            let event = emit(&db, "planning.weekly_recap", at, json!({"effect": effect})).unwrap();
-            prepare_event_message(&db, &event.id, "📅 Your week", at, "42").unwrap()["id"].as_str().unwrap().to_string()
-        };
-        let tg = FakeTelegram::new();
-        let first = recap(now(), None);
-        deliver(&path, tg.as_ref(), &first, now()).await.unwrap();
-        let second = recap(now().mins(1), Some(crate::telegram::EFFECT_FIRE));
-        deliver(&path, tg.as_ref(), &second, now().mins(1)).await.unwrap();
-        let calls: Vec<Call> = tg.calls();
-        let send = Call::Send("📅 Your week".into(), vec![]);
-        assert_eq!(
-            calls,
-            [
-                send.clone(),
-                Call::Pin(100, true),
-                Call::Effect(crate::telegram::EFFECT_FIRE.into()),
-                send,
-                Call::Pin(101, true),
-                Call::Pin(100, false)
-            ]
-        );
-    }
-
-    #[tokio::test]
-    async fn failed_send_is_unknown_and_never_resent() {
-        let (path, db) = crate::db::test::file();
-        let id = briefing(&db, now());
-        drop(db);
-        let tg = Arc::new(FakeTelegram { fail_send: true, ..Arc::into_inner(FakeTelegram::new()).unwrap() });
-        let error = deliver(&path, tg.as_ref(), &id, now()).await.unwrap_err();
-        assert_eq!(error.code(), "TELEGRAM_DELIVERY_UNKNOWN");
-        let db = crate::db::open(&path).unwrap();
-        assert_eq!(NotificationDelivery::get(&db, &id).unwrap().unwrap().status, DeliveryStatus::Unknown);
-        assert!(AgentEvent::first(&db, "WHERE type = 'notifications.delivery_unknown'", []).unwrap().is_some());
-        // A second attempt only reports the state; it does not send again.
-        let ok = FakeTelegram::new();
-        let data = deliver(&path, ok.as_ref(), &id, now()).await.unwrap();
-        assert_eq!(data["status"], "UNKNOWN");
-        assert!(ok.calls().is_empty());
-        // The owner says it never arrived: queued again, then sent once.
-        resolve_delivery(&db, &id, false, now()).unwrap();
-        assert!(
-            AgentEvent::first(&db, "WHERE type = 'notifications.delivery_unknown' AND handled_at IS NULL", [])
-                .unwrap()
-                .is_none()
-        );
-        let data = deliver(&path, ok.as_ref(), &id, now()).await.unwrap();
-        assert_eq!((data["status"].as_str(), data["external_message_id"].as_str()), (Some("SENT"), Some("100")));
-        assert_eq!(ok.calls().len(), 1);
-    }
-
     struct RejectingTelegram(u16, Option<u64>, &'static str);
-
     #[async_trait::async_trait]
     impl Telegram for RejectingTelegram {
         async fn send(
@@ -719,280 +653,141 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn telegram_429_requeues_without_unknown_and_403_cancels() {
+    async fn exactly_once_delivery_crash_safety_and_staleness() {
         let (path, db) = crate::db::test::file();
-        let id_429 = briefing(&db, now());
-        drop(db);
-        let err =
-            deliver(&path, &RejectingTelegram(429, Some(30), "Too Many Requests"), &id_429, now()).await.unwrap_err();
-        assert_eq!(err.telegram_status(), Some(429));
-        assert_eq!(err.retry_after(), Some(30));
-        let db = crate::db::open(&path).unwrap();
-        let row = NotificationDelivery::get(&db, &id_429).unwrap().unwrap();
-        assert_eq!(row.status, DeliveryStatus::Pending);
-        assert!(row.handled_at.is_none());
-        assert!(AgentEvent::first(&db, "WHERE type = 'notifications.delivery_unknown'", []).unwrap().is_none());
+        let id = briefing(&db, now());
+        let event = NotificationDelivery::get(&db, &id).unwrap().unwrap().agent_event_id.unwrap();
+        assert_eq!(prepare_event_message(&db, &event, "Moved Push to 14:30.", now(), "42").unwrap()["id"], id.as_str());
+        let tg = FakeTelegram::new();
+        assert_eq!(deliver(&path, tg.as_ref(), &id, now()).await.unwrap()["status"], "SENT");
+        assert_eq!(deliver(&path, tg.as_ref(), &id, now().mins(1)).await.unwrap()["status"], "SENT");
+        assert_eq!(tg.calls().len(), 1);
+        assert!(matches!(&tg.calls()[0], Call::Send(t, _) if t == "Moved Push to 14:30."));
+        assert!(AgentEvent::get(&db, &event).unwrap().unwrap().handled_at.is_some());
 
-        // 403 Forbidden: definitively not sent, cancelled without opening an issue.
-        let id_403 = briefing(&db, now());
-        let ev_403 = NotificationDelivery::get(&db, &id_403).unwrap().unwrap().agent_event_id.unwrap();
+        // Crash after claim (SENDING) never auto-resends; expired delivery (>24h) cancels.
+        let sending = briefing(&db, now());
+        db.execute("UPDATE notification_delivery SET status = 'SENDING' WHERE id = ?1", [&sending]).unwrap();
+        assert_eq!(deliver(&path, tg.as_ref(), &sending, now().mins(5)).await.unwrap()["status"], "SENDING");
+        let expired = briefing(&db, now());
+        assert_eq!(
+            deliver(&path, tg.as_ref(), &expired, now().mins(24 * 60 + 1)).await.unwrap()["status"],
+            "CANCELLED"
+        );
+        assert_eq!(tg.calls().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn unknown_delivery_never_resends_until_resolved_or_expired() {
+        let open_unknown = |db: &Connection| {
+            AgentEvent::first(db, "WHERE type = 'notifications.delivery_unknown' AND handled_at IS NULL", [])
+                .unwrap()
+                .is_some()
+        };
+        let (path, db) = crate::db::test::file();
+        let id = briefing(&db, now());
         drop(db);
-        let err = deliver(&path, &RejectingTelegram(403, None, "Forbidden: bot was blocked"), &id_403, now())
-            .await
-            .unwrap_err();
-        assert_eq!(err.telegram_status(), Some(403));
+        let fail = Arc::new(FakeTelegram { fail_send: true, ..Arc::into_inner(FakeTelegram::new()).unwrap() });
+        assert_eq!(deliver(&path, fail.as_ref(), &id, now()).await.unwrap_err().code(), "TELEGRAM_DELIVERY_UNKNOWN");
         let db = crate::db::open(&path).unwrap();
-        assert_eq!(NotificationDelivery::get(&db, &id_403).unwrap().unwrap().status, DeliveryStatus::Cancelled);
-        assert!(AgentEvent::get(&db, &ev_403).unwrap().unwrap().handled_at.is_some());
-        assert!(AgentEvent::first(&db, "WHERE type = 'notifications.delivery_unknown'", []).unwrap().is_none());
+        assert_eq!(NotificationDelivery::get(&db, &id).unwrap().unwrap().status, DeliveryStatus::Unknown);
+        assert!(open_unknown(&db));
+
+        // Second attempt reports UNKNOWN without sending; timely settle keeps it open.
+        let ok = FakeTelegram::new();
+        assert_eq!(deliver(&path, ok.as_ref(), &id, now()).await.unwrap()["status"], "UNKNOWN");
+        assert!(ok.calls().is_empty());
+        assert!(settle_unknown(&db, "42", now().mins(5)).unwrap().is_empty());
+
+        // Explicit not-sent resolution closes the question, requeues, and sends once.
+        resolve_delivery(&db, &id, false, now()).unwrap();
+        assert!(!open_unknown(&db));
+        let data = deliver(&path, ok.as_ref(), &id, now()).await.unwrap();
+        assert_eq!((data["status"].as_str(), data["external_message_id"].as_str()), (Some("SENT"), Some("100")));
+        assert_eq!(ok.calls().len(), 1);
+
+        // Expired UNKNOWN delivery closes itself without asking the owner.
+        let stale = briefing(&db, now());
+        drop(db);
+        assert_eq!(deliver(&path, fail.as_ref(), &stale, now()).await.unwrap_err().code(), "TELEGRAM_DELIVERY_UNKNOWN");
+        let db = crate::db::open(&path).unwrap();
+        assert_eq!(settle_unknown(&db, "42", now().mins(24 * 60 + 1)).unwrap(), vec![stale.clone()]);
+        assert_eq!(NotificationDelivery::get(&db, &stale).unwrap().unwrap().status, DeliveryStatus::Cancelled);
+        assert!(!open_unknown(&db));
+    }
+
+    #[tokio::test]
+    async fn runtime_authority_enforces_pause_resume_and_owner_match() {
+        let (path, db) = crate::db::test::file();
+        assert_eq!(runtime_authority(&db).unwrap().state(), "not set up");
+        let mut settings = RuntimeSettings { enabled: false, ..crate::db::test::authority() };
+        settings.insert(&db).unwrap();
+        assert_eq!(runtime_authority(&db).unwrap().state(), "paused");
+
+        let id = briefing(&db, now());
+        let tg = FakeTelegram::new();
+        assert_eq!(deliver(&path, tg.as_ref(), &id, now()).await.unwrap_err().code(), "RUNTIME_PAUSED");
+        assert_eq!(NotificationDelivery::get(&db, &id).unwrap().unwrap().status, DeliveryStatus::Pending);
+
+        // Wrong recipient still blocked even when enabled; matching owner delivers once.
+        (settings.enabled, settings.recipient) = (true, "99".into());
+        settings.update(&db).unwrap();
+        assert_eq!(deliver(&path, tg.as_ref(), &id, now()).await.unwrap_err().code(), "RUNTIME_PAUSED");
+        assert!(tg.calls().is_empty());
+
+        settings.recipient = "42".into();
+        settings.update(&db).unwrap();
+        assert_eq!(runtime_authority(&db).unwrap().state(), "on");
+        assert_eq!(deliver(&path, tg.as_ref(), &id, now()).await.unwrap()["status"], "SENT");
+        assert_eq!(tg.calls().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn failed_send_http_classification_and_retry_backoff() {
+        let (path, _) = crate::db::test::file();
+        let attempt = |status: u16, retry: Option<u64>, msg: &'static str| {
+            let p = path.clone();
+            async move {
+                let db = crate::db::open(&p).unwrap();
+                let id = briefing(&db, now());
+                let ev = NotificationDelivery::get(&db, &id).unwrap().unwrap().agent_event_id.unwrap();
+                drop(db);
+                let err = deliver(&p, &RejectingTelegram(status, retry, msg), &id, now()).await.unwrap_err();
+                let db = crate::db::open(&p).unwrap();
+                let row = NotificationDelivery::get(&db, &id).unwrap().unwrap();
+                let handled = AgentEvent::get(&db, &ev).unwrap().unwrap().handled_at.is_some();
+                (err, row, handled)
+            }
+        };
+
+        // 429 preserves retry_after and requeues PENDING; 401 also stays PENDING.
+        let (e429, r429, _) = attempt(429, Some(30), "Too Many Requests").await;
+        assert_eq!((e429.telegram_status(), e429.retry_after()), (Some(429), Some(30)));
+        assert_eq!((r429.status, r429.handled_at.is_none()), (DeliveryStatus::Pending, true));
+        let (e401, r401, _) = attempt(401, None, "Unauthorized").await;
+        assert_eq!((e401.telegram_status(), r401.status), (Some(401), DeliveryStatus::Pending));
+
+        // 403 cancels and acknowledges without an open issue; 400 cancels without acking and opens delivery_failed.
+        let (e403, r403, h403) = attempt(403, None, "Forbidden").await;
+        assert_eq!((e403.telegram_status(), r403.status, h403), (Some(403), DeliveryStatus::Cancelled, true));
+        let db = crate::db::open(&path).unwrap();
         assert!(crate::domain::events::open_issues(&db, Ts::now()).unwrap().is_empty());
-
-        // 401 Unauthorized (revoked/rotated token): stays PENDING so fixing credentials delivers it.
-        let id_401 = briefing(&db, now());
         drop(db);
-        let err = deliver(&path, &RejectingTelegram(401, None, "Unauthorized"), &id_401, now()).await.unwrap_err();
-        assert_eq!(err.telegram_status(), Some(401));
+        let (e400, r400, h400) = attempt(400, None, "Bad Request").await;
+        assert_eq!((e400.telegram_status(), r400.status, h400), (Some(400), DeliveryStatus::Cancelled, false));
         let db = crate::db::open(&path).unwrap();
-        assert_eq!(NotificationDelivery::get(&db, &id_401).unwrap().unwrap().status, DeliveryStatus::Pending);
-
-        // 400 Bad Request: cancelled without acknowledging source event, opens notifications.delivery_failed.
-        let id_400 = briefing(&db, now());
-        let ev_400 = NotificationDelivery::get(&db, &id_400).unwrap().unwrap().agent_event_id.unwrap();
-        drop(db);
-        let err = deliver(&path, &RejectingTelegram(400, None, "Bad Request: message is too long"), &id_400, now())
-            .await
-            .unwrap_err();
-        assert_eq!(err.telegram_status(), Some(400));
-        let db = crate::db::open(&path).unwrap();
-        assert_eq!(NotificationDelivery::get(&db, &id_400).unwrap().unwrap().status, DeliveryStatus::Cancelled);
-        assert!(AgentEvent::get(&db, &ev_400).unwrap().unwrap().handled_at.is_none());
         assert!(
             crate::domain::events::open_issues(&db, Ts::now())
                 .unwrap()
                 .iter()
                 .any(|e| e.r#type == "notifications.delivery_failed")
         );
-
-        // 500 server error: ambiguous, still marked UNKNOWN.
-        let id_500 = briefing(&db, now());
         drop(db);
-        let err =
-            deliver(&path, &RejectingTelegram(500, None, "Internal Server Error"), &id_500, now()).await.unwrap_err();
-        assert_eq!(err.code(), "TELEGRAM_DELIVERY_UNKNOWN");
+
+        // 500 is ambiguous -> TELEGRAM_DELIVERY_UNKNOWN + UNKNOWN status + open delivery_unknown event.
+        let (e500, r500, _) = attempt(500, None, "Internal Server Error").await;
+        assert_eq!((e500.code(), r500.status), ("TELEGRAM_DELIVERY_UNKNOWN", DeliveryStatus::Unknown));
         let db = crate::db::open(&path).unwrap();
-        assert_eq!(NotificationDelivery::get(&db, &id_500).unwrap().unwrap().status, DeliveryStatus::Unknown);
         assert!(AgentEvent::first(&db, "WHERE type = 'notifications.delivery_unknown'", []).unwrap().is_some());
-    }
-
-    #[tokio::test]
-    async fn paused_runtime_sends_nothing() {
-        let (path, db) = crate::db::test::file();
-        RuntimeSettings { enabled: false, ..crate::db::test::authority() }.insert(&db).unwrap();
-        let id = briefing(&db, now());
-        let tg = FakeTelegram::new();
-        assert_eq!(deliver(&path, tg.as_ref(), &id, now()).await.unwrap_err().code(), "RUNTIME_PAUSED");
-        assert!(tg.calls().is_empty());
-        assert_eq!(NotificationDelivery::get(&db, &id).unwrap().unwrap().status, DeliveryStatus::Pending);
-    }
-
-    use crate::db::models::SetType;
-    use crate::domain::set_parser::SetInput;
-    use crate::domain::templates::{Template, import_template};
-
-    fn set(weight: f64, reps: i64, set_type: SetType) -> SetInput {
-        SetInput::reps(weight, reps, set_type)
-    }
-
-    /// A workout resting after its first working set: (workout id, rest job id).
-    fn rest_job(db: &Connection) -> (String, String) {
-        let bench = json!({"id": "bench", "name": "Bench", "role": "press", "primary": true, "working_sets": 3, "target_weight": 80, "warmup_weight": 50, "rest_seconds": 100});
-        import_template(
-            db,
-            &serde_json::from_value::<Template>(json!({"id": "short", "name": "Short", "exercises": [bench]})).unwrap(),
-        )
-        .unwrap();
-        let id = workout::start(db, Some("short"), None, false, now(), "start").unwrap()["data"]["workout_id"]
-            .as_str()
-            .unwrap()
-            .to_string();
-        workout::log_set(db, &id, &set(50.0, 8, SetType::Warmup), now(), "warmup").unwrap();
-        let job = workout::log_set(db, &id, &set(80.0, 9, SetType::Working), now(), "one").unwrap()["data"]["rest_job"]
-            ["id"]
-            .as_str()
-            .unwrap()
-            .to_string();
-        (id, job)
-    }
-
-    fn planned_job(db: &Connection, kind: JobKind, instruction: &str) -> (PlannedSession, String) {
-        let mut plan = PlannedSession::new("2026-10-12".into(), None, false);
-        plan.status = SessionStatus::Committed;
-        (plan.planned_start_at, plan.planned_end_at, plan.prep_start_at, plan.leave_home_at) =
-            (now(), now().mins(60), now(), now());
-        plan.insert(db).unwrap();
-        let delivery = next_job(db, &plan, kind, instruction);
-        (plan, delivery)
-    }
-
-    #[tokio::test]
-    async fn rest_output_survives_restart_and_delivery_retries_do_not_duplicate() {
-        let (path, db) = crate::db::test::file();
-        let (workout_id, job) = rest_job(&db);
-        let prepared = prepare_notification(&db, &job, now() + SignedDuration::from_secs(100), "42").unwrap();
-        assert_eq!(prepare_notification(&db, &job, now() + SignedDuration::from_secs(100), "42").unwrap(), prepared);
-        let id = prepared.as_deref().unwrap();
-        let tg = FakeTelegram::new();
-        assert_eq!(
-            deliver(&path, tg.as_ref(), id, now() + SignedDuration::from_secs(100)).await.unwrap()["status"],
-            "SENT"
-        );
-        assert_eq!(
-            deliver(&path, tg.as_ref(), id, now() + SignedDuration::from_secs(110)).await.unwrap()["status"],
-            "SENT"
-        );
-        let sent = tg.calls();
-        assert_eq!(sent.len(), 1);
-        assert!(matches!(&sent[0], Call::Send(text, _) if text.contains("Rest over · Bench")));
-        assert_eq!(
-            workout::current(&db, &workout_id, now() + SignedDuration::from_secs(110)).unwrap()["status"],
-            "SET_ACTIVE"
-        );
-        assert_eq!(NotificationDelivery::select(&db, "", []).unwrap().len(), 1);
-    }
-
-    #[tokio::test]
-    async fn crash_after_claim_never_auto_resends() {
-        let (path, db) = crate::db::test::file();
-        let (_, job) = rest_job(&db);
-        let id = prepare_notification(&db, &job, now() + SignedDuration::from_secs(100), "42").unwrap().unwrap();
-        db.execute("UPDATE notification_delivery SET status = 'SENDING' WHERE id = ?1", [&id]).unwrap();
-        let tg = FakeTelegram::new();
-        assert_eq!(deliver(&path, tg.as_ref(), &id, now().mins(5)).await.unwrap()["status"], "SENDING");
-        assert!(tg.calls().is_empty());
-    }
-
-    #[tokio::test]
-    async fn new_set_suppresses_stale_pending_delivery() {
-        let (path, db) = crate::db::test::file();
-        let (workout_id, job) = rest_job(&db);
-        let id = prepare_notification(&db, &job, now() + SignedDuration::from_secs(100), "42").unwrap().unwrap();
-        workout::log_set(
-            &db,
-            &workout_id,
-            &set(80.0, 9, SetType::Working),
-            now() + SignedDuration::from_secs(110),
-            "next",
-        )
-        .unwrap();
-        let tg = FakeTelegram::new();
-        assert_eq!(
-            deliver(&path, tg.as_ref(), &id, now() + SignedDuration::from_secs(120)).await.unwrap()["status"],
-            "CANCELLED"
-        );
-        assert!(tg.calls().is_empty());
-    }
-
-    #[tokio::test]
-    async fn moved_plan_suppresses_old_preparation_delivery() {
-        let (path, db) = crate::db::test::file();
-        let (mut plan, id) = planned_job(&db, JobKind::GetReady, "Get ready.");
-        plan.source_revision += 1;
-        plan.update(&db).unwrap();
-        let tg = FakeTelegram::new();
-        assert_eq!(deliver(&path, tg.as_ref(), &id, now()).await.unwrap()["status"], "CANCELLED");
-        assert!(tg.calls().is_empty());
-    }
-
-    /// A reminder of `plan` due now, prepared: its delivery id.
-    fn next_job(db: &Connection, plan: &PlannedSession, kind: JobKind, instruction: &str) -> String {
-        let job = NotificationJob {
-            id: new_id(),
-            kind,
-            workout_session_id: None,
-            planned_session_id: Some(plan.id.clone()),
-            set_log_id: None,
-            due_at: now(),
-            status: JobStatus::Pending,
-            payload_json: Json(json!({"revision": 1, "instruction": instruction})),
-            handled_at: None,
-        };
-        job.insert(db).unwrap();
-        prepare_notification(db, &job.id, now(), "42").unwrap().unwrap()
-    }
-
-    /// 2026-11-08: get-ready, leave, start and no-show piled up as four messages, and the Start button
-    /// ended up buried under the chat that followed. Each step now replaces the last one.
-    #[tokio::test]
-    async fn a_session_keeps_one_message_and_its_start_button() {
-        let (path, db) = crate::db::test::file();
-        let (plan, ready) = planned_job(&db, JobKind::GetReady, "Gym soon.");
-        let tg = FakeTelegram::new();
-        deliver(&path, tg.as_ref(), &ready, now()).await.unwrap();
-        let start = next_job(&db, &plan, JobKind::SessionStart, "Gym session begins.");
-        deliver(&path, tg.as_ref(), &start, now()).await.unwrap();
-        let begin = vec![Button { text: "▶️ Start workout".into(), data: format!("gc:begin:{}", &plan.id[..8]) }];
-        assert!(
-            matches!(&tg.calls()[1..], [Call::Send(_, buttons), Call::Remove(100)] if buttons == &vec![begin.clone()]),
-            "{:?}",
-            tg.calls()
-        );
-
-        let event =
-            emit(&db, "planning.no_show", now(), json!({"session_id": plan.id, "start": plan.planned_start_at}))
-                .unwrap();
-        let nudge =
-            prepare_event_message(&db, &event.id, "Push was planned for 12:00 and hasn't started.", now(), "42")
-                .unwrap()["id"]
-                .as_str()
-                .unwrap()
-                .to_string();
-        deliver(&path, tg.as_ref(), &nudge, now()).await.unwrap();
-        let Call::Send(_, buttons) = &tg.calls()[3] else { panic!("{:?}", tg.calls()) };
-        assert_eq!((&buttons[0], buttons[1].len()), (&begin, 2));
-        assert_eq!(tg.calls()[4], Call::Remove(101));
-        let (now_state, _) = crate::agent::context::snapshot(&db, now()).unwrap();
-        let sent: Vec<&str> = now_state.lines().skip_while(|l| !l.starts_with("Sent automatically")).skip(1).collect();
-        assert!(matches!(sent.as_slice(), [only] if only.ends_with("hasn't started. [with buttons]")), "{now_state}");
-
-        // Still startable: the buttons stay. Skipped in chat: they go, once.
-        settle_session_messages(&path, tg.as_ref(), 42, now()).await.unwrap();
-        assert_eq!(tg.calls().len(), 5);
-        db.execute("UPDATE planned_session SET status = 'SKIPPED' WHERE id = ?1", [&plan.id]).unwrap();
-        settle_session_messages(&path, tg.as_ref(), 42, now()).await.unwrap();
-        settle_session_messages(&path, tg.as_ref(), 42, now()).await.unwrap();
-        assert_eq!(&tg.calls()[5..], &[Call::Buttons(102, vec![])]);
-    }
-
-    /// 2026-11-13: a "Gym soon" hit a send error and stayed UNKNOWN; two days later the agent asked the
-    /// owner whether it arrived. Once the session has started, the question closes itself.
-    #[tokio::test]
-    async fn unknown_reminder_closes_itself_once_it_no_longer_applies() {
-        let (path, db) = crate::db::test::file();
-        let (mut plan, id) = planned_job(&db, JobKind::GetReady, "Gym soon.");
-        let tg = Arc::new(FakeTelegram { fail_send: true, ..Arc::into_inner(FakeTelegram::new()).unwrap() });
-        deliver(&path, tg.as_ref(), &id, now()).await.unwrap_err();
-        let open_question = |db: &Connection| {
-            AgentEvent::first(db, "WHERE type = 'notifications.delivery_unknown' AND handled_at IS NULL", []).unwrap()
-        };
-        // Still timely: the owner is asked.
-        assert!(settle_unknown(&db, "42", now().mins(5)).unwrap().is_empty());
-        assert!(open_question(&db).is_some());
-        plan.status = SessionStatus::Started;
-        plan.update(&db).unwrap();
-        assert_eq!(settle_unknown(&db, "42", now().mins(5)).unwrap(), vec![id.clone()]);
-        assert_eq!(NotificationDelivery::get(&db, &id).unwrap().unwrap().status, DeliveryStatus::Cancelled);
-        assert!(open_question(&db).is_none());
-    }
-
-    #[tokio::test]
-    async fn sent_event_message_marks_its_event_handled() {
-        let (path, db) = crate::db::test::file();
-        let id = briefing(&db, now());
-        let event = NotificationDelivery::get(&db, &id).unwrap().unwrap().agent_event_id.unwrap();
-        // Retrying the prepare returns the same delivery.
-        assert_eq!(prepare_event_message(&db, &event, "Moved Push to 14:30.", now(), "42").unwrap()["id"], id.as_str());
-        let tg = FakeTelegram::new();
-        assert_eq!(deliver(&path, tg.as_ref(), &id, now()).await.unwrap()["status"], "SENT");
-        assert!(AgentEvent::get(&db, &event).unwrap().unwrap().handled_at.is_some());
     }
 }

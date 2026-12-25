@@ -7,8 +7,8 @@ use serde_json::{Value, json};
 use super::{ChatModel, ModelReply, Usage};
 use crate::error::{Error, Result};
 
-/// Models reason even at "minimal", and a cut-off answer is worse than a slow one.
-pub const MAX_TOKENS: u32 = 16384;
+/// Cap output tokens so runaway reasoning loops fail fast instead of burning 13k+ tokens.
+pub const MAX_TOKENS: u32 = 4096;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
 
 pub struct OpenRouter {

@@ -79,17 +79,49 @@ pub fn log_past(
                     && s.workout_template_id.is_some()
                     && template_id.is_none_or(|t| s.workout_template_id.as_deref() == Some(t))
             });
-        let Some(chosen) =
-            template_id.map(String::from).or_else(|| planned.as_ref().and_then(|p| p.workout_template_id.clone()))
-        else {
-            crate::bail!("ARGUMENT_REQUIRED", "No planned workout on {day}; pass template_id");
-        };
+        let chosen =
+            template_id.map(String::from).or_else(|| planned.as_ref().and_then(|p| p.workout_template_id.clone()));
         if let Some(mut missed) = planned.clone().filter(|p| p.status == SessionStatus::Missed) {
             missed.status = SessionStatus::Committed;
             missed.update(db)?;
         }
         let step = SET_SPACING.min((now - at) / (sets.len() as i32 + 1));
-        start(db, Some(&chosen), planned.as_ref().map(|p| p.id.as_str()), false, at, &format!("{request_id}:start"))?;
+        if let Some(template) = chosen.as_deref() {
+            start(
+                db,
+                Some(template),
+                planned.as_ref().map(|p| p.id.as_str()),
+                false,
+                at,
+                &format!("{request_id}:start"),
+            )?;
+        } else {
+            // Ad-hoc/freestyle workout when no template is specified or planned that day.
+            if active_workout(db)?.is_some() {
+                crate::bail!("WORKOUT_ALREADY_ACTIVE", "Finish existing workout before logging another");
+            }
+            crate::db::models::WorkoutSession {
+                id: crate::db::new_id(),
+                planned_session_id: None,
+                template_id: None,
+                template_snapshot: crate::db::Json(json!({
+                    "id": "freestyle",
+                    "name": "Freestyle",
+                    "exercises": [],
+                })),
+                last_action_at: Some(at),
+                started_at: Some(at),
+                started_by_button: false,
+                completed_at: None,
+                status: crate::db::models::WorkoutStatus::ExerciseActive,
+                initial_eta: None,
+                final_eta: None,
+                actual_duration_seconds: None,
+                crowd_feedback: None,
+                waited_for_equipment_count: 0,
+            }
+            .insert(db)?;
+        }
         let workout = active_workout(db)?.ok_or_else(|| Error::domain("NO_ACTIVE_WORKOUT", "Workout did not start"))?;
         let mut when = at;
         for (index, item) in sets.iter().enumerate() {
@@ -160,5 +192,10 @@ mod tests {
         assert_eq!(SetLog::select(&db, "", []).unwrap().len(), 4);
         assert!(NotificationJob::first(&db, "WHERE status = 'PENDING'", []).unwrap().is_none());
         assert!(get_template(&db, "upper").unwrap().exercises.iter().any(|e| e.id == "pec-deck"));
+
+        // Ad-hoc/freestyle workout without any template_id or planned session still logs cleanly.
+        let freestyle = log_past(&db, &[set("pull-up", 10, 0.0)], at(3600), None, at(86400), "tg-free").unwrap();
+        assert_eq!(freestyle["data"]["sets"], 1);
+        assert!(freestyle["data"]["template_id"].is_null());
     }
 }

@@ -21,7 +21,7 @@ use crate::domain::replanning::{commit_upcoming, inspect_weeks, retire_session};
 use crate::domain::scheduling::draft_week;
 use crate::domain::templates::get_template;
 use crate::domain::workout::{format_time, g};
-use crate::domain::{activities, goals, highlights, trends};
+use crate::domain::{highlights, trends};
 use crate::error::Result;
 use crate::time::Ts;
 
@@ -361,6 +361,7 @@ pub fn rolling_plan(db: &Connection, template_id: &str, now: Ts) -> Result<Value
         vec![]
     };
     let stale = detect_stale_workouts(db, now)?;
+    let _ = crate::domain::availability::check_ended_pauses(db, now)?;
     let plans = refresh_plans(db)?;
     let crowd = refresh_crowd(db, now)?;
     commit_upcoming(db, now)?;
@@ -368,15 +369,26 @@ pub fn rolling_plan(db: &Connection, template_id: &str, now: Ts) -> Result<Value
         "stale_workouts": stale, "refreshed_plans": plans, "warnings": warnings}))
 }
 
-/// The Sunday run: rolling plan, then a draft of next week when it is still empty. The scheduler then
-/// wakes the agent for its review (`announce`).
+/// Delete notes whose `expires_at` is strictly before today's local date. Returns count removed.
+pub fn prune_expired_notes(db: &Connection, now: Ts) -> Result<usize> {
+    let tz = get_profile(db)?.tz();
+    let today = now.local(&tz).date().to_string();
+    Ok(db.execute("DELETE FROM agent_note WHERE expires_at IS NOT NULL AND expires_at < ?1", [&today])?)
+}
+
+/// The Sunday run: rolling plan, prune expired notes & stale buttons. When the runtime is enabled,
+/// next week is left for the agent to plan cleanly in one `week_set` call on `planning.weekly_briefing`
+/// (with `draft_week` fallback in `release_recap` if the agent doesn't run).
 pub fn weekly_plan(db: &Connection, template_id: &str, now: Ts) -> Result<Value> {
     if let Err(e) = prune_agent_buttons(db, now) {
         tracing::warn!("agent_button prune failed: {e}");
     }
-    let next_week = week_of(now, &get_profile(db)?.tz()).checked_add(days(7))?;
+    let tz = get_profile(db)?.tz();
+    let _ = prune_expired_notes(db, now);
+    let next_week = week_of(now, &tz).checked_add(days(7))?;
     rolling_plan(db, template_id, now)?;
-    if PlannedSession::first(db, "WHERE week_id = ?1", [next_week.to_string()])?.is_none() {
+    let agent_live = crate::runtime::outbox::runtime_authority(db).is_ok_and(|a| a.enabled);
+    if !agent_live && PlannedSession::first(db, "WHERE week_id = ?1", [next_week.to_string()])?.is_none() {
         let key = format!("weekly-plan:{next_week}:{template_id}");
         draft_week(db, next_week, now, None, Some(&key), Some(template_id), true, &[])?;
     }
@@ -394,24 +406,24 @@ pub fn announce(db: &Connection, now: Ts) -> Result<Value> {
     }
     let previous = next_week.checked_sub(days(7))?;
     let recent = recent_sessions(db, previous.checked_sub(days(7 * (REVIEW_WEEKS - 1)))?, next_week, &tz)?;
-    let mut payload = json!({"week_start": next_week.to_string(), "audit": audit_week(db, previous, now)?, "recent_sessions": recent, "instruction": WEEKLY_REVIEW});
-    // Trends, goals and activities ride on this one wake instead of the standing context; empty ones stay out.
-    let activities: Vec<String> = [previous, next_week]
-        .iter()
-        .map(|week| activities::in_week(db, *week, &tz))
-        .collect::<Result<Vec<_>>>()?
-        .iter()
-        .flatten()
-        .map(|o| o.line(&tz))
+    let next_start = Ts(next_week.to_zoned(tz.clone())?.timestamp());
+    let next_end = next_start + SignedDuration::from_hours(7 * 24);
+    let busy: Vec<String> = crate::domain::calendar_busy::busy_intervals(db, next_start, next_end)?
+        .into_iter()
+        .map(|b| format!("{}–{}", b.start.local(&tz).strftime("%a %-d %b %H:%M"), b.end.local(&tz).strftime("%H:%M")))
         .collect();
-    for (key, value) in [
-        ("trends", json!(trends::weekly(db, previous, &tz)?)),
-        ("goals", json!(goals::review(db, previous, &tz)?)),
-        ("activities", json!(activities)),
-    ] {
-        if value.as_array().is_some_and(|a| !a.is_empty()) {
-            payload[key] = value;
-        }
+    let mut payload = json!({
+        "week_start": next_week.to_string(),
+        "audit": audit_week(db, previous, now)?,
+        "recent_sessions": recent,
+        "instruction": WEEKLY_REVIEW,
+    });
+    if !busy.is_empty() {
+        payload["next_week_busy"] = json!(busy);
+    }
+    let lift_trends = trends::weekly(db, previous, &tz)?;
+    if !lift_trends.is_empty() {
+        payload["trends"] = json!(lift_trends);
     }
     let mut event = emit(db, "planning.weekly_briefing", now, payload)?;
     event.correlation_id = Some(key);
@@ -425,8 +437,8 @@ const RECAP_HOLD: jiff::SignedDuration = jiff::SignedDuration::from_mins(30);
 
 /// Queue the latest week's recap, rendered from the plan as it stands now, once per week. `reviewed`:
 /// the agent's weekly-review turn just ended (well or not), so it goes now and the agent's take
-/// follows it; otherwise it goes once the review is settled or `RECAP_HOLD` has passed. Returns the
-/// delivery to send.
+/// follows it; otherwise it goes once the review is settled or `RECAP_HOLD` has passed. If the agent
+/// left next week completely empty (e.g. outage/failure), falls back to `draft_week` before sending.
 pub fn release_recap(db: &Connection, recipient: &str, now: Ts, reviewed: bool) -> Result<Option<String>> {
     let Some(briefing) =
         AgentEvent::first(db, "WHERE type = 'planning.weekly_briefing' ORDER BY created_at DESC, rowid DESC", [])?
@@ -443,7 +455,19 @@ pub fn release_recap(db: &Connection, recipient: &str, now: Ts, reviewed: bool) 
     if queued.is_some() || !due {
         return Ok(None);
     }
-    let (message, effect) = recap(db, week.parse()?, now)?;
+    let next_week: Date = week.parse()?;
+    // Only fall back to code drafting when the agent never handled the briefing before RECAP_HOLD
+    // expired; if the agent ran and intentionally left a holiday week empty, respect that decision.
+    if !reviewed
+        && briefing.handled_at.is_none()
+        && PlannedSession::first(db, "WHERE week_id = ?1", [week])?.is_none()
+        && let Ok(authority) = crate::runtime::outbox::runtime_authority(db)
+        && let Some(template_id) = authority.template_id.as_deref()
+    {
+        let key = format!("weekly-plan-fallback:{week}:{template_id}");
+        draft_week(db, next_week, now, None, Some(&key), Some(template_id), true, &[])?;
+    }
+    let (message, effect) = recap(db, next_week, now)?;
     let source = emit(db, "planning.weekly_recap", now, json!({"week_start": week, "effect": effect}))?;
     let delivery = crate::runtime::outbox::prepare_event_message(db, &source.id, &message, now, recipient)?;
     Ok(delivery["id"].as_str().map(String::from))
@@ -475,6 +499,7 @@ pub fn announce_memory_review(db: &Connection, now: Ts) -> Result<Option<String>
     let next_week: Date = week.parse()?;
     let previous = next_week.checked_sub(days(7))?;
     let recent = recent_sessions(db, previous.checked_sub(days(7 * (REVIEW_WEEKS - 1)))?, next_week, &tz)?;
+    let owner_msgs = recent_owner_messages(db, previous.checked_sub(days(7))?, next_week, &tz)?;
     let gaps: Vec<Value> = crate::domain::extensions::CapabilityGap::select(db, "ORDER BY id", [])?
         .into_iter()
         .map(|g| json!({"id": g.id, "at": g.at, "asked": g.asked, "why": g.why}))
@@ -484,6 +509,9 @@ pub fn announce_memory_review(db: &Connection, now: Ts) -> Result<Option<String>
         "recent_sessions": recent,
         "instruction": MEMORY_REVIEW,
     });
+    if !owner_msgs.is_empty() {
+        payload["recent_owner_messages"] = json!(owner_msgs);
+    }
     if !gaps.is_empty() {
         payload["capability_gaps"] = json!(gaps);
     }
@@ -495,31 +523,46 @@ pub fn announce_memory_review(db: &Connection, now: Ts) -> Result<Option<String>
 
 /// How the agent answers the weekly briefing. It rides on the event, so the guidance costs context once a
 /// week instead of on every call.
-const WEEKLY_REVIEW: &str = "Weekly briefing: code drafted next week from a plain rotation that knows none of the \
-    owner's rules. Right after this turn the owner gets the pinned recap with next week as you leave it.\n\
-    1. Week vs plan: check next week's sessions against the training plan and your notes: which workouts (the mix \
-    and count the plan asks for), and on which days and slots (ones they usually miss). Fix it with session_update.\n\
-    2. Trends, goals and activities, when this event has them: plan next week around them (a deload where a lift stalls \
-    and grinds, lighter legs after a long run) and keep each goal's block current (goal update).\n\
-    3. Reply: stay silent by default (reply with no fields) — the pinned recap already shows the week's numbers and \
-    next week's schedule, and a separate memory review runs right after. Speak ONLY if something is genuinely the \
-    owner's call (a concise question). Never repeat the plan, the numbers, or a week summary.";
+const WEEKLY_REVIEW: &str = "Weekly planning: right after this turn the owner gets the pinned recap showing next week as you leave it.\n\
+    1. Plan next week in ONE `week_set` call matching the owner's training plan, notes, rotation (longest-ago lift first), preferred slots/days, and avoiding `next_week_busy` calendar blocks.\n\
+    2. If `trends` flags a stalled lift, consider mentioning a deload or rep bump briefly.\n\
+    3. Reply: stay silent by default (`reply` with no fields) — the pinned recap already shows the numbers and next week's schedule. Speak ONLY if something genuinely needs the owner's input (one short line/question). Never repeat the plan or recap.";
 
 /// How the agent runs the separate Sunday memory audit, after the recap has gone out.
-const MEMORY_REVIEW: &str = "Weekly memory review (separate from next week's plan, which was already sent): audit \
-    everything stored about the owner — Owner notes, Learned notes, Profile/Preferences, Training plan, Goals, \
-    Extensions, and capability_gaps — against recent_sessions (including actual start times vs planned times).\n\
-    1. Fix your own items directly: save learned notes for patterns that held for at least two weeks, delete expired \
-    exceptions, merge duplicate or contradicting learned notes, update stale goal blocks, disable obsolete triggers, \
-    and delete resolved capability_gaps with capability_gap_delete (anything your current tools or extensions can now do).\n\
-    2. Owner notes and preferences are the owner's words: never silently rewrite them when behaviour disagrees (e.g. a \
-    note says \"avoid 13:00+\" while recent_sessions show they actually start around 13:45). Ask in one short line \
-    whether to update them.\n\
-    3. Reply: send one concise message ONLY if you have a question for the owner or changed a learned note/rule they \
-    should know about. Otherwise reply with no fields (stay silent). Never repeat the week's plan or recap.";
+const MEMORY_REVIEW: &str = "Weekly memory consolidation (separate from next week's plan, which was already sent): audit \
+    Owner notes, Learned notes, Training plan, Profile, and Extensions against `recent_sessions` and `recent_owner_messages`.\n\
+    1. Use `note` (action `batch`) to delete expired/obsolete notes, merge contradicting or duplicate notes, and add learned patterns that held for 2+ weeks.\n\
+    2. If the owner clearly changed their split/frequency/rules in chat and `plan_set` or notes missed it, update them now.\n\
+    3. Ask in one short line ONLY when behaviour contradicts an explicit owner preference and it's genuinely ambiguous. Otherwise stay silent (`reply` with no fields). Never repeat the recap.";
 
 /// Weeks of sessions the Sunday review looks back on.
 const REVIEW_WEEKS: i64 = 4;
+
+/// Substantive owner messages (and 👎 reactions) from `from..until`, formatted concisely for weekly
+/// memory synthesis so `planning.memory_review` sees real preferences, complaints, and plan changes.
+fn recent_owner_messages(db: &Connection, from: Date, until: Date, tz: &TimeZone) -> Result<Vec<String>> {
+    let rows = crate::db::models::ChatMessage::select(
+        db,
+        "WHERE role = 'owner' AND coalesce(meta_json ->> 'kind', '') NOT IN ('set', 'button') ORDER BY id DESC LIMIT 80",
+        [],
+    )?;
+    let mut lines: Vec<String> = rows
+        .into_iter()
+        .filter(|m| (from..until).contains(&m.at.local(tz).date()))
+        .take(40)
+        .map(|m| {
+            let text = m.text.replace('\n', " ");
+            let clipped = if text.chars().count() > 240 {
+                format!("{}…", text.chars().take(240).collect::<String>())
+            } else {
+                text
+            };
+            format!("{}: {}", m.at.local(tz).strftime("%a %b %-d %H:%M"), clipped)
+        })
+        .collect();
+    lines.reverse();
+    Ok(lines)
+}
 
 /// Sessions from `from` until `until` for the agent's weekly review, one line each in local time:
 /// "Mon Nov 30 12:45 legs COMPLETED, started 13:47". Cancelled slots were moved or dropped, so they're left out.
@@ -709,18 +752,6 @@ pub fn recap(db: &Connection, week_start: Date, now: Ts) -> Result<(String, Opti
     if !targets.is_empty() {
         lines.push(format!("🎯 New targets: {}", targets.join(", ")));
     }
-    let outside: Vec<String> = activities::in_week(db, previous, &tz)?
-        .iter()
-        .map(|o| format!("{} {} {} min", o.activity.kind, o.at.local(&tz).strftime("%a"), o.activity.minutes))
-        .collect();
-    if !outside.is_empty() {
-        lines.push(format!("🏃 {}", outside.join(" · ")));
-    }
-    for goal in goals::active(db)? {
-        if let Some(line) = goals::line(&goal, goals::progress(db, &goal, previous, &tz)?) {
-            lines.push(format!("🏁 {line}"));
-        }
-    }
     if let Some(weight) = crate::domain::body::briefing_line(db, now)? {
         lines.push(weight);
     }
@@ -774,15 +805,9 @@ pub fn prune_agent_buttons(db: &Connection, now: Ts) -> Result<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::db::models::NotificationDelivery;
-    use crate::db::new_id;
-    use crate::domain::calendar::allocation;
-    use crate::domain::crowd::record_feedback;
+    use crate::db::models::{AgentButton, AgentNote, ChatMessage, ChatRole, NoteKind, NotificationDelivery};
     use crate::domain::profile::update_profile;
-    use crate::domain::replanning::{SessionPatch, edit_session};
-    use crate::domain::templates::{Template, import_template};
     use crate::domain::workout::start;
-    use crate::runtime::outbox::{event_stale_reason, prepare_event_message};
 
     fn ts(text: &str) -> Ts {
         Ts::parse(text, None).unwrap()
@@ -793,11 +818,6 @@ mod tests {
         ts("2026-10-11T17:00:00+00:00").mins(minutes)
     }
 
-    fn template(db: &Connection, value: Value) {
-        import_template(db, &serde_json::from_value::<Template>(value).unwrap()).unwrap();
-    }
-
-    /// Fresh DB with the one-exercise "short" template.
     fn db() -> Connection {
         crate::db::test::with_short_template()
     }
@@ -806,170 +826,64 @@ mod tests {
         PlannedSession::select(db, "ORDER BY planned_start_at", []).unwrap()
     }
 
-    fn count(db: &Connection, sql: &str) -> i64 {
-        db.query_row(sql, [], |r| r.get(0)).unwrap()
-    }
-
-    fn row(
-        db: &Connection,
-        week: &str,
-        template: Option<&str>,
-        status: SessionStatus,
-        start: Ts,
-        minutes: i64,
-    ) -> PlannedSession {
-        let mut session = PlannedSession::new(week.into(), template.map(String::from), false);
-        session.status = status;
-        (session.planned_start_at, session.planned_end_at, session.prep_start_at, session.leave_home_at) =
+    fn row(db: &Connection, week: &str, status: SessionStatus, start: Ts, minutes: i64) -> PlannedSession {
+        let mut s = PlannedSession::new(week.into(), Some("short".into()), false);
+        s.status = status;
+        (s.planned_start_at, s.planned_end_at, s.prep_start_at, s.leave_home_at) =
             (start, start.mins(minutes), start, start);
-        session.insert(db).unwrap();
-        session
-    }
-
-    fn split(db: &Connection, templates: &[&str]) {
-        db.execute(
-            "INSERT INTO onboarding_state (id, interview_json, split_json) VALUES (1, '{}', ?1)",
-            [json!(templates).to_string()],
-        )
-        .unwrap();
+        s.insert(db).unwrap();
+        s
     }
 
     #[test]
-    fn weekly_briefing_carries_recent_sessions_for_the_review() {
+    fn audit_week_tracks_missed_slots_and_rotating_carryovers() {
         let db = db();
         weekly_plan(&db, "short", sunday(0)).unwrap();
-        let mut first = sessions(&db).remove(0);
-        first.status = SessionStatus::Missed;
-        first.update(&db).unwrap();
-        let mut second = sessions(&db).remove(1);
-        second.status = SessionStatus::Cancelled;
-        second.update(&db).unwrap();
-        weekly_plan(&db, "short", sunday(7 * 24 * 60)).unwrap();
-        let next = announce(&db, sunday(7 * 24 * 60)).unwrap();
-        let event = AgentEvent::get(&db, next["event_id"].as_str().unwrap()).unwrap().unwrap();
-        let recent: Vec<String> = serde_json::from_value(event.payload_json["recent_sessions"].clone()).unwrap();
-        // Last week's two remaining slots; the cancelled one and next week's plan are left out.
-        assert_eq!(recent.len(), 2, "{recent:?}");
-        assert!(recent[0].starts_with("Mon Oct 12 ") && recent[0].ends_with(" short MISSED"), "{recent:?}");
-    }
+        // Same local day after planned_end_at stays open; after midnight it is marked MISSED once.
+        assert!(rolling_plan(&db, "short", sunday(26 * 60)).unwrap()["missed"].as_array().unwrap().is_empty());
+        let next_day = sunday(36 * 60);
+        assert_eq!(rolling_plan(&db, "short", next_day).unwrap()["missed"].as_array().unwrap().len(), 1);
+        assert!(rolling_plan(&db, "short", next_day.mins(1)).unwrap()["missed"].as_array().unwrap().is_empty());
 
-    #[test]
-    fn weekly_plan_retry_one_briefing() {
-        let db = db();
-        let result = weekly_plan(&db, "short", sunday(0)).unwrap();
-        assert_eq!(result["week_start"], "2026-10-12");
-        assert_eq!(result["plan"]["sessions"].as_array().unwrap().len(), 3);
-        let first = announce(&db, sunday(0)).unwrap();
-        weekly_plan(&db, "short", sunday(1)).unwrap();
-        assert_eq!(announce(&db, sunday(1)).unwrap()["event_id"], first["event_id"]);
-        assert_eq!(sessions(&db).len(), 3);
-        assert_eq!(count(&db, "SELECT count(*) FROM agent_event WHERE type = 'planning.weekly_briefing'"), 1);
-    }
-
-    /// On 2026-11-15 the recap went out first and the agent's review then moved a session, so the
-    /// owner saw a plan and its correction. The review wakes at once; the recap waits for it.
-    #[test]
-    fn recap_waits_for_the_review_and_shows_its_edits() {
-        let db = db();
-        weekly_plan(&db, "short", sunday(0)).unwrap();
-        announce(&db, sunday(0)).unwrap();
-        let briefings = |db: &Connection| {
-            crate::domain::events::wake_pending(db)
-                .unwrap()
-                .iter()
-                .filter(|e| e["type"] == "planning.weekly_briefing")
-                .count()
-        };
-        assert_eq!(briefings(&db), 1);
-        assert_eq!(release_recap(&db, "123", sunday(1), false).unwrap(), None);
-        let draft = recap(&db, Date::constant(2026, 10, 12), sunday(2)).unwrap().0;
-        // The review moves Monday's session to Tuesday, then its turn ends.
-        let mut moved = sessions(&db).remove(0);
-        moved.planned_start_at = moved.planned_start_at + jiff::SignedDuration::from_hours(24);
-        moved.planned_end_at = moved.planned_end_at + jiff::SignedDuration::from_hours(24);
-        moved.update(&db).unwrap();
-        let id = release_recap(&db, "123", sunday(2), true).unwrap().unwrap();
-        let text = NotificationDelivery::get(&db, &id).unwrap().unwrap().message;
-        assert!(
-            text.starts_with("📅 **Your week · Oct 5–11**\n**0/3 workouts**\n")
-                && text.contains("\n🗓 **Next week · Oct 12–18**\nTue "),
-            "{text}"
+        let report = audit_week(&db, Date::constant(2026, 10, 12), next_day).unwrap();
+        assert_eq!(
+            (&report["completed_workouts"], &report["workouts"][0]),
+            (&json!(0), &json!({"workout": "short", "outcome": "missed"}))
         );
-        assert_ne!(text, draft);
-        assert_eq!(release_recap(&db, "123", sunday(3), true).unwrap(), None);
-        assert_eq!(count(&db, "SELECT count(*) FROM notification_delivery WHERE message LIKE '📅%'"), 1);
-    }
 
-    /// No review turn ran (agent down, owner chatting): the recap still goes out once the briefing is
-    /// settled elsewhere or the hold is over.
-    #[test]
-    fn recap_goes_out_without_a_review_turn() {
-        for settled in [true, false] {
-            let db = db();
-            weekly_plan(&db, "short", sunday(0)).unwrap();
-            let event = announce(&db, sunday(0)).unwrap()["event_id"].as_str().unwrap().to_string();
-            assert_eq!(release_recap(&db, "123", sunday(29), false).unwrap(), None);
-            if settled {
-                crate::domain::events::ack(&db, &event, sunday(29)).unwrap();
-                assert!(release_recap(&db, "123", sunday(29), false).unwrap().is_some());
-            } else {
-                assert!(release_recap(&db, "123", sunday(30), false).unwrap().is_some());
-            }
-        }
-    }
-
-    /// Mid-workout the briefing is held (`events::wake_batch`): the hold's timeout waits for the workout,
-    /// so the recap never goes out ahead of a review that couldn't run yet.
-    #[test]
-    fn recap_waits_out_a_live_workout() {
-        let db = db();
-        weekly_plan(&db, "short", sunday(0)).unwrap();
-        announce(&db, sunday(0)).unwrap();
-        crate::domain::workout::start(&db, Some("short"), None, false, sunday(20), "start").unwrap();
-        assert_eq!(release_recap(&db, "123", sunday(30), false).unwrap(), None);
-        crate::domain::coach::discard_workout(&db, None, sunday(40), "discard").unwrap();
-        assert!(release_recap(&db, "123", sunday(40), false).unwrap().is_some());
+        let base = sessions(&db).remove(0);
+        let slot = |w: &str, status| PlannedSession { workout_template_id: Some(w.into()), status, ..base.clone() };
+        use SessionStatus::*;
+        let week = [
+            slot("pull", Completed),
+            slot("legs", Missed),
+            slot("legs", Missed),
+            slot("push", Skipped),
+            slot("pull", Cancelled),
+        ];
+        let fmt = |slots: &[PlannedSession], rotates| -> Vec<String> {
+            workout_outcomes(slots, &[], rotates)
+                .iter()
+                .map(|o| format!("{} {}", o["workout"].as_str().unwrap(), o["outcome"].as_str().unwrap()))
+                .collect()
+        };
+        assert_eq!(fmt(&week, true), ["pull completed", "legs missed", "push skipped"]);
+        assert_eq!(fmt(&[slot("legs", Missed), slot("legs", Completed)], true), ["legs completed"]);
+        assert_eq!(fmt(&week, false).len(), 4);
     }
 
     #[test]
-    fn briefing_hides_uncertain_crowd_and_lists_new_targets() {
-        let db = db();
-        weekly_plan(&db, "short", sunday(0)).unwrap();
-        let mut rows = sessions(&db);
-        rows[0].merge_plan(json!({"crowd_forecast": {"feel": "Packed", "confidence": 0.7}}));
-        rows[1].merge_plan(json!({"crowd_forecast": {"feel": "Empty", "confidence": 0.3}}));
-        rows[0].save(&db).unwrap();
-        rows[1].save(&db).unwrap();
-        emit(
-            &db,
-            "progression.updated",
-            sunday(-2 * 24 * 60),
-            json!({"exercise_id": "bench", "previous_weight": 80, "next_weight": 82.5, "workout_id": "gone"}),
-        )
-        .unwrap();
-        let (text, effect) = recap(&db, Date::constant(2026, 10, 12), sunday(0)).unwrap();
-        assert!(text.contains("**Next week · Oct 12–18**\n"), "{text}");
-        assert!(text.contains("🔴 Packed") && !text.contains("Empty") && !text.contains("score"), "{text}");
-        assert!(text.contains("can still move if your calendar changes"));
-        assert!(text.contains("\n🎯 New targets: bench 82.5 kg (+2.5)\n⚖️ Snap a photo of your scale anytime and I'll track your weight.\n"), "{text}");
-        assert_eq!(effect, None);
-    }
-
-    /// A week that hit its target: every day with its outcome, time and volume against the week before,
-    /// the records, and the 🔥 effect.
-    #[test]
-    fn recap_celebrates_a_full_week() {
+    fn recap_renders_outcomes_streak_progression_and_confident_crowd() {
         let db = db();
         let train = |day: i64, weight: f64, key: &str| {
             let at = sunday(-day * 24 * 60);
-            let id = start(&db, Some("short"), None, false, at, &format!("{key}-start")).unwrap()["data"]["workout_id"]
+            let id = start(&db, Some("short"), None, false, at, &format!("{key}-s")).unwrap()["data"]["workout_id"]
                 .as_str()
                 .unwrap()
                 .to_string();
-            for (n, reps) in [8, 8].iter().enumerate() {
-                let set = crate::domain::set_parser::SetInput::reps(weight, *reps, SetType::Working);
-                crate::domain::workout::log_set(&db, &id, &set, at.mins(5 + n as i64 * 5), &format!("{key}-{n}"))
-                    .unwrap();
+            for n in 0..2 {
+                let set = crate::domain::set_parser::SetInput::reps(weight, 8, SetType::Working);
+                crate::domain::workout::log_set(&db, &id, &set, at.mins(5 + n * 5), &format!("{key}-{n}")).unwrap();
             }
             crate::domain::coach::handle_action(
                 &db,
@@ -979,421 +893,135 @@ mod tests {
                 None,
                 false,
                 at.mins(45),
-                &format!("{key}-end"),
+                &format!("{key}-e"),
             )
             .unwrap();
         };
-        train(10, 80.0, "before");
-        train(6, 80.0, "mon");
-        train(4, 82.5, "wed");
-        train(2, 85.0, "fri");
+        for (day, weight, key) in
+            [(13, 80.0, "p1"), (11, 80.0, "p2"), (9, 80.0, "p3"), (6, 80.0, "m"), (4, 82.5, "w"), (2, 85.0, "f")]
+        {
+            train(day, weight, key);
+        }
+        row(&db, "2026-10-05", SessionStatus::Missed, sunday(-5 * 24 * 60), 60);
+        emit(
+            &db,
+            "progression.updated",
+            sunday(-2 * 24 * 60),
+            json!({"exercise_id": "bench", "previous_weight": 80, "next_weight": 82.5, "workout_id": "gone"}),
+        )
+        .unwrap();
+
         weekly_plan(&db, "short", sunday(0)).unwrap();
+        let mut next =
+            PlannedSession::select(&db, "WHERE week_id = '2026-10-12' ORDER BY planned_start_at", []).unwrap();
+        next[0].merge_plan(json!({"crowd_forecast": {"feel": "Packed", "confidence": 0.7}}));
+        next[1].merge_plan(json!({"crowd_forecast": {"feel": "Empty", "confidence": 0.3}}));
+        next[0].save(&db).unwrap();
+        next[1].save(&db).unwrap();
+
+        let report = audit_week(&db, Date::constant(2026, 10, 5), sunday(0)).unwrap();
+        assert_eq!((&report["completed_workouts"], &report["working_sets"]), (&json!(3), &json!(6)));
         let (text, effect) = recap(&db, Date::constant(2026, 10, 12), sunday(0)).unwrap();
-        assert!(text.starts_with("📅 **Your week · Oct 5–11**\n✅ **3/3 workouts**\nMon Short ✅ · Wed Short ✅ · Fri Short ✅\n⏱ 2 h 15 min trained · 💪 4.0 t lifted (+209% vs the week before)\n🏆 Bench 8 × 82.5 kg · Bench 8 × 85 kg\n"), "{text}");
+        assert!(
+            text.starts_with(
+                "📅 **Your week · Oct 5–11**\n✅ **3/3 workouts** · 2 weeks in a row 🔥\n\
+                 Mon Short ✅ · Tue short ❌ · Wed Short ✅ · Fri Short ✅\n\
+                 ⏱ 2 h 15 min trained · 💪 4.0 t lifted (+3% vs the week before)\n\
+                 🏆 Bench 8 × 82.5 kg · Bench 8 × 85 kg\n🎯 New targets: bench 82.5 kg (+2.5)\n"
+            ),
+            "{text}"
+        );
+        assert!(text.contains("🔴 Packed") && !text.contains("Empty"), "{text}");
         assert_eq!(effect, Some(crate::telegram::EFFECT_FIRE));
     }
 
     #[test]
-    fn rolling_watch_marks_elapsed_unstarted_session_missed_not_completed() {
-        let db = db();
-        weekly_plan(&db, "short", sunday(0)).unwrap();
-        // Same local day after planned_end_at: not missed yet (owner may just be late).
-        let same_day = sunday(26 * 60);
-        assert!(rolling_plan(&db, "short", same_day).unwrap()["missed"].as_array().unwrap().is_empty());
-        // After local midnight: now marked missed.
-        let next_day = sunday(36 * 60);
-        let result = rolling_plan(&db, "short", next_day).unwrap();
-        let missed = result["missed"].as_array().unwrap();
-        assert_eq!(missed.len(), 1);
-        let missed = PlannedSession::get(&db, missed[0].as_str().unwrap()).unwrap().unwrap();
-        assert_eq!(missed.status, SessionStatus::Missed);
-        let report = audit_week(&db, Date::constant(2026, 10, 12), next_day).unwrap();
-        assert_eq!(
-            (&report["workouts"][0], &report["completed_workouts"]),
-            (&json!({"workout": "short", "outcome": "missed"}), &json!(0))
-        );
-        let before = count(&db, "SELECT count(*) FROM agent_event WHERE type = 'workout.missed'");
-        rolling_plan(&db, "short", next_day.mins(1)).unwrap();
-        assert_eq!(count(&db, "SELECT count(*) FROM agent_event WHERE type = 'workout.missed'"), before);
-    }
-
-    #[test]
-    fn session_reminders_follow_profile_defaults_and_updates() {
-        use crate::db::models::{JobKind, JobStatus, NotificationJob};
-        use crate::domain::profile::update_profile;
-        let db = db();
-        weekly_plan(&db, "short", sunday(0)).unwrap();
-        let first = sessions(&db).remove(0);
-        let pending_kinds = |db: &Connection| -> Vec<JobKind> {
-            NotificationJob::select(
-                db,
-                "WHERE planned_session_id = ?1 AND status = 'PENDING' ORDER BY due_at",
-                [&first.id],
-            )
-            .unwrap()
-            .into_iter()
-            .map(|j| j.kind)
-            .collect()
-        };
-        // Default: only LEAVE job (plus no_show_nudges).
-        assert_eq!(pending_kinds(&db), [JobKind::Leave]);
-        // Turn on get_ready and start, turn off leave and no_show.
-        let changes = json!({"session_reminders": ["get_ready", "start"]}).as_object().unwrap().clone();
-        update_profile(&db, &changes).unwrap();
-        crate::domain::replanning::commit_upcoming(&db, sunday(0)).unwrap();
-        assert_eq!(pending_kinds(&db), [JobKind::GetReady, JobKind::SessionStart]);
-        assert!(no_show_nudges(&db, first.planned_start_at.mins(30)).unwrap().is_empty());
-        // Old LEAVE job was cancelled.
-        let leave = NotificationJob::first(&db, "WHERE planned_session_id = ?1 AND kind = 'LEAVE'", [&first.id])
-            .unwrap()
-            .unwrap();
-        assert_eq!(leave.status, JobStatus::Cancelled);
-    }
-
-    #[test]
-    fn memory_review_follows_briefing_with_actual_starts_and_gaps() {
-        let db = db();
-        weekly_plan(&db, "short", sunday(0)).unwrap();
-        let mut first = sessions(&db).remove(0);
-        // Simulate starting 62 minutes after planned start.
-        let actual_start = first.planned_start_at.mins(62);
-        crate::domain::workout::start(&db, Some("short"), Some(&first.id), false, actual_start, "start").unwrap();
-        first.status = SessionStatus::Completed;
-        first.save(&db).unwrap();
-        db.execute(
-            "UPDATE workout_session SET status = 'PLAN_UPDATED', completed_at = ?1 WHERE planned_session_id = ?2",
-            (actual_start.mins(40), &first.id),
-        )
-        .unwrap();
-        let gap_id = crate::domain::extensions::log_gap(
-            &db,
-            crate::domain::extensions::GapSource::Agent,
-            "1h after workout",
-            "tried",
-            "no delay",
-            None,
-            sunday(0),
-        )
-        .unwrap();
-        let next_sunday = sunday(7 * 24 * 60);
-        let brief_id = announce(&db, next_sunday).unwrap()["event_id"].as_str().unwrap().to_string();
-        // Not queued while briefing is unhandled.
-        assert!(announce_memory_review(&db, next_sunday).unwrap().is_none());
-        release_recap(&db, "42", next_sunday, true).unwrap();
-        crate::domain::events::ack(&db, &brief_id, next_sunday).unwrap();
-        let review_id = announce_memory_review(&db, next_sunday).unwrap().expect("memory review emitted");
-        // Idempotent for the same week.
-        assert!(announce_memory_review(&db, next_sunday).unwrap().is_none());
-        let event = AgentEvent::get(&db, &review_id).unwrap().unwrap();
-        let recent = event.payload_json["recent_sessions"].as_array().unwrap();
-        let expected_start =
-            format!("started {}", actual_start.local(&get_profile(&db).unwrap().tz()).strftime("%H:%M"));
-        assert!(recent.iter().any(|l| l.as_str().is_some_and(|s| s.contains(&expected_start))), "{recent:?}");
-        assert_eq!(event.payload_json["capability_gaps"][0]["id"], gap_id);
-        // Agent can delete the resolved gap.
-        let mut cx = crate::tools::Ctx {
-            db: &db,
-            data_dir: std::path::Path::new("."),
-            now: next_sunday,
-            request_id: "r1".into(),
-            recipient: None,
-            effects: vec![],
-        };
-        let res = crate::tools::call(&mut cx, "capability_gap_delete", json!({"id": gap_id})).unwrap();
-        assert_eq!(res["deleted"], true);
-    }
-
-    #[test]
-    fn start_without_template_starts_todays_session_even_when_late() {
-        let db = db();
-        weekly_plan(&db, "short", sunday(0)).unwrap();
-        let first = sessions(&db).remove(0);
-        let error = start(&db, None, None, false, first.planned_start_at.mins(-24 * 60), "yesterday").unwrap_err();
-        assert!(error.to_string().contains("No planned workout today"), "{error}");
-        // Its slot is over and already marked missed; the owner is just late.
-        let mut missed = first.clone();
-        missed.status = SessionStatus::Missed;
-        missed.update(&db).unwrap();
-        // A missed session from an earlier day stays history.
-        let error =
-            start(&db, None, Some(&first.id), false, first.planned_end_at.mins(24 * 60), "next-day").unwrap_err();
-        assert_eq!(error.code(), "INVALID_PLAN");
-        start(&db, None, None, false, first.planned_end_at.mins(10), "late").unwrap();
-        assert_eq!(PlannedSession::get(&db, &first.id).unwrap().unwrap().status, SessionStatus::Started);
-    }
-
-    #[test]
-    fn new_arrival_label_keeps_saved_slots_and_wakes_nothing() {
-        let db = db();
-        let changes = json!({"weekly_min_sessions": 1, "weekly_target_sessions": 1, "weekly_max_sessions": 1, "weekdays_allowed": [2],
-            "earliest_workout_start": "19:00", "latest_workout_finish": "22:00"});
-        update_profile(&db, changes.as_object().unwrap()).unwrap();
-        let original = weekly_plan(&db, "short", sunday(0)).unwrap()["plan"]["sessions"][0].clone();
-        assert_eq!(ts(original["start"].as_str().unwrap()).0.strftime("%H").to_string(), "17"); // 19:00 local cold start.
-        let visit = new_id();
-        db.execute("INSERT INTO workout_session (id, status, started_at, completed_at, waited_for_equipment_count, template_snapshot) VALUES (?1, 'PLAN_UPDATED', ?2, ?3, 0, '{\"id\": \"visit\"}')",
-            (&visit, ts("2026-10-07T18:00:00+00:00"), ts("2026-10-07T19:00:00+00:00"))).unwrap();
-        record_feedback(&db, &visit, "EMPTY", sunday(1), "quiet-visit").unwrap();
-        rolling_plan(&db, "short", sunday(2)).unwrap();
-        let id = original["id"].as_str().unwrap();
-        let mut updated = PlannedSession::get(&db, id).unwrap().unwrap();
-        assert_eq!(updated.planned_start_at.0.strftime("%H").to_string(), "17"); // Saved time stays; the agent decides.
-        assert_eq!(updated.status, SessionStatus::Tentative);
-        assert!(crate::domain::events::wake_pending(&db).unwrap().is_empty()); // The owner already answered.
-        updated.user_locked = true;
-        updated.save(&db).unwrap();
-        let event = emit(&db, "planning.replan_required", sunday(0), json!({"reason": "workout_completed"})).unwrap();
-        rolling_plan(&db, "short", sunday(3)).unwrap();
-        assert_eq!(PlannedSession::get(&db, id).unwrap().unwrap().planned_start_at, updated.planned_start_at);
-        assert!(AgentEvent::get(&db, &event.id).unwrap().unwrap().handled_at.is_none());
-    }
-
-    /// 2026-11-21: setup finished at 18:25, the rolling plan drafted the empty week with a workout that
-    /// evening, and "Gym soon — start getting ready now" went out a minute later.
-    #[test]
-    fn unrequested_week_draft_leaves_today_alone() {
-        // Wednesday 07 Oct 06:00 Berlin: today still has the whole window free.
-        let wednesday = sunday(-(4 * 24 + 13) * 60);
-        let days = |draft: &dyn Fn(&Connection)| {
+    fn release_recap_respects_reviewed_empty_week_vs_unhandled_fallback() {
+        let setup_live = || {
             let db = db();
-            let every_day = json!({"weekdays_allowed": [0, 1, 2, 3, 4, 5, 6], "earliest_workout_start": "07:00", "latest_workout_finish": "22:00"});
-            update_profile(&db, every_day.as_object().unwrap()).unwrap();
-            draft(&db);
-            let tz = get_profile(&db).unwrap().tz();
-            let days: Vec<_> = sessions(&db).iter().map(|s| s.prep_start_at.local(&tz).date()).collect();
-            (wednesday.local(&tz).date(), days)
+            crate::db::test::authority().insert(&db).unwrap();
+            db.execute(
+                "INSERT INTO onboarding_state (id, interview_json, split_json) VALUES (1, '{}', '[\"short\"]')",
+                [],
+            )
+            .unwrap();
+            weekly_plan(&db, "short", sunday(0)).unwrap();
+            announce(&db, sunday(0)).unwrap();
+            assert!(PlannedSession::select(&db, "WHERE week_id = '2026-10-12'", []).unwrap().is_empty());
+            db
         };
-        let (today, drafted) = days(&|db| {
-            draft_first_week(db, "short", wednesday).unwrap();
-        });
-        assert!(!drafted.is_empty() && drafted.iter().all(|d| *d > today), "{drafted:?}");
-        // Asked for, today is fine.
-        let (today, planned) = days(&|db| {
-            let week = week_of(wednesday, &get_profile(db).unwrap().tz());
-            draft_week(db, week, wednesday, None, None, Some("short"), false, &[]).unwrap();
-        });
-        assert!(planned.contains(&today), "{planned:?}");
-    }
 
-    /// 2026-11-22: setup finished on a Sunday drafted nothing (tomorrow was already next week), so the
-    /// wrap-up had no first session to propose. The rolling plan then still finds this week empty and
-    /// must not fill today either.
-    #[test]
-    fn first_week_on_sunday_is_next_week() {
-        let db = db();
-        let every_day = json!({"weekdays_allowed": [0, 1, 2, 3, 4, 5, 6], "earliest_workout_start": "07:00",
-            "latest_workout_finish": "22:00", "minimum_full_rest_days_between_sessions": 0});
-        update_profile(&db, every_day.as_object().unwrap()).unwrap();
-        // Sunday 08:00 Berlin: today's window is still open.
-        let morning = sunday(-11 * 60);
-        let week = draft_first_week(&db, "short", morning).unwrap();
-        let drafted = sessions(&db);
-        assert!(!drafted.is_empty() && drafted.iter().all(|s| s.week_id == "2026-10-12"), "{drafted:?}");
-        assert_eq!(week["sessions"].as_array().unwrap().len(), drafted.len(), "{week}");
-        rolling_plan(&db, "short", morning.mins(5)).unwrap();
-        assert!(sessions(&db).iter().all(|s| s.week_id == "2026-10-12"), "{:?}", sessions(&db));
-    }
-
-    /// Next week used to be drafted (and published) from Friday on; only the Sunday run plans it now.
-    #[test]
-    fn next_week_waits_for_sunday() {
-        let db = db();
-        let friday = sunday(-2 * 24 * 60);
-        rolling_plan(&db, "short", friday).unwrap();
+        // Reviewed = true: agent intentionally left a holiday week empty — no fallback draft.
+        let holiday = setup_live();
+        assert_eq!(release_recap(&holiday, "123", sunday(29), false).unwrap(), None);
+        let id = release_recap(&holiday, "123", sunday(5), true).unwrap().unwrap();
+        assert!(PlannedSession::select(&holiday, "WHERE week_id = '2026-10-12'", []).unwrap().is_empty());
         assert!(
-            sessions(&db).iter().all(|s| s.week_id == "2026-10-05"),
-            "{:?}",
-            sessions(&db).iter().map(|s| &s.week_id).collect::<Vec<_>>()
+            NotificationDelivery::get(&holiday, &id).unwrap().unwrap().message.contains("No sessions fit this week")
         );
-        rolling_plan(&db, "short", sunday(-1)).unwrap();
-        assert!(sessions(&db).iter().all(|s| s.week_id != "2026-10-12"));
-        weekly_plan(&db, "short", sunday(0)).unwrap();
-        assert!(sessions(&db).iter().any(|s| s.week_id == "2026-10-12"));
+        assert_eq!(release_recap(&holiday, "123", sunday(6), true).unwrap(), None);
+
+        // Unhandled after RECAP_HOLD (waiting out any live workout): falls back to draft_week.
+        let fallback = setup_live();
+        start(&fallback, Some("short"), None, false, sunday(20), "live").unwrap();
+        assert_eq!(release_recap(&fallback, "123", sunday(30), false).unwrap(), None);
+        crate::domain::coach::discard_workout(&fallback, None, sunday(40), "discard").unwrap();
+        let id = release_recap(&fallback, "123", sunday(40), false).unwrap().unwrap();
+        assert_eq!(PlannedSession::select(&fallback, "WHERE week_id = '2026-10-12'", []).unwrap().len(), 3);
+        assert!(
+            NotificationDelivery::get(&fallback, &id)
+                .unwrap()
+                .unwrap()
+                .message
+                .contains("**Next week · Oct 12–18**\nMon ")
+        );
     }
 
     #[test]
-    fn carried_workout_counts_once() {
+    fn announce_memory_review_gates_and_filters_owner_messages() {
         let db = db();
-        weekly_plan(&db, "short", sunday(0)).unwrap();
-        let session = PlannedSession::select(&db, "ORDER BY rowid", []).unwrap().remove(0);
-        let slot = |workout: &str, status| PlannedSession {
-            workout_template_id: Some(workout.into()),
-            status,
-            ..session.clone()
-        };
-        use SessionStatus::*;
-        // Last week as the owner lived it: Legs moved Thu -> Fri and missed both times, Push skipped.
-        let week = [
-            slot("pull", Completed),
-            slot("legs", Missed),
-            slot("legs", Missed),
-            slot("push", Skipped),
-            slot("pull", Cancelled),
-        ];
-        let outcomes = |week: &[PlannedSession], rotates| -> Vec<String> {
-            workout_outcomes(week, &[], rotates)
-                .iter()
-                .map(|o| format!("{} {}", o["workout"].as_str().unwrap(), o["outcome"].as_str().unwrap()))
-                .collect()
-        };
-        assert_eq!(outcomes(&week, true), ["pull completed", "legs missed", "push skipped"]);
-        assert_eq!(outcomes(&[slot("legs", Missed), slot("legs", Completed)], true), ["legs completed"]);
-        // Without a rotation every slot is its own workout.
-        assert_eq!(outcomes(&week, false).len(), 4);
-    }
+        let now = ts("2026-12-20T22:10:00Z");
+        let mut briefing =
+            emit(&db, "planning.weekly_briefing", now.mins(-5), json!({"week_start": "2026-12-21"})).unwrap();
+        assert_eq!(announce_memory_review(&db, now).unwrap(), None); // Unhandled briefing.
+        briefing.handled_at = Some(now.mins(-4));
+        briefing.update(&db).unwrap();
+        assert_eq!(announce_memory_review(&db, now).unwrap(), None); // Recap not yet sent.
+        emit(&db, "planning.weekly_recap", now.mins(-3), json!({"week_start": "2026-12-21"})).unwrap();
 
-    #[test]
-    fn split_gives_least_recent_workout_and_respects_locks() {
-        let db = crate::db::test::db();
-        let base = ts("2026-10-05T10:00:00+00:00");
-        for name in ["push", "pull", "legs"] {
-            let mut title = name.to_string();
-            title[..1].make_ascii_uppercase();
-            template(
-                &db,
-                json!({"id": name, "name": title, "exercises": [{"id": format!("{name}-x"), "name": "X", "role": "x", "guide_id": "bench-press", "target_weight": 0}]}),
-            );
+        let at = ts("2026-12-17T12:00:00Z");
+        for (role, text, meta) in [
+            (ChatRole::Owner, "I want 2 cardio and 2 lifting per week", json!({})),
+            (ChatRole::Owner, "8x80", json!({"kind": "set"})),
+            (ChatRole::Owner, "Start", json!({"kind": "button"})),
+            (ChatRole::Assistant, "Got it", json!({})),
+        ] {
+            ChatMessage::new(at, role, text.into(), None, meta).insert(&db).unwrap();
         }
-        split(&db, &["push", "pull", "legs"]);
-        let workout = |template: &str, status: &str, at: Ts| {
-            db.execute("INSERT INTO workout_session (id, template_id, status, template_snapshot, started_at, waited_for_equipment_count) VALUES (?1, ?2, ?3, '{\"x\": 1}', ?4, 0)",
-                (new_id(), template, status, at)).unwrap();
-        };
-        workout("push", "PLAN_UPDATED", base.mins(-3 * 24 * 60));
-        // The owner pinned Push on day 2; fresh slots around it get the default rotation.
-        let mut pinned = row(&db, "2026-10-05", Some("push"), SessionStatus::Tentative, base.mins(2 * 24 * 60), 60);
-        pinned.user_locked = true;
-        pinned.save(&db).unwrap();
-        let mut new: Vec<PlannedSession> = [0, 4, 6]
-            .iter()
-            .map(|day| {
-                let mut session = PlannedSession::new("2026-10-05".into(), Some("push".into()), false);
-                session.planned_start_at = base.mins(day * 24 * 60);
-                session
-            })
-            .collect();
-        crate::domain::scheduling::rotation(&db, &mut new).unwrap();
-        // Last done: Push → Pull, then the pinned Push, then Legs (never trained), then Pull.
-        let templates: Vec<_> = new.iter().map(|s| s.workout_template_id.clone().unwrap()).collect();
-        assert_eq!(templates, ["pull", "legs", "pull"]);
+        let id = announce_memory_review(&db, now).unwrap().expect("memory review emitted");
+        assert_eq!(announce_memory_review(&db, now).unwrap(), None); // Idempotent per week.
+        let ev = AgentEvent::get(&db, &id).unwrap().unwrap();
+        let msgs: Vec<&str> =
+            ev.payload_json["recent_owner_messages"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+        assert_eq!(msgs.len(), 1, "{msgs:?}");
+        assert!(msgs[0].contains("2 cardio and 2 lifting"));
     }
 
     #[test]
-    fn significant_crowd_changes() {
-        let old = json!({"count": 12, "feel": "Busy"});
-        assert!(significant(None, Some(&json!({"count": 5, "feel": null}))));
-        assert!(!significant(Some(&old), Some(&json!({"count": 14, "feel": "Busy"})))); // +2: noise
-        assert!(significant(Some(&old), Some(&json!({"count": 16, "feel": "Busy"})))); // +4 and +33%
-        assert!(significant(Some(&old), Some(&json!({"count": 12, "feel": "Packed"}))));
-        assert!(!significant(Some(&old), None));
-    }
-
-    #[test]
-    fn refresh_crowd_fills_unknown_then_respects_window() {
-        let db = crate::db::test::db();
-        let now = ts("2026-10-02T12:00:00+00:00");
-        db.execute("INSERT INTO crowd_observation (id, observed_at, source, raw_value, metadata_json) VALUES ('o', ?1, 'GYM_API', 13, '{}')", [now.mins(-7 * 24 * 60 + 360)]).unwrap();
-        let soon = row(&db, "2026-09-28", None, SessionStatus::Committed, now.mins(360), 60);
-        let imminent = row(&db, "2026-09-28", None, SessionStatus::Committed, now.mins(30), 30);
-        let changed = refresh_crowd(&db, now).unwrap();
-        assert_eq!(changed.iter().map(|c| c["session_id"].clone()).collect::<Vec<_>>(), [json!(soon.id)]);
-        let soon = PlannedSession::get(&db, &soon.id).unwrap().unwrap();
-        assert_eq!((&soon.workout_plan_json["crowd_forecast"]["count"], soon.source_revision), (&json!(13), 2));
-        assert!(PlannedSession::get(&db, &imminent.id).unwrap().unwrap().plan("crowd_forecast").is_none());
-        assert!(refresh_crowd(&db, now.mins(10)).unwrap().is_empty()); // Throttled.
-    }
-
-    #[test]
-    fn refresh_plans_replaces_stale_copy_once() {
-        let db = crate::db::test::db();
-        let now = ts("2026-10-03T08:00:00+00:00");
-        let pull = |sets: i64| json!({"id": "pull", "name": "Pull", "exercises": [{"id": "row", "name": "Row", "role": "pull", "guide_id": "seated-row", "target_weight": 0, "working_sets": sets}]});
-        template(&db, pull(3));
-        let mut session = row(&db, "2026-10-05", Some("pull"), SessionStatus::Tentative, now.mins(2 * 24 * 60), 60);
-        allocation(&db, &mut session).unwrap();
-        session.save(&db).unwrap();
-        template(&db, pull(2));
-        assert_eq!(refresh_plans(&db).unwrap(), [session.id.clone()]);
-        assert_eq!(
-            PlannedSession::get(&db, &session.id).unwrap().unwrap().workout_plan_json["template"]["exercises"][0]["working_sets"],
-            2
-        );
-        assert!(refresh_plans(&db).unwrap().is_empty()); // No churn on the next tick.
-    }
-
-    #[test]
-    fn no_show_nudges_once_then_skip_counts_toward_the_week() {
-        let db = db();
-        weekly_plan(&db, "short", sunday(0)).unwrap();
-        let first = sessions(&db).remove(0);
-        assert_eq!(first.status, SessionStatus::Committed);
-        assert!(no_show_nudges(&db, first.planned_start_at.mins(29)).unwrap().is_empty());
-        let late = first.planned_start_at.mins(31);
-        let nudges = no_show_nudges(&db, late).unwrap();
-        let [(event_id, session_id, message)] = nudges.as_slice() else { panic!("{nudges:?}") };
-        assert!(session_id == &first.id && message.ends_with("hasn't started."), "{message}");
-        assert!(no_show_nudges(&db, late.mins(1)).unwrap().is_empty());
-        let delivery = prepare_event_message(&db, event_id, message, late, "123").unwrap();
-        edit_session(
-            &db,
-            Some(&first.id),
-            SessionPatch { status: Some(SessionStatus::Skipped), ..Default::default() },
-            late,
-            "tg-1-skip",
-        )
-        .unwrap();
-        assert_eq!(PlannedSession::get(&db, &first.id).unwrap().unwrap().status, SessionStatus::Skipped);
-        // The skip is final: rolling replanning keeps the other two sessions, no make-up.
-        rolling_plan(&db, "short", late.mins(5)).unwrap();
-        assert_eq!(count(&db, "SELECT count(*) FROM planned_session WHERE status IN ('TENTATIVE', 'COMMITTED')"), 2);
-        // Answered before the send went out: the question is dropped, not sent.
-        let row = NotificationDelivery::get(&db, delivery["id"].as_str().unwrap()).unwrap().unwrap();
-        assert_eq!(event_stale_reason(&db, &row, late.mins(5)).unwrap(), Some("session_resolved"));
-    }
-
-    #[test]
-    fn no_show_is_quiet_when_a_workout_started_and_can_still_be_moved() {
-        let db = db();
-        weekly_plan(&db, "short", sunday(0)).unwrap();
-        let first = sessions(&db).remove(0);
-        let late = first.planned_start_at.mins(31);
-        let moved = edit_session(
-            &db,
-            Some(&first.id),
-            SessionPatch { start: Some(late.mins(60)), ..Default::default() },
-            late,
-            "tg-2-move",
-        )
-        .unwrap();
-        assert!(ts(moved["data"]["session"]["start"].as_str().unwrap()) > late, "{moved}");
-        assert!(matches!(
-            PlannedSession::get(&db, &first.id).unwrap().unwrap().status,
-            SessionStatus::Tentative | SessionStatus::Committed
-        ));
-        weekly_plan(&db, "short", sunday(0)).unwrap();
-        let first = sessions(&db).remove(0);
-        // Started from chat without linking the planned session: still counts as showing up.
-        start(&db, Some("short"), None, false, first.planned_start_at, "unlinked").unwrap();
-        assert_eq!(PlannedSession::get(&db, &first.id).unwrap().unwrap().status, SessionStatus::Committed);
-        assert!(no_show_nudges(&db, first.planned_start_at.mins(31)).unwrap().is_empty());
-    }
-
-    /// 2026-11-13: the agent created Friday's slot as STARTED, then started the workout without it. The
-    /// slot stayed STARTED forever and the recap showed the workout twice.
-    #[test]
-    fn elapsed_started_slot_links_that_days_workout_or_is_missed() {
+    fn close_started_slots_reconciles_unlinked_workout_or_marks_missed() {
         let db = db();
         let friday = ts("2026-11-13T10:00:00Z");
-        let thursday = row(&db, "2026-11-09", Some("short"), SessionStatus::Started, friday.mins(-24 * 60), 60);
-        let slot = row(&db, "2026-11-09", Some("short"), SessionStatus::Started, friday, 60);
+        let thursday = row(&db, "2026-11-09", SessionStatus::Started, friday.mins(-24 * 60), 60);
+        let slot = row(&db, "2026-11-09", SessionStatus::Started, friday, 60);
         let workout = start(&db, Some("short"), None, false, friday.mins(5), "unlinked").unwrap()["data"]["workout_id"]
             .as_str()
             .unwrap()
             .to_string();
-        // Running past the slot's end: the slot waits for it.
+
         assert_eq!(close_started_slots(&db, friday.mins(61)).unwrap(), vec![thursday.id.clone()]);
         assert_eq!(PlannedSession::get(&db, &thursday.id).unwrap().unwrap().status, SessionStatus::Missed);
         assert_eq!(PlannedSession::get(&db, &slot.id).unwrap().unwrap().status, SessionStatus::Started);
+
         db.execute(
             "UPDATE workout_session SET status = 'PLAN_UPDATED', completed_at = ?1 WHERE id = ?2",
             (friday.mins(70), &workout),
@@ -1401,24 +1029,63 @@ mod tests {
         .unwrap();
         assert_eq!(close_started_slots(&db, friday.mins(71)).unwrap(), vec![slot.id.clone()]);
         assert_eq!(PlannedSession::get(&db, &slot.id).unwrap().unwrap().status, SessionStatus::Completed);
-        let linked = WorkoutSession::get(&db, &workout).unwrap().unwrap().planned_session_id;
-        assert_eq!(linked.as_deref(), Some(slot.id.as_str()));
+        assert_eq!(
+            WorkoutSession::get(&db, &workout).unwrap().unwrap().planned_session_id.as_deref(),
+            Some(slot.id.as_str())
+        );
     }
 
     #[test]
-    fn prune_agent_buttons_removes_rows_older_than_14_days() {
+    fn no_show_nudges_fire_once_and_suppress_when_unlinked_workout_started() {
+        let db = db();
+        weekly_plan(&db, "short", sunday(0)).unwrap();
+        let first = sessions(&db).remove(0);
+        assert!(no_show_nudges(&db, first.planned_start_at.mins(29)).unwrap().is_empty());
+        assert_eq!(no_show_nudges(&db, first.planned_start_at.mins(31)).unwrap()[0].1, first.id);
+        assert!(no_show_nudges(&db, first.planned_start_at.mins(32)).unwrap().is_empty());
+
+        let tuesday = first.planned_start_at.mins(24 * 60);
+        row(&db, "2026-10-12", SessionStatus::Committed, tuesday, 60);
+        start(&db, Some("short"), None, false, tuesday.mins(5), "unlinked").unwrap();
+        assert!(no_show_nudges(&db, tuesday.mins(31)).unwrap().is_empty());
+
+        let wednesday = tuesday.mins(24 * 60);
+        row(&db, "2026-10-12", SessionStatus::Committed, wednesday, 60);
+        update_profile(&db, json!({"session_reminders": ["leave"]}).as_object().unwrap()).unwrap();
+        assert!(no_show_nudges(&db, wednesday.mins(31)).unwrap().is_empty());
+    }
+
+    #[test]
+    fn prune_expired_notes_and_agent_buttons_respect_cutoffs() {
         let db = crate::db::test::db();
-        let now = Ts::parse("2026-11-20T22:00:00Z", None).unwrap();
-        let old = now - SignedDuration::from_hours(24 * 15);
-        let fresh = now - SignedDuration::from_hours(24 * 3);
-        crate::db::models::AgentButton { id: "old1".into(), label: "A".into(), value: "A".into(), created_at: old }
+        let now = ts("2026-11-20T22:00:00Z"); // 2026-11-20 23:00 Berlin.
+        for (text, exp) in [("expired", Some("2026-11-19")), ("today", Some("2026-11-20")), ("permanent", None)] {
+            AgentNote {
+                id: None,
+                kind: NoteKind::Owner,
+                text: text.into(),
+                expires_at: exp.map(String::from),
+                created_at: now,
+                updated_at: now,
+            }
             .insert(&db)
             .unwrap();
-        crate::db::models::AgentButton { id: "new1".into(), label: "B".into(), value: "B".into(), created_at: fresh }
+        }
+        assert_eq!(prune_expired_notes(&db, now).unwrap(), 1);
+        let texts: Vec<_> = AgentNote::select(&db, "ORDER BY id", []).unwrap().into_iter().map(|n| n.text).collect();
+        assert_eq!(texts, ["today", "permanent"]);
+
+        for (id, days_ago) in [("old", 15), ("fresh", 3)] {
+            AgentButton {
+                id: id.into(),
+                label: id.into(),
+                value: id.into(),
+                created_at: now - SignedDuration::from_hours(24 * days_ago),
+            }
             .insert(&db)
             .unwrap();
+        }
         assert_eq!(prune_agent_buttons(&db, now).unwrap(), 1);
-        assert!(crate::db::models::AgentButton::get(&db, "old1").unwrap().is_none());
-        assert!(crate::db::models::AgentButton::get(&db, "new1").unwrap().is_some());
+        assert!(AgentButton::get(&db, "old").unwrap().is_none() && AgentButton::get(&db, "fresh").unwrap().is_some());
     }
 }

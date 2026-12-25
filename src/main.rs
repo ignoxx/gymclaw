@@ -262,12 +262,12 @@ async fn replay(db_path: PathBuf, key: &str, at: &str, model: String, provider: 
         vision_model: model.clone(),
         audio_model: model.clone(),
         chat_model: model,
+        curator_model: None,
         coach: None,
         log: TurnLog::default(),
         clock: Arc::new(move || now),
     };
-    let outcome =
-        agent.turn(TurnInput { key: format!("replay-{}", db::new_id()), images: vec![], background: false }).await;
+    let outcome = agent.turn(TurnInput::new(format!("replay-{}", db::new_id()), vec![], false)).await;
     Ok(
         json!({"failed": outcome.failed, "reply": outcome.reply.message.map(|m| m.text), "react": outcome.reply.react, "saved": outcome.actions}),
     )
@@ -295,7 +295,11 @@ async fn main() -> ExitCode {
                 .map(|r| {
                     let mut out = json!({"ok": true});
                     match r {
-                        Value::Object(map) if map.contains_key("data") => out.as_object_mut().unwrap().extend(map),
+                        Value::Object(map) if map.contains_key("data") => {
+                            if let Some(obj) = out.as_object_mut() {
+                                obj.extend(map);
+                            }
+                        }
                         other => out["data"] = other,
                     }
                     Some(out)

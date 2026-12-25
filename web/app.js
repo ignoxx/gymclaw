@@ -14,9 +14,16 @@ const dataClass = (kind, value) => `${kind}-${String(value || '').toLowerCase().
 /* ---------- Telegram ----------
    `tg` is the Mini App API when Telegram opened the page, else null (a browser, or telegram.org didn't
    load), and every Telegram call is skipped. Features are gated on the client's Bot API version. */
-const tg = window.Telegram?.WebApp?.initData ? window.Telegram.WebApp : null;
+const tgWebApp = window.Telegram?.WebApp || null;
+let tgInitData = tgWebApp?.initData || '';
+try {
+  // Keep initData across Telegram Desktop reloads (where the WebView can drop hash params on reload).
+  if (tgInitData) sessionStorage.setItem('gymclaw_init_data', tgInitData);
+  else tgInitData = sessionStorage.getItem('gymclaw_init_data') || '';
+} catch { /* private mode */ }
+const tg = tgInitData && tgWebApp ? tgWebApp : null;
 const tgHas = version => Boolean(tg?.isVersionAtLeast(version));
-const apiHeaders = (extra = {}) => (tg?.initData ? { ...extra, 'X-Telegram-Init-Data': tg.initData } : extra);
+const apiHeaders = (extra = {}) => (tgInitData ? { ...extra, 'X-Telegram-Init-Data': tgInitData } : extra);
 const haptic = {
   // A light tick when a choice changes: tabs, toggles, scrubbing a chart.
   select: () => tgHas('6.1') && tg.HapticFeedback.selectionChanged(),
@@ -1634,7 +1641,8 @@ function renderMemory(memory) {
       });
       forget.addEventListener('blur', () => { item.classList.remove('armed'); forget.textContent = '×'; });
       const text = editable(note.text, '', next => toolCall('note_edit', { id: note.id, text: next }));
-      item.append(text, el('time', '', ago(note.updated_at)), forget);
+      const stamp = note.expires_at ? `until ${note.expires_at} · ${ago(note.updated_at)}` : ago(note.updated_at);
+      item.append(text, el('time', '', stamp), forget);
       list.append(item);
     }
     const add = el('li', 'note add');
@@ -2161,9 +2169,23 @@ function renderSettings(data) {
 
 /* ---------- Shell ---------- */
 
+const TABS = ['today', 'progress', 'history', 'exercises', 'memory'];
+let currentTab = (() => {
+  const hashTab = location.hash.slice(1);
+  if (TABS.includes(hashTab)) return hashTab;
+  try {
+    const saved = sessionStorage.getItem('gymclaw_tab');
+    if (TABS.includes(saved)) return saved;
+  } catch { /* private mode */ }
+  return 'today';
+})();
+
 function activeTab() {
-  const tab = location.hash.slice(1);
-  return ['today', 'progress', 'history', 'exercises', 'memory'].includes(tab) ? tab : 'today';
+  if (!tgInitData) {
+    const hashTab = location.hash.slice(1);
+    if (TABS.includes(hashTab)) currentTab = hashTab;
+  }
+  return currentTab;
 }
 
 function showTab() {
@@ -2212,11 +2234,24 @@ function render(data, checkedAt = null, tag = null) {
   showTab();
 }
 
+function showLoadError(expired = false) {
+  const banner = document.getElementById('load-error');
+  const msg = expired
+    ? 'Session expired — close and reopen Gym to refresh. '
+    : "Can't reach gymclaw right now; showing what it last said. ";
+  if (banner.firstChild?.nodeType === Node.TEXT_NODE) banner.firstChild.textContent = msg;
+  banner.hidden = false;
+}
+
 let failures = 0;
 let freshState = false;
 async function refresh() {
   try {
-    const response = await fetch('/api/state', { headers: apiHeaders() });
+    const response = await fetch('/api/state', { headers: apiHeaders(), cache: 'no-cache' });
+    if (response.status === 401) {
+      showLoadError(true);
+      return false;
+    }
     if (!response.ok) throw new Error('State unavailable');
     const checkedAt = response.headers.get('Date') || Date.now();
     const tag = response.headers.get('ETag');
@@ -2251,7 +2286,7 @@ async function refresh() {
   } catch {
     // One missed poll is noise (a lift, a lift's dead zone); two in a row are worth saying.
     failures += 1;
-    document.getElementById('load-error').hidden = failures < 2 && Boolean(state);
+    if (failures >= 2 || !state) showLoadError(false);
     return false;
   }
 }
@@ -2277,7 +2312,11 @@ function closeSheet() {
 function goTab(tab) {
   if (activeTab() === tab) return;
   haptic.select();
-  history.replaceState(null, '', `#${tab}`);
+  currentTab = tab;
+  try { sessionStorage.setItem('gymclaw_tab', tab); } catch { /* private mode */ }
+  // Never overwrite location.hash inside Telegram: `#tgWebAppData=...` lives there, and clobbering it
+  // causes Telegram Desktop reloads to lose initData and fail auth with 401.
+  if (!tgInitData) history.replaceState(null, '', `#${tab}`);
   showTab();
   // Like any app's tab bar: a tab opens at its top.
   window.scrollTo(0, 0);
@@ -2288,8 +2327,8 @@ document.getElementById('ex-detail').addEventListener('close', () => { clearDirt
 // In Telegram the client downloads the CSV itself; a download link in its web view does nothing on iOS.
 document.getElementById('export').addEventListener('click', event => {
   const url = new URL('/export.csv', location.href);
-  if (tg?.initData) url.searchParams.set('init_data', tg.initData);
-  if (!tgHas('8.0')) { if (tg?.initData) event.currentTarget.href = url.href; return; }
+  if (tgInitData) url.searchParams.set('init_data', tgInitData);
+  if (!tgHas('8.0')) { if (tgInitData) event.currentTarget.href = url.href; return; }
   event.preventDefault();
   tg.downloadFile({ url: url.href, file_name: 'gymclaw-sets.csv' });
 });
@@ -2321,32 +2360,38 @@ if (!state && activeTab() === 'today') {
   // Cold start on Today: fire /api/today (~3 KB) and full /api/state in parallel so Today paints
   // immediately on slow Wi-Fi without delaying full-state hydration by an extra round trip.
   refresh();
-  fetch('/api/today', { headers: apiHeaders() })
+  fetch('/api/today', { headers: apiHeaders(), cache: 'no-cache' })
     .then(r => (r.ok ? r.json().then(today => ({ today, checkedAt: r.headers.get('Date') || Date.now() })) : null))
     .then(res => { if (res && !freshState) render(res.today, res.checkedAt); })
     .catch(() => {});
 } else {
   refresh();
 }
-// The service worker (web/sw.js) opens the app from cache with no network wait next time. Release
-// builds serve it; debug builds answer 404, so edits to web/ still show on refresh.
+// The service worker (web/sw.js) opens the app from cache when offline. Release builds serve it;
+// debug builds answer 404, so edits to web/ still show on refresh.
 if ('serviceWorker' in navigator) {
-  window.addEventListener('load', () => navigator.serviceWorker.register('/sw.js').catch(() => {}));
+  window.addEventListener('load', () => navigator.serviceWorker.register('/sw.js', { updateViaCache: 'none' }).catch(() => {}));
 }
 // Live state refreshes itself every 10 s while the page is visible (a refresh is ~70 ms server-side),
 // and at once when you come back to the tab. Telegram keeps a minimized Mini App's page running and
-// visible, so there it polls only while the app is active.
+// visible, so there it polls only while the app is active. Desktop clients can miss `activated` when
+// returning focus to the Mini App window, so `window.focus` also resumes polling and refreshes.
 let active = true;
 if (tgHas('8.0')) {
   tg.onEvent('activated', () => { active = true; refresh(); });
   tg.onEvent('deactivated', () => { active = false; });
 }
+window.addEventListener('focus', () => { active = true; refresh(); });
 async function refreshLive() {
   if (sending) return true;
   // If we only have a partial /api/today snapshot (e.g. initial /api/state failed), self-heal to full state.
   if (!state?.plans) return refresh();
   try {
-    const response = await fetch('/api/live', { headers: apiHeaders() });
+    const response = await fetch('/api/live', { headers: apiHeaders(), cache: 'no-cache' });
+    if (response.status === 401) {
+      showLoadError(true);
+      return false;
+    }
     if (!response.ok) throw new Error('Live unavailable');
     const checkedAt = response.headers.get('Date') || Date.now();
     const live = await response.json();
@@ -2359,7 +2404,7 @@ async function refreshLive() {
     return true;
   } catch {
     failures += 1;
-    document.getElementById('load-error').hidden = failures < 2 && Boolean(state);
+    if (failures >= 2 || !state) showLoadError(false);
     return false;
   }
 }

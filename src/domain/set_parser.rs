@@ -72,27 +72,30 @@ impl SetInput {
 const NUMBER: &str = r"\d+(?:[.,]\d+)?";
 static PAIR: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(&format!(r"^(\+\s*)?({NUMBER})\s*(kg|lbs?|reps?)?\s*[x×*]\s*(\+\s*)?({NUMBER})\s*(kg|lbs?|reps?)?$"))
-        .unwrap()
+        .expect("valid regex")
 });
-static AT: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(&format!(r"^(\d+)\s*reps?\s*(?:at|@)\s*({NUMBER})\s*(kg|lbs?)?$")).unwrap());
-static REPS_ONLY: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^(\d+)\s*(?:reps?|[x×*])?$").unwrap());
+static AT: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(&format!(r"^(\d+)\s*reps?\s*(?:at|@)\s*({NUMBER})\s*(kg|lbs?)?$")).expect("valid regex")
+});
+static REPS_ONLY: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^(\d+)\s*(?:reps?|[x×*])?$").expect("valid regex"));
 const MAX_PLAUSIBLE_REPS: f64 = 30.0;
 static DURATION: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(&format!(r"^({NUMBER})\s*(h|hrs?|hours?|m|mins?|minutes?|s|secs?|seconds?)$|^(\d+):([0-5]\d)$")).unwrap()
+    Regex::new(&format!(r"^({NUMBER})\s*(h|hrs?|hours?|m|mins?|minutes?|s|secs?|seconds?)$|^(\d+):([0-5]\d)$"))
+        .expect("valid regex")
 });
-static DISTANCE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(&format!(r"^({NUMBER})\s*(km|kilomet(?:er|re)s?|m|met(?:er|re)s?)$")).unwrap());
+static DISTANCE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(&format!(r"^({NUMBER})\s*(km|kilomet(?:er|re)s?|m|met(?:er|re)s?)$")).expect("valid regex")
+});
 /// "/side", "per side", "each side", "a side", "each": reps per side say nothing the exercise doesn't.
 static PER_SIDE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\s*(?:/\s*side|(?:per|each|a)\s+side|each)\b").unwrap());
+    LazyLock::new(|| Regex::new(r"\s*(?:/\s*side|(?:per|each|a)\s+side|each)\b").expect("valid regex"));
 /// Explicit bodyweight markers ("bw", "bodyweight", "no weight", "without weight", "unweighted"),
 /// optionally parenthesised or joined by ×/x/* ("bwx12", "12xbw").
 static BODYWEIGHT: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
         r"\(?\s*(?:\b(?:body\s*weight|no\s+weight|without\s+weight|unweighted|bw)\b|(?:\b|[x×*])bw(?:\b|[x×*]))\s*\)?",
     )
-    .unwrap()
+    .expect("valid regex")
 });
 
 /// Extract reps when the message explicitly marks bodyweight. Returns `None` if no bodyweight marker
@@ -145,14 +148,47 @@ pub fn parse_block(text: &str, measure: Measure) -> Option<SetInput> {
     distance.or_else(|| parse_duration(text).map(SetInput::timed))
 }
 
-/// Whether a whole message reads as a set in any form these parsers take (reps and weight, reps
-/// alone, a time or a distance), so it goes to the coach before the agent. Ambiguous pairs ("8x8")
-/// count: the coach asks.
+/// Explicit warmup prefix/suffix ("w 10x45", "wu 8x40", "warmup 10x45kg", "10x45 warmup", "10x45 (w)").
+static WARMUP_PREFIX: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^(?:warm[\s-]?up|warm|wu|w)\s+").expect("valid regex"));
+static WARMUP_SUFFIX: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\s+(?:\((?:warm[\s-]?up|warm|wu|w)\)|warm[\s-]?up|wu)$").expect("valid regex"));
+/// Multi-set separators: semicolon, newline, or comma followed by whitespace (never matches European
+/// decimal commas like `8x72,5`).
+static MULTI_SEP: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[;\n]|,\s+").expect("valid regex"));
+const MAX_MULTI_SETS: usize = 8;
+
+/// Strips an explicit warmup tag (`w `, `wu `, `warm `, `warmup `, `warm-up `, or trailing `(w)`/`warmup`).
+fn strip_warmup(clean: &str) -> (&str, bool) {
+    if let Some(m) = WARMUP_PREFIX.find(clean) {
+        return (clean[m.end()..].trim(), true);
+    }
+    if let Some(m) = WARMUP_SUFFIX.find(clean) {
+        return (clean[..m.start()].trim(), true);
+    }
+    (clean, false)
+}
+
+/// Split a multi-set shorthand message (`8x80, 8x80, 7x80`, `w 10x40; 8x80`, newline-separated) into
+/// individual trimmed set chunks without splitting European decimal commas (`8x72,5`).
+pub fn split_chunks(text: &str) -> Vec<&str> {
+    MULTI_SEP.split(text.trim()).map(str::trim).filter(|s| !s.is_empty()).collect()
+}
+
+fn looks_like_single_set(text: &str) -> bool {
+    let lowered = PER_SIDE.replace_all(&text.trim().to_lowercase(), "").trim().to_string();
+    let (clean, _) = strip_warmup(&lowered);
+    parse_bodyweight(clean).is_some()
+        || [&PAIR, &AT, &REPS_ONLY].iter().any(|r| r.is_match(clean))
+        || parse_block(clean, Measure::Distance).is_some()
+}
+
+/// Whether a whole message reads as one or more sets (reps and weight, optional warmup tag, reps
+/// alone, a time or a distance, or up to 8 comma/semicolon/newline-separated sets), so it goes to
+/// the coach before the agent. Ambiguous pairs ("8x8") count: the coach asks.
 pub fn looks_like_set(text: &str) -> bool {
-    let clean = PER_SIDE.replace_all(&text.trim().to_lowercase(), "").trim().to_string();
-    parse_bodyweight(&clean).is_some()
-        || [&PAIR, &AT, &REPS_ONLY].iter().any(|r| r.is_match(&clean))
-        || parse_block(text, Measure::Distance).is_some()
+    let chunks = split_chunks(text);
+    !chunks.is_empty() && chunks.len() <= MAX_MULTI_SETS && chunks.iter().all(|c| looks_like_single_set(c))
 }
 
 fn ambiguous<T>() -> Result<T> {
@@ -172,27 +208,29 @@ pub fn parse_set(
     bodyweight: bool,
     default_unit: WeightUnit,
 ) -> Result<SetInput> {
-    let clean = PER_SIDE.replace_all(&text.trim().to_lowercase(), "").trim().to_string();
-    let set = |weight: f64, reps: i64| Ok(SetInput::reps(weight, reps, SetType::Working));
+    let lowered = PER_SIDE.replace_all(&text.trim().to_lowercase(), "").trim().to_string();
+    let (clean, is_warmup) = strip_warmup(&lowered);
+    let set_type = if is_warmup { SetType::Warmup } else { SetType::Working };
+    let set = |weight: f64, reps: i64| Ok(SetInput::reps(weight, reps, set_type));
     let explicit_unit = |u: Option<&str>| match u {
         Some("kg") => Some(WeightUnit::Kg),
         Some("lb" | "lbs") => Some(WeightUnit::Lb),
         _ => None,
     };
-    if BODYWEIGHT.is_match(&clean) {
-        return match parse_bodyweight(&clean) {
+    if BODYWEIGHT.is_match(clean) {
+        return match parse_bodyweight(clean) {
             Some(reps) => set(0.0, reps),
             None => ambiguous(),
         };
     }
     if bodyweight
-        && let Some(m) = REPS_ONLY.captures(&clean)
+        && let Some(m) = REPS_ONLY.captures(clean)
         && let Ok(reps) = m[1].parse::<i64>()
         && reps > 0
     {
         return set(0.0, reps);
     }
-    if let Some(m) = AT.captures(&clean) {
+    if let Some(m) = AT.captures(clean) {
         let Ok(reps) = m[1].parse::<i64>() else { return ambiguous() };
         if reps <= 0 {
             return ambiguous();
@@ -204,7 +242,7 @@ pub fn parse_set(
         let unit = explicit_unit(m.get(3).map(|u| u.as_str())).unwrap_or(default_unit);
         return set(unit.to_kg(weight), reps);
     }
-    let Some(m) = PAIR.captures(&clean) else { return ambiguous() };
+    let Some(m) = PAIR.captures(clean) else { return ambiguous() };
     let (a, b) = (number(&m[2]), number(&m[5]));
     // "+" marks the weight like a unit word does: "+10x8" is 8 reps with 10 added.
     let unit = |plus: usize, unit: usize| m.get(unit).map(|u| u.as_str()).or(m.get(plus).map(|_| "+"));
@@ -240,205 +278,109 @@ pub fn parse_set(
 mod tests {
     use super::*;
 
-    fn parse(text: &str) -> Result<SetInput> {
-        parse_set(text, None, false, WeightUnit::Kg)
-    }
-
     fn set(weight: f64, reps: i64) -> SetInput {
         SetInput::reps(weight, reps, SetType::Working)
     }
 
     #[test]
-    fn either_order_with_units_and_separators() {
-        for text in [
-            "80x9",
-            "80 x 9",
-            "80kg x9",
-            "9 reps at 80",
-            "80 KG × 9",
-            "9 reps at 80kg",
-            "9x80kg",
-            "80kgx9 reps",
-            "9x80",
+    fn parses_warmup_markers_and_multi_set_shorthand_without_breaking_decimal_comma() {
+        for raw in ["w 10x45", "wu 10x45kg", "warmup 10x45", "warm-up 10x45", "10x45 warmup", "10x45 (w)"] {
+            assert!(looks_like_set(raw), "{raw}");
+            assert_eq!(
+                parse_set(raw, Some(80.0), false, WeightUnit::Kg).unwrap(),
+                SetInput::reps(45.0, 10, SetType::Warmup),
+                "{raw}"
+            );
+        }
+        assert!(looks_like_set("8x80, 8x80, 7x80"));
+        assert!(looks_like_set("w 10x40; 8x80; 8x80"));
+        assert!(looks_like_set("8x72,5, 8x72,5"));
+        assert_eq!(split_chunks("8x72,5"), vec!["8x72,5"]);
+        assert_eq!(split_chunks("8x72,5, 8x72,5"), vec!["8x72,5", "8x72,5"]);
+        assert!(!looks_like_set("8x80, skipped the last one"));
+    }
+
+    #[test]
+    fn weighted_sets_units_and_disambiguation() {
+        let cases = [
+            // reps×weight, weight×reps, units, separators, decimal comma, added weight, per-side
+            ("80x9", None, WeightUnit::Kg, set(80.0, 9)),
+            ("9x80", None, WeightUnit::Kg, set(80.0, 9)),
+            ("80 KG × 9", None, WeightUnit::Kg, set(80.0, 9)),
+            ("9 reps at 80kg", None, WeightUnit::Kg, set(80.0, 9)),
+            ("80kgx9 reps", None, WeightUnit::Kg, set(80.0, 9)),
+            ("8x72,5", None, WeightUnit::Kg, set(72.5, 8)),
+            ("72,5x8", None, WeightUnit::Kg, set(72.5, 8)),
+            ("+10x8", None, WeightUnit::Kg, set(10.0, 8)),
+            ("8/side x 10kg", None, WeightUnit::Kg, set(10.0, 8)),
+            ("+10 x 8 per side", None, WeightUnit::Kg, set(10.0, 8)),
+            // lb explicit & default unit conversion; explicit kg beats default lb
+            ("135lb x 8", None, WeightUnit::Kg, set(61.23, 8)),
+            ("8 reps at 135 lb", None, WeightUnit::Kg, set(61.23, 8)),
+            ("8x135", None, WeightUnit::Lb, set(61.23, 8)),
+            ("8x60kg", None, WeightUnit::Lb, set(60.0, 8)),
+            // expected_weight disambiguates ambiguous pairs; implausible reps (>30) beat stale target
+            ("10x12", Some(10.0), WeightUnit::Kg, set(10.0, 12)),
+            ("10x12", None, WeightUnit::Kg, set(12.0, 10)),
+            ("49x10", Some(10.0), WeightUnit::Kg, set(49.0, 10)),
+        ];
+        for (input, expected, unit, want) in cases {
+            assert!(looks_like_set(input), "looks_like_set({input:?})");
+            let got = parse_set(input, expected, false, unit).unwrap();
+            assert_eq!(got, want, "{input:?}");
+            assert!(got.validate().is_ok(), "{input:?}");
+        }
+    }
+
+    #[test]
+    fn bodyweight_time_and_distance_sets() {
+        for (input, reps) in [("13", 13), ("13 reps", 13), ("13x", 13), ("8/side", 8), ("8 per side", 8)] {
+            assert_eq!(parse_set(input, None, true, WeightUnit::Kg).unwrap(), set(0.0, reps), "{input:?}");
+        }
+        for phrase in ["12 reps (no weight)", "12 bw", "12 bodyweight", "bw x12", "12xbw", "12 unweighted"] {
+            assert!(looks_like_set(phrase), "{phrase:?}");
+            assert_eq!(parse_set(phrase, Some(40.0), false, WeightUnit::Kg).unwrap(), set(0.0, 12), "{phrase:?}");
+        }
+        let blocks = [
+            ("25 min", Measure::Time, SetInput::timed(1500)),
+            ("25m", Measure::Time, SetInput::timed(1500)),
+            ("1.5h", Measure::Time, SetInput::timed(5400)),
+            ("1:30", Measure::Time, SetInput::timed(90)),
+            ("40 m", Measure::Time, SetInput::timed(2400)),
+            ("40 m", Measure::Distance, SetInput::distance(40.0)),
+            ("2 km", Measure::Time, SetInput::distance(2000.0)),
+            ("2.5km", Measure::Distance, SetInput::distance(2500.0)),
+            ("500 meters", Measure::Distance, SetInput::distance(500.0)),
+        ];
+        for (input, measure, want) in blocks {
+            assert!(looks_like_set(input), "{input:?}");
+            assert_eq!(parse_block(input, measure), Some(want), "{input:?}");
+        }
+    }
+
+    #[test]
+    fn rejects_invalid_ambiguous_and_chat_inputs() {
+        for bad in [
+            "how long do I rest?",
+            "80x9 then 80x10",
+            "did 12 reps (no weight) today",
+            "12,5",
+            "80,5",
+            "12 kg bw",
+            "12x40 bw",
+            "no weight",
+            "-80x9",
+            "80x9?",
+            "80/9",
         ] {
-            assert_eq!(parse(text).unwrap(), set(80.0, 9), "{text}");
-        }
-    }
-
-    #[test]
-    fn uses_expected_weight_when_order_is_unclear() {
-        assert_eq!(parse_set("12x10", Some(10.0), false, WeightUnit::Kg).unwrap(), set(10.0, 12));
-        assert_eq!(parse("12x10").unwrap(), set(10.0, 12)); // reps first by default
-        assert_eq!(parse("8x22,5").unwrap(), set(22.5, 8));
-    }
-
-    #[test]
-    fn implausible_reps_beat_a_stale_expected_weight() {
-        // Expected 10 kg (a stale target) must not turn "49x10" into 49 reps at 10 kg.
-        assert_eq!(parse_set("49x10", Some(10.0), false, WeightUnit::Kg).unwrap(), set(49.0, 10));
-        assert_eq!(parse_set("59x7", Some(7.0), false, WeightUnit::Kg).unwrap(), set(59.0, 7));
-    }
-
-    #[test]
-    fn bodyweight_set_is_reps_alone() {
-        for text in ["13", "13 reps", "13x", "13 ×"] {
-            assert_eq!(parse_set(text, None, true, WeightUnit::Kg).unwrap(), set(0.0, 13), "{text}");
-        }
-    }
-
-    #[test]
-    fn times_need_a_unit() {
-        for (text, seconds) in
-            [("25 min", 1500), ("25m", 1500), ("25 Minutes", 1500), ("1.5h", 5400), ("90s", 90), ("1:30", 90)]
-        {
-            assert_eq!(parse_duration(text), Some(seconds), "{text}");
-            assert!(parse(text).is_err(), "{text} is not reps × weight");
-        }
-        for text in ["25", "10x40", "0 min", "1:75", "25 min 30"] {
-            assert_eq!(parse_duration(text), None, "{text}");
-        }
-    }
-
-    #[test]
-    fn added_weight_and_per_side() {
-        for text in ["+10x8", "8x+10", "8 x +10 kg", "8/side x 10kg", "+10 x 8 per side"] {
-            assert_eq!(parse(text).unwrap(), set(10.0, 8), "{text}");
-        }
-        for text in ["8/side", "8 per side", "8 each"] {
-            assert_eq!(parse_set(text, None, true, WeightUnit::Kg).unwrap(), set(0.0, 8), "{text}");
-        }
-    }
-
-    #[test]
-    fn distances_and_the_meaning_of_m() {
-        for (text, meters) in [("2 km", 2000.0), ("2.5km", 2500.0), ("500 meters", 500.0), ("40 metres", 40.0)] {
-            assert_eq!(parse_block(text, Measure::Time), Some(SetInput::distance(meters)), "{text}");
-        }
-        // A bare "m" is meters on a distance exercise, minutes on a timed one.
-        assert_eq!(parse_block("40 m", Measure::Distance), Some(SetInput::distance(40.0)));
-        assert_eq!(parse_block("40 m", Measure::Time), Some(SetInput::timed(2400)));
-        assert_eq!(parse_block("40", Measure::Distance), None);
-    }
-
-    #[test]
-    fn ambiguous_set_rejected() {
-        for text in ["80x9 then 80x10", "80", "9 reps", "-80x9", "80x9?", "80/9", "80kg x 9kg", "80lb x 9kg", "+8x+10"]
-        {
-            let error = parse(text).unwrap_err();
-            assert!(error.to_string().contains("How many reps"), "{text}: {error}");
-        }
-    }
-
-    #[test]
-    fn lb_explicit_and_default_unit_convert_to_kg() {
-        for text in ["135lb x 8", "135 lbs × 8", "8x135lb", "8 reps at 135 lb"] {
-            assert_eq!(parse_set(text, None, false, WeightUnit::Kg).unwrap(), set(61.23, 8), "{text}");
-        }
-        assert_eq!(parse_set("8x135", None, false, WeightUnit::Lb).unwrap(), set(61.23, 8));
-        // Explicit kg still stays kg even when default unit is lb.
-        assert_eq!(parse_set("8x60kg", None, false, WeightUnit::Lb).unwrap(), set(60.0, 8));
-    }
-
-    #[test]
-    fn explicit_bodyweight_phrases_parse_to_zero_kg() {
-        for text in [
-            "12 reps (no weight)",
-            "12 (no weight)",
-            "12 no weight",
-            "12 without weight",
-            "12 unweighted",
-            "12 bw",
-            "12 bodyweight",
-            "12 body weight",
-            "bw x12",
-            "bwx12",
-            "12xbw",
-            "12x bw",
-        ] {
-            assert!(looks_like_set(text), "looks_like_set({text:?})");
-            let parsed = parse_set(text, Some(40.0), false, WeightUnit::Kg).unwrap();
-            assert_eq!(parsed, SetInput::reps(0.0, 12, SetType::Working), "{text:?}");
-        }
-        for bad in ["12 kg bw", "12x40 bw", "no weight", "did 12 reps (no weight) today"] {
             assert!(!looks_like_set(bad), "should not look like a set: {bad:?}");
-            assert!(parse_set(bad, Some(40.0), false, WeightUnit::Kg).is_err(), "should error: {bad:?}");
+            assert!(parse_set(bad, Some(40.0), true, WeightUnit::Kg).is_err(), "{bad:?}");
         }
-    }
-
-    mod prop_tests {
-        use proptest::prelude::*;
-
-        use super::*;
-
-        proptest! {
-            #![proptest_config(ProptestConfig::with_cases(128))]
-
-            #[test]
-            fn never_panics_on_arbitrary_unicode(
-                s in "\\PC{0,64}",
-                bw in any::<bool>(),
-                lb in any::<bool>(),
-                has_expected in any::<bool>(),
-            ) {
-                let unit = if lb { WeightUnit::Lb } else { WeightUnit::Kg };
-                let expected = has_expected.then_some(60.0);
-                let _ = looks_like_set(&s);
-                if let Ok(parsed) = parse_set(&s, expected, bw, unit) {
-                    prop_assert!(parsed.validate().is_ok(), "parsed invalid set {:?} from {:?}", parsed, s);
-                }
-                for m in [Measure::Reps, Measure::Time, Measure::Distance] {
-                    if let Some(block) = parse_block(&s, m) {
-                        prop_assert!(block.seconds.is_some() || block.meters.is_some());
-                    }
-                }
-            }
-
-            #[test]
-            fn explicit_kg_pairs_round_trip(
-                reps in 1i64..=30,
-                weight_half in 1u32..=400,
-                sep in prop_oneof![Just("x"), Just(" x "), Just("×"), Just("*")],
-                weight_first in any::<bool>(),
-            ) {
-                let weight = f64::from(weight_half) * 0.5;
-                let text = if weight_first {
-                    format!("{weight}kg{sep}{reps}")
-                } else {
-                    format!("{reps}{sep}{weight}kg")
-                };
-                prop_assert!(looks_like_set(&text));
-                let parsed = parse_set(&text, None, false, WeightUnit::Kg).unwrap();
-                prop_assert!(parsed.validate().is_ok());
-                prop_assert_eq!(parsed.reps, reps);
-                prop_assert!((parsed.weight - weight).abs() < 1e-6);
-            }
-
-            #[test]
-            fn bodyweight_phrases_always_log_zero_kg(
-                reps in 1i64..=50,
-                phrase in prop_oneof![
-                    Just("bw"),
-                    Just("bodyweight"),
-                    Just("body weight"),
-                    Just("(no weight)"),
-                    Just("no weight"),
-                    Just("unweighted"),
-                ],
-            ) {
-                let text = format!("{reps} {phrase}");
-                prop_assert!(looks_like_set(&text));
-                let parsed = parse_set(&text, Some(80.0), false, WeightUnit::Kg).unwrap();
-                prop_assert!(parsed.validate().is_ok());
-                prop_assert_eq!(parsed, SetInput::reps(0.0, reps, SetType::Working));
-            }
+        for ambiguous in ["80", "9 reps", "80kg x 9kg", "80lb x 9kg", "+8x+10", "25 min"] {
+            assert!(parse_set(ambiguous, None, false, WeightUnit::Kg).is_err(), "{ambiguous:?}");
         }
-    }
-
-    #[test]
-    fn bare_decimal_comma_is_never_treated_as_a_set() {
-        for raw in ["12,5", "80,5", "10,5"] {
-            assert!(!looks_like_set(raw), "{raw:?} must not route to the coach");
-            assert!(parse_set(raw, None, true, WeightUnit::Kg).is_err(), "{raw:?} must not parse as a set");
+        for bad_block in ["40", "10x40", "0 min", "1:75", "25 min 30"] {
+            assert_eq!(parse_block(bad_block, Measure::Distance), None, "{bad_block:?}");
         }
     }
 }

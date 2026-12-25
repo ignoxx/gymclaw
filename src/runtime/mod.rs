@@ -76,6 +76,8 @@ pub struct OpenOptions {
     pub chat_model: String,
     pub vision_model: String,
     pub audio_model: String,
+    /// Optional model for silent post-turn memory curation (`None` disables curation).
+    pub curator_model: Option<String>,
 }
 
 /// A wired runtime ready to handle updates and run scheduled ticks/jobs.
@@ -136,6 +138,7 @@ pub fn open(opts: OpenOptions) -> Runtime {
         chat_model: opts.chat_model,
         vision_model: opts.vision_model,
         audio_model: opts.audio_model,
+        curator_model: opts.curator_model,
         coach: Some(coach.clone()),
         log: log.clone(),
         clock: Arc::new(Ts::now),
@@ -176,6 +179,7 @@ pub async fn serve(config: Config) -> Result<()> {
         chat_model: config.model.clone(),
         vision_model: config.model_vision,
         audio_model: config.model_audio,
+        curator_model: config.model_curator,
     });
 
     tracing::info!("gymclaw serving owner {} with {}", config.owner_id, config.model);
@@ -255,6 +259,7 @@ mod tests {
             chat_model: "test-chat".into(),
             vision_model: "test-vision".into(),
             audio_model: "test-audio".into(),
+            curator_model: None,
         });
         assert_eq!(Arc::strong_count(&rt.bot), 4);
         rt.bot.shutdown().await;

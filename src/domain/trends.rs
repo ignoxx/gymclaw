@@ -232,6 +232,39 @@ fn lift_line(history: &[&Outing]) -> Option<String> {
     Some(format!("{}: {}", latest.name, parts.join("; ")))
 }
 
+/// One-line coaching whisper shown on an exercise's first card when history reveals a real signal
+/// (stall, grinding stall, back-to-back easy sessions, or a >=12-day layoff). Returns `None` when
+/// training is progressing normally so cards stay clutter-free.
+pub fn cue(db: &Connection, exercise_id: &str, now: Ts) -> Result<Option<String>> {
+    let history = outings(db, Some(exercise_id))?;
+    let before: Vec<&Outing> = history.iter().filter(|o| o.at < now).collect();
+    let Some(latest) = before.last() else { return Ok(None) };
+    let days_since = (now - latest.at).as_hours() / 24;
+    if days_since >= 12 {
+        return Ok(Some(format!("💡 {days_since} days since last time — ease into set 1")));
+    }
+    let scores: Vec<f64> = before.iter().map(|o| score(&o.sets)).collect();
+    let n = scores.len();
+    let stalled = n > RECENT
+        && scores[n - RECENT..].iter().copied().fold(f64::MIN, f64::max)
+            <= scores[n.saturating_sub(2 * RECENT)..n - RECENT].iter().copied().fold(f64::MIN, f64::max);
+    let efforts: Vec<Option<Effort>> =
+        (0..n).map(|i| before[i].effort(recent_best(&before[i.saturating_sub(RECENT)..i]))).collect();
+    let grinding = efforts[n - 1] == Some(Effort::Grind);
+    if stalled {
+        return Ok(Some(if grinding {
+            format!("💡 Stalled {RECENT} sessions & grinding — try a 10% deload today")
+        } else {
+            format!("💡 Stalled {RECENT} sessions — push for +1 rep or a small bump")
+        }));
+    }
+    let easy = efforts.iter().rev().take_while(|e| **e == Some(Effort::Easy)).count();
+    if easy >= 2 {
+        return Ok(Some(format!("💡 Last {easy} sessions felt easy — push top of rep range")));
+    }
+    Ok(None)
+}
+
 /// Week-level trends for the Sunday wake: one line per lift trained in `week` that stalled, came easy
 /// twice in a row or ground out its sets, then hard sets per primary muscle against the 4 weeks before.
 /// A hard set is a working set of reps; warm-ups and timed work don't count.
@@ -377,5 +410,34 @@ mod tests {
         assert_eq!(line(&back), None);
         let easy = [outing(0, 60.0, &[12, 12, 12]), outing(3, 60.0, &[12, 12, 11])];
         assert_eq!(line(&easy).unwrap(), "Bench: 2 easy sessions in a row; last 60 kg × 12/12/11 on 8–10");
+    }
+
+    #[test]
+    fn cue_surfaces_layoff_and_stall_whispers() {
+        let db = crate::db::test::with_short_template();
+        let log_finished = |day: i64, weight: f64, reps: &[i64]| {
+            let at = Ts::parse("2026-10-01T10:00:00Z", None).unwrap() + jiff::SignedDuration::from_hours(day * 24);
+            let w = crate::domain::workout::start(&db, Some("short"), None, false, at, &format!("s-{day}")).unwrap();
+            let wid = w["data"]["workout_id"].as_str().unwrap().to_string();
+            for (i, r) in reps.iter().enumerate() {
+                let input = crate::domain::set_parser::SetInput::reps(weight, *r, crate::db::models::SetType::Working);
+                crate::domain::workout::log_set(&db, &wid, &input, at.mins(i as i64 + 1), &format!("l-{day}-{i}"))
+                    .unwrap();
+            }
+            crate::domain::audit::finish(&db, &wid, at.mins(30), &format!("f-{day}")).unwrap();
+        };
+        // Normal progression: no whisper.
+        log_finished(0, 80.0, &[10, 9]);
+        let day3 = Ts::parse("2026-10-04T10:00:00Z", None).unwrap();
+        assert_eq!(cue(&db, "bench", day3).unwrap(), None);
+        // 15-day layoff: layoff whisper.
+        let day15 = Ts::parse("2026-10-16T10:00:00Z", None).unwrap();
+        assert!(cue(&db, "bench", day15).unwrap().unwrap().contains("15 days since last time"));
+        // 4 flat sessions at 80 kg -> stall whisper.
+        log_finished(3, 80.0, &[10, 8]);
+        log_finished(6, 80.0, &[10, 8]);
+        log_finished(9, 80.0, &[10, 8]);
+        let day11 = Ts::parse("2026-10-12T10:00:00Z", None).unwrap();
+        assert!(cue(&db, "bench", day11).unwrap().unwrap().contains("Stalled 3 sessions"));
     }
 }

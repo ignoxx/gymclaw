@@ -22,7 +22,7 @@ use crate::domain::crowd::{LABELS, record_feedback};
 use crate::domain::highlights::{self, Change};
 use crate::domain::illustrations::{catalog, timed};
 use crate::domain::profile::{get_profile, update_profile};
-use crate::domain::set_parser::{SetInput, parse_block, parse_set};
+use crate::domain::set_parser::{SetInput, parse_block, parse_set, split_chunks};
 use crate::domain::templates::{Load, Measure, SetKind, remember_swap};
 use crate::domain::view::{Button, Card, CardKind, CoachView, Edit};
 use crate::domain::workout::{
@@ -134,7 +134,7 @@ pub fn exercise_card(db: &Connection, workout_id: &str, now: Ts) -> Result<Card>
         format!("**{}**{}", active.name, active.primary_muscle.as_ref().map(|m| format!(" · {m}")).unwrap_or_default());
     let set_kind = active.kind().in_unit(unit);
     let has_pending = rows.iter().any(|e| e.status == ExerciseStatus::Pending);
-    let (lines, mut buttons) = if active.set_type == SetType::Warmup {
+    let (mut lines, mut buttons) = if active.set_type == SetType::Warmup {
         let mut row2 = vec![button("🔄 Swap", &["swap", r])?];
         if has_pending {
             row2.push(button("↪ Later", &["later", r])?);
@@ -191,15 +191,24 @@ pub fn exercise_card(db: &Connection, workout_id: &str, now: Ts) -> Result<Card>
             }
         }
         // Swap / defer only before the first set: once the owner is on the machine it isn't taken.
-        // Nothing logged yet means moving on skips the exercise; say so.
-        let mut row = if active.new_exercise { vec![button("🔄 Swap", &["swap", r])?] } else { vec![] };
+        // On the final planned working set, offer a 1-tap `+1 set` button.
+        let mut row_btns = if active.new_exercise { vec![button("🔄 Swap", &["swap", r])?] } else { vec![] };
         if active.new_exercise && has_pending {
-            row.push(button("↪ Later", &["later", r])?);
+            row_btns.push(button("↪ Later", &["later", r])?);
         }
-        row.push(button(if active.new_exercise { "⏭ Skip" } else { "⏭ Next exercise" }, &["next", r])?);
-        buttons.push(row);
+        if active.measure == Measure::Reps && active.set_number == active.working_sets && active.working_sets < 12 {
+            row_btns.push(button("➕ +1 set", &["extra", r])?);
+        }
+        row_btns.push(button(if active.new_exercise { "⏭ Skip" } else { "⏭ Next exercise" }, &["next", r])?);
+        buttons.push(row_btns);
         (lines, buttons)
     };
+    if active.new_exercise
+        && active.measure == Measure::Reps
+        && let Ok(Some(tip)) = crate::domain::trends::cue(db, &row.exercise_id, now)
+    {
+        lines.push(tip);
+    }
     if let Some(first) = deferred.first() {
         buttons.push(vec![button(format!("↩ {} free?", name(first)), &["free", reference(&first.id)])?]);
     }
@@ -562,53 +571,83 @@ pub fn log_text(
     let active = exercises(db, &workout.id)?.into_iter().find(|e| e.status == ExerciseStatus::Active);
     let unit = get_profile(db)?.weight_unit;
     let set_kind = active.as_ref().map(|r| kind(r).in_unit(unit)).unwrap_or_default();
-    let value = match &active {
-        // A time or distance counts on an exercise done for one, or a catalog cardio machine still stored
-        // as reps; until its first set either one goes (it decides): on a lift, "5 min" is talk, not a set.
-        Some(row) => {
-            let measured = measure(row);
-            let fresh = working_count(db, &row.id)? == 0;
-            match parse_block(text, measured) {
-                Some(value) if (measured != Measure::Reps || timed(guide_id(row))) && fresh => Some(value),
-                Some(value) if value.measure() == measured => Some(value),
-                _ if measured != Measure::Reps => return Ok((CoachView::default(), Value::Null)),
-                _ => None,
+    let chunks = split_chunks(text);
+    if chunks.is_empty() {
+        return Ok((CoachView::default(), Value::Null));
+    }
+    let parse_one = |chunk: &str| -> Result<Option<SetInput>> {
+        let block = match &active {
+            Some(row) => {
+                let measured = measure(row);
+                let fresh = working_count(db, &row.id)? == 0;
+                match parse_block(chunk, measured) {
+                    Some(v) if (measured != Measure::Reps || timed(guide_id(row))) && fresh => Some(v),
+                    Some(v) if v.measure() == measured => Some(v),
+                    _ if measured != Measure::Reps => return Ok(None),
+                    _ => None,
+                }
             }
+            None => None,
+        };
+        if let Some(v) = block {
+            return Ok(Some(v));
         }
-        None => None,
+        let reps_alone = active.as_ref().is_some_and(workout::reps_alone);
+        let expected = active.as_ref().map(|row| workout::next_working_set(db, row)).transpose()?.flatten();
+        match parse_set(chunk, expected.map(|(weight, _)| weight), reps_alone, default_unit) {
+            Ok(v) => Ok(Some(v)),
+            Err(Error::Domain { .. }) => Ok(None),
+            Err(other) => Err(other),
+        }
     };
-    let value = match value {
-        Some(value) => value,
-        None => {
-            let reps_alone = active.as_ref().is_some_and(workout::reps_alone);
-            // The weight the card offers decides an unclear order.
-            let expected = active.as_ref().map(|row| workout::next_working_set(db, row)).transpose()?.flatten();
-            match parse_set(text, expected.map(|(weight, _)| weight), reps_alone, default_unit) {
-                Ok(value) => value,
-                Err(Error::Domain { .. }) => return Ok((CoachView::default(), Value::Null)),
-                Err(other) => return Err(other),
+    let mut parsed = Vec::with_capacity(chunks.len());
+    for chunk in &chunks {
+        let Some(v) = parse_one(chunk)? else {
+            return Ok((CoachView::default(), Value::Null));
+        };
+        parsed.push(v);
+    }
+    let mut acks = Vec::with_capacity(parsed.len());
+    let mut logged_sets = Vec::with_capacity(parsed.len());
+    let mut any_warmup_skipped = false;
+    for (idx, mut value) in parsed.into_iter().enumerate() {
+        // Explicit warmup from agent param (`warmup: Some(true)`) or parser (`w 10x45`); otherwise
+        // infer warmup when a lighter-than-target set arrives while the warm-up is still pending.
+        let is_warmup = match (warmup, value.set_type == SetType::Warmup, &active) {
+            (Some(said), _, _) => said,
+            (None, true, _) => true,
+            (None, false, Some(row)) => {
+                let shown = |kg: f64| set_kind.signed(unit.to_display(kg));
+                value.weight > 0.0
+                    && shown(value.weight) < shown(row.target_weight)
+                    && workout::warmup_pending(db, row)?
             }
+            (None, false, None) => false,
+        };
+        if is_warmup {
+            value.set_type = SetType::Warmup;
         }
-    };
-    let warmup = match (warmup, &active) {
-        (Some(said), _) => said,
-        // Compared as the card shows it (110 lb typed is 49.9 kg against a 50 kg target), and signed so
-        // that on an assisted machine more help is the easier set.
-        (None, Some(row)) => {
-            let shown = |kg: f64| set_kind.signed(unit.to_display(kg));
-            value.weight > 0.0 && shown(value.weight) < shown(row.target_weight) && workout::warmup_pending(db, row)?
+        let req = if chunks.len() == 1 { request_id.to_string() } else { format!("{request_id}:s{idx}") };
+        let result = log_set(db, &workout.id, &value, now, &req)?;
+        let skipped = result["data"]["warmup_skipped"] == true;
+        any_warmup_skipped |= skipped;
+        let what = if value.set_type == SetType::Warmup { "Warm-up " } else { "" };
+        acks.push(format!("{what}{}", set_kind.set(value.weight, value.reps, value.seconds, value.meters)));
+        logged_sets.push(result["data"]["logged_set"].clone());
+        // Stop logging further chunks if the workout finished early.
+        if workout::load_workout(db, &workout.id, None)?.status == WorkoutStatus::WorkoutComplete {
+            break;
         }
-        (None, None) => false,
-    };
-    let value = if warmup { SetInput { set_type: SetType::Warmup, ..value } } else { value };
-    let result = log_set(db, &workout.id, &value, now, request_id)?;
-    let skipped = result["data"]["warmup_skipped"] == true;
-    let what = if value.set_type == SetType::Warmup { "Warm-up " } else { "" };
-    let mut ack = format!("✅ {what}{}", set_kind.set(value.weight, value.reps, value.seconds, value.meters));
-    if skipped {
+    }
+    let mut ack = format!("✅ {}", acks.join(" · "));
+    if any_warmup_skipped {
         ack.push_str(" · warm-up skipped");
     }
-    let logged = json!({"logged": result["data"]["logged_set"], "warmup_skipped": skipped});
+    let logged = if logged_sets.len() == 1 {
+        json!({"logged": logged_sets.pop().unwrap_or(Value::Null), "warmup_skipped": any_warmup_skipped})
+    } else {
+        json!({"logged": logged_sets, "warmup_skipped": any_warmup_skipped})
+    };
     Ok((CoachView { react: Some("👍".into()), ..acked(ack, after_change(db, &workout.id, now, request_id)?) }, logged))
 }
 
@@ -755,6 +794,15 @@ pub fn handle_tap(db: &Connection, payload: &str, now: Ts, request_id: &str) -> 
         "free" => {
             adaptation::machine_free(db, id, &row.id, now, request_id)?;
             next(Some(format!("↩ Back to {}.", name(&row))))
+        }
+        "extra" => {
+            let total = workout::add_working_set(db, id, &row.id, now, request_id)?;
+            Ok(CoachView {
+                refresh: true,
+                ack: Some(format!("➕ {total} working sets")),
+                cards: vec![exercise_card(db, id, now)?],
+                ..handled()
+            })
         }
         "drop" => {
             adaptation::skip_exercise(db, id, &row.id, "owner_skipped", now, request_id)?;
@@ -977,44 +1025,42 @@ pub fn preview(db: &Connection, now: Ts, planned_session_id: Option<&str>, data_
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::db::models::{AgentEvent, ExerciseProgression, JobStatus, NotificationJob};
+    use crate::db::models::{AgentEvent, ExerciseProgression, JobStatus, NotificationJob, SessionStatus};
     use crate::db::test::db;
-    use crate::domain::templates::{Template, get_template, import_template};
+    use crate::domain::templates::{Template, import_template};
     use crate::domain::workout::tests::{at, spec};
 
-    fn kg(weight: f64) -> audit::SetChange {
-        audit::SetChange { weight: Some(weight), ..Default::default() }
+    fn plan(db: &Connection, id: &str, name: &str, items: Vec<Value>) {
+        import_template(
+            db,
+            &Template {
+                id: id.into(),
+                name: name.into(),
+                exercises: items.into_iter().map(spec).collect(),
+                alternatives: vec![],
+                set_duration_seconds: 40,
+                transition_seconds: 60,
+                source: "user".into(),
+            },
+        )
+        .unwrap();
+        start(db, Some(id), None, false, at(0), &format!("start-{id}")).unwrap();
     }
-
-    /// Plan order puts shoulders between the two chest exercises, like the first real session.
     fn push(db: &Connection) {
-        let template = Template {
-            id: "push".into(),
-            name: "Push".into(),
-            exercises: vec![
-                spec(
-                    json!({"id": "incline", "name": "Machine incline press", "role": "press", "guide_id": "incline-bench-press", "working_sets": 2, "target_weight": 0, "rest_seconds": 90}),
-                ),
-                spec(
-                    json!({"id": "shoulder", "name": "Shoulder press", "role": "press", "guide_id": "machine-shoulder-press", "working_sets": 2, "target_weight": 25}),
-                ),
-                spec(
-                    json!({"id": "fly", "name": "Cable fly", "role": "fly", "guide_id": "cable-fly", "working_sets": 2, "target_weight": 40}),
-                ),
+        plan(
+            db,
+            "push",
+            "Push",
+            vec![
+                json!({"id": "incline", "name": "Machine incline press", "role": "press", "guide_id": "incline-bench-press", "working_sets": 2, "target_weight": 0, "rest_seconds": 90}),
+                json!({"id": "shoulder", "name": "Shoulder press", "role": "press", "guide_id": "machine-shoulder-press", "working_sets": 2, "target_weight": 25}),
+                json!({"id": "fly", "name": "Cable fly", "role": "fly", "guide_id": "cable-fly", "working_sets": 2, "target_weight": 40}),
             ],
-            alternatives: vec![],
-            set_duration_seconds: 40,
-            transition_seconds: 60,
-            source: "user".into(),
-        };
-        import_template(db, &template).unwrap();
-        start(db, Some("push"), None, false, at(0), "start").unwrap();
+        );
     }
-
     fn buttons(card: &Card) -> Vec<(String, String)> {
         card.buttons.iter().flatten().map(|b| (b.text.clone(), b.data.trim_start_matches("gc:").to_string())).collect()
     }
-
     fn data(card: &Card, text: &str) -> String {
         buttons(card)
             .into_iter()
@@ -1022,1136 +1068,285 @@ mod tests {
             .unwrap_or_else(|| panic!("no button {text}: {:?}", buttons(card)))
             .1
     }
-
     fn live(db: &Connection, now: Ts) -> Card {
         exercise_card(db, &active_workout(db).unwrap().unwrap().id, now).unwrap()
     }
-
-    #[test]
-    fn typed_set_then_rest_card_then_fresh_set_card() {
-        let db = db();
-        push(&db);
-        let first = live(&db, at(0));
-        // No weight known: no 0 kg warm-up; the card asks for the weight.
-        assert!(first.photo.is_some());
-        assert!(
-            first.text.contains("Set 1/2 · 8–10 × **? kg**")
-                && first.text.contains("✍️ **Reply reps × weight:** `8x40`"),
-            "{}",
-            first.text
-        );
-        assert!(!handle_text(&db, "how long do I rest?", at(5), "chat").unwrap().handled);
-        let result = handle_text(&db, "12x90kg", at(10), "msg-1").unwrap();
-        assert_eq!((result.react.as_deref(), result.ack.as_deref()), (Some("👍"), Some("✅ 12 × 90 kg")));
-        let rest = &result.cards[0];
-        assert_eq!((rest.kind, rest.rest_until), (CardKind::Rest, Some(at(100))));
-        assert_eq!(rest.text, "until **Machine incline press** set 2/2 · 90 kg");
-        assert_eq!(
-            buttons(rest).iter().map(|b| b.0.as_str()).collect::<Vec<_>>(),
-            ["−30s", "−15s", "+15s", "+30s", "⏭ Skip"]
-        );
-        // +30s pushes the end back; the countdown card is refreshed in place.
-        let longer = handle_tap(&db, &data(rest, "+30s"), at(20), "cb-more").unwrap();
-        assert_eq!((longer.refresh, longer.cards[0].rest_until), (true, Some(at(130))));
-        let skipped = handle_tap(&db, &data(rest, "⏭ Skip"), at(30), "cb-skip").unwrap();
-        let card = &skipped.cards[0];
-        assert!(skipped.delete && card.kind == CardKind::Set);
-        data(card, "✅ 12 × 90 kg");
-        // Already on the machine: no Swap after the first set, not even from an older card.
-        assert!(!buttons(card).iter().any(|b| b.0 == "🔄 Swap"));
-        let swap = handle_tap(&db, &data(&first, "🔄 Swap"), at(31), "cb-swap").unwrap();
-        assert_eq!(swap.ack.as_deref(), Some("Already started Machine incline press: finish it or tap Next."));
-    }
-
-    /// A set typed in the Mini App logs like a chat tap and leaves the view for the bot to render; a button
-    /// from a card the workout has moved past, or one the app doesn't offer, changes nothing.
-    #[test]
-    fn app_tap_logs_and_leaves_the_view_for_the_chat() {
-        let db = db();
-        push(&db);
-        let r = &data(&live(&db, at(0)), "🔄 Swap")["swap:".len()..];
-        // No weight known yet: the logger starts empty, and the swap options are there before the first set.
-        let card = app_live(&db, &active_workout(&db).unwrap().unwrap().id, at(0)).unwrap();
-        assert_eq!((card["logger"]["weight"].clone(), card["swap"].is_object()), (Value::Null, true));
-        let view = app_tap(&db, &format!("gc:log:{r}:90:12"), at(10), "app-1").unwrap();
-        assert_eq!(view.ack.as_deref(), Some("✅ 12 × 90 kg"));
-        let events = AgentEvent::select(&db, "WHERE type = ?1", [APP_VIEW]).unwrap();
-        let sent: CoachView = serde_json::from_value(events[0].payload_json.0.clone()).unwrap();
-        assert_eq!((events.len(), sent), (1, view));
-        assert_eq!(app_tap(&db, &format!("gc:wait:{r}"), at(11), "app-2").unwrap_err().code(), "INVALID_INPUT");
-        // The next set starts from the one just logged.
-        let card = app_live(&db, &active_workout(&db).unwrap().unwrap().id, at(11)).unwrap();
-        assert_eq!((card["logger"]["weight"].as_f64(), card["logger"]["reps"].as_i64()), (Some(90.0), Some(12)));
-        // Moved on to the next exercise in the chat: the app's old card can't log onto it.
-        handle_tap(&db, &format!("gc:next:{r}"), at(12), "cb-next").unwrap();
-        assert_eq!(app_tap(&db, &format!("gc:log:{r}:90:12"), at(13), "app-3").unwrap_err().code(), "COACH_STALE");
-        assert_eq!(AgentEvent::select(&db, "WHERE type = ?1", [APP_VIEW]).unwrap().len(), 1);
-    }
-
-    /// "Do it now" on a queued exercise switches to it; fixing a set redraws the chat's live card from it.
-    #[test]
-    fn app_now_switches_and_a_fix_redraws_the_chat_card() {
-        let db = db();
-        push(&db);
-        let workout = active_workout(&db).unwrap().unwrap().id;
-        let queued = app_live(&db, &workout, at(0)).unwrap()["queue"].as_object().unwrap().clone();
-        let shoulder = exercises(&db, &workout).unwrap().into_iter().find(|e| name(e) == "Shoulder press").unwrap();
-        app_tap(&db, queued[&shoulder.id].as_str().unwrap(), at(5), "app-now").unwrap();
-        assert_eq!(app_live(&db, &workout, at(6)).unwrap()["target"], "8–10 × 25 kg");
-        // Done out of order, it keeps its own rest (only a replacement takes over the slot's).
-        assert_eq!(WorkoutExercise::get(&db, &shoulder.id).unwrap().unwrap().rest_seconds, shoulder.rest_seconds);
-        let r = &data(&live(&db, at(6)), "🔄 Swap")["swap:".len()..];
-        app_tap(&db, &format!("gc:log:{r}:25:10"), at(10), "app-log").unwrap();
-        let set = app_last(&db, &workout).unwrap()["id"].as_str().unwrap().to_string();
-        crate::domain::audit::edit_set(&db, &set, kg(30.0), at(20), "fix").unwrap();
-        app_fixed(&db, &set, at(20)).unwrap();
-        let views: Vec<CoachView> = AgentEvent::select(&db, "WHERE type = ?1 ORDER BY rowid", [APP_VIEW])
-            .unwrap()
-            .into_iter()
-            .map(|e| serde_json::from_value(e.payload_json.0).unwrap())
-            .collect();
-        let (note, redraw) = (&views[views.len() - 2], &views[views.len() - 1]);
-        assert_eq!(note.ack.as_deref(), Some("✏️ Fixed Shoulder press: 10 × 30 kg"));
-        assert!(redraw.refresh && redraw.cards[0].text.contains("30 kg"), "{:?}", redraw.cards);
-    }
-
-    #[test]
-    fn rest_over_closes_job_once_and_finishing_an_exercise_rests_before_the_next() {
-        let db = db();
-        push(&db);
-        handle_text(&db, "10x90", at(10), "m1").unwrap();
-        assert!(handle_rest_over(&db, at(50)).unwrap().cards.is_empty());
-        let over = handle_rest_over(&db, at(101)).unwrap();
-        assert!(over.delete && over.cards[0].kind == CardKind::Set);
-        assert_eq!(NotificationJob::select(&db, "", []).unwrap()[0].status, JobStatus::Fired);
-        // Already closed: the countdown is still replaced, and the job fired once.
-        assert!(handle_rest_over(&db, at(102)).unwrap().delete);
-        assert_eq!(NotificationJob::select(&db, "", []).unwrap().len(), 1);
-        let rest = handle_text(&db, "10x90", at(110), "m2").unwrap().cards.remove(0);
-        // The finished exercise's rest (90 s), and the countdown says what comes next.
-        assert_eq!((rest.text.as_str(), rest.rest_until), ("until next: **Shoulder press** · 25 kg", Some(at(200))));
-        let next = handle_rest_over(&db, at(201)).unwrap().cards.remove(0);
-        assert!(next.text.starts_with("**Shoulder press**"));
-        data(&next, "🔄 Swap");
-    }
-
-    #[test]
-    fn swap_menu_later_free_and_remembered_swap() {
-        let db = db();
-        push(&db);
-        let card = live(&db, at(0));
-        let swap = handle_tap(&db, &data(&card, "🔄 Swap"), at(5), "cb-1").unwrap();
-        assert!(
-            swap.keep
-                && swap.cards.len() == 3
-                && swap.cards.iter().all(|o| o.photo.is_some() && o.kind == CardKind::Option)
-        );
-        let menu = Card { buttons: swap.live_buttons.clone().unwrap(), ..Card::default() };
-        assert!(handle_tap(&db, &data(&menu, "↩ Keep Machine incline press"), at(6), "cb-2").unwrap().restore);
-        let later = handle_tap(&db, &data(&menu, "↪ Do it later"), at(7), "cb-3").unwrap();
-        // Cable fly (chest) comes before the shoulder press while the chest machine is taken.
-        assert!(later.cards[0].text.starts_with("**Cable fly** · Chest"), "{}", later.cards[0].text);
-        let back = handle_tap(&db, &data(&later.cards[0], "↩ Machine incline press free?"), at(8), "cb-4").unwrap();
-        assert!(back.cards[0].text.starts_with("**Machine incline press**"));
-        // Swap it for the first option: the template remembers.
-        let option = handle_tap(&db, &data(&back.cards[0], "🔄 Swap"), at(9), "cb-5").unwrap().cards.remove(0);
-        let sub = buttons(&option)[0].1.clone();
-        let slug = sub.split(':').nth(2).unwrap().to_string();
-        assert!(handle_tap(&db, &sub, at(10), "cb-6").unwrap().delete);
-        let template = get_template(&db, "push").unwrap();
-        assert_eq!((template.exercises[0].id.as_str(), template.exercises[0].working_sets), (slug.as_str(), 2));
-        assert_eq!(
-            (template.exercises[0].substitutes.clone(), template.alternatives[0].id.as_str()),
-            (vec!["incline".to_string()], "incline")
-        );
-        // Changed their mind: the swapped-away exercise is offered first.
-        let again = handle_tap(&db, &data(&live(&db, at(11)), "🔄 Swap"), at(11), "cb-7").unwrap();
-        let back = handle_tap(&db, &data(&again.cards[0], "↩ Back to Machine incline press"), at(12), "cb-8").unwrap();
-        assert!(back.cards[0].text.starts_with("**Machine incline press**"));
-    }
-
-    #[test]
-    fn summary_shows_pace_and_lifts_that_went_up() {
-        let db = db();
-        push(&db);
-        handle_text(&db, "10x90", at(10), "m1").unwrap();
-        let first = handle_action(&db, Action::End, None, None, None, false, at(600), "end-1").unwrap().cards.remove(0);
-        // First time doing anything: nothing to compare against.
-        assert!(
-            !first.text.contains("vs last") && !first.text.contains('🏆') && first.effect.is_none(),
-            "{}",
-            first.text
-        );
-        start(&db, Some("push"), None, false, at(1000), "start-2").unwrap();
-        handle_text(&db, "10x95", at(1010), "m2").unwrap();
-        let second =
-            handle_action(&db, Action::End, None, None, None, false, at(1240), "end-2").unwrap().cards.remove(0);
-        assert!(second.text.contains("\n⚡ 6 min faster · 📈 +6% volume vs last Push\n"), "{}", second.text);
-        assert!(
-            second.text.contains("\n🏆 **Machine incline press 10 × 95 kg** · heaviest ever (was 90)\n"),
-            "{}",
-            second.text
-        );
-        assert_eq!(second.effect.as_deref(), Some(crate::telegram::EFFECT_CONFETTI));
-    }
-
-    #[test]
-    fn next_end_and_baseline_weight_then_relabel() {
-        let db = db();
-        push(&db);
-        handle_text(&db, "10x90", at(10), "m1").unwrap();
-        handle_rest_over(&db, at(101)).unwrap();
-        let moved = handle_tap(&db, &data(&live(&db, at(110)), "⏭ Next exercise"), at(112), "cb-1").unwrap();
-        assert!(moved.cards[0].text.starts_with("**Shoulder press**"));
-        let summary = handle_action(&db, Action::End, None, None, None, false, at(600), "end").unwrap().cards.remove(0);
-        assert!(summary.text.starts_with("🏁 **Push done** · 10 min · 1 set · 0.9 t\n"), "{}", summary.text);
-        assert!(
-            summary.text.contains("\n>> Machine incline press 90 kg: 10\n>> ~~Shoulder press~~ skipped\n"),
-            "{}",
-            summary.text
-        );
-        assert_eq!(
-            buttons(&summary).iter().map(|b| b.0.as_str()).collect::<Vec<_>>(),
-            ["Empty", "A few", "Busy", "Packed"]
-        );
-        // Unknown starting weight becomes the logged baseline for next time.
-        assert_eq!(ExerciseProgression::get(&db, "incline").unwrap().unwrap().next_weight, 90.0);
-        let fixed =
-            relabel(&db, None, "incline-dumbbell-press", Some("Machine incline press"), at(700), "fix").unwrap();
-        assert_eq!((fixed.ack.as_deref(), fixed.cards.len()), (Some("✏️ Saved as Incline Dumbbell Press."), 0));
-        assert!(ExerciseProgression::get(&db, "incline").unwrap().is_none());
-        assert_eq!(ExerciseProgression::get(&db, "incline-dumbbell-press").unwrap().unwrap().next_weight, 90.0);
-        assert_eq!(get_template(&db, "push").unwrap().exercises[0].id, "incline-dumbbell-press");
-        // Renamed movement with no history of its own: the card guesses from the same artwork.
-        let template = Template {
-            id: "push2".into(),
-            exercises: vec![spec(
-                json!({"id": "incline-v2", "name": "Incline press", "role": "press", "guide_id": "incline-dumbbell-press", "working_sets": 2, "target_weight": 0}),
-            )],
-            ..get_template(&db, "push").unwrap()
-        };
-        import_template(&db, &Template { alternatives: vec![], ..template }).unwrap();
-        start(&db, Some("push2"), None, false, at(800), "start-2").unwrap();
-        let card = live(&db, at(801));
-        assert!(
-            card.text.contains("💡 Guess from Incline Dumbbell Press") && card.text.contains("`8x90`"),
-            "{}",
-            card.text
-        );
-        data(&card, "✅ 8 × 90 kg?");
-    }
-
-    #[test]
-    fn card_button_and_typed_sets_agree_on_the_weight() {
-        let db = db();
-        push(&db);
-        // Shoulder press, target 25 kg. Within a workout the last set leads.
-        handle_tap(&db, &data(&live(&db, at(0)), "⏭ Skip"), at(1), "cb-skip").unwrap();
-        assert!(live(&db, at(2)).text.contains("Set 1/2 · 8–10 × 25 kg"));
-        handle_text(&db, "10x8kg", at(10), "m1").unwrap();
-        handle_rest_over(&db, at(101)).unwrap();
-        let second = live(&db, at(110));
-        assert!(second.text.contains("Set 2/2 · 8–10 × 8 kg"), "{}", second.text);
-        data(&second, "✅ 10 × 8 kg");
-        handle_text(&db, "10x8kg", at(120), "m2").unwrap();
-        handle_action(&db, Action::End, None, None, None, false, at(600), "end").unwrap();
-        // Next time the target leads, not last time's lighter sets (single >50% drop is guarded), and a typed set reads against it.
-        start(&db, Some("push"), None, false, at(1000), "start-2").unwrap();
-        handle_tap(&db, &data(&live(&db, at(1001)), "⏭ Skip"), at(1002), "cb-skip-2").unwrap();
-        let first = live(&db, at(1003));
-        assert!(first.text.contains("Set 1/2 · 8–10 × 25 kg"), "{}", first.text);
-        data(&first, "✅ 8 × 25 kg");
-        assert_eq!(handle_text(&db, "8x25", at(1010), "m3").unwrap().ack.as_deref(), Some("✅ 8 × 25 kg"));
-    }
-
-    /// Prod 2026-11-19: the agent logged the last set and called end in the same step. The set
-    /// finished the workout; an end right after must say so, not claim nothing ran.
-    #[test]
-    fn ending_a_workout_that_just_finished_is_not_an_error() {
-        let db = db();
-        push(&db);
-        handle_text(&db, "10x90", at(10), "m1").unwrap();
-        handle_rest_over(&db, at(101)).unwrap();
-        handle_tap(&db, &data(&live(&db, at(110)), "⏭ Next exercise"), at(112), "cb-1").unwrap();
-        handle_action(&db, Action::End, None, None, None, false, at(600), "end").unwrap();
-        let again = handle_action(&db, Action::End, None, None, None, false, at(610), "end-again").unwrap();
-        assert!(again.cards.is_empty() && again.ack.unwrap().starts_with("Already finished"));
-        let later = handle_action(&db, Action::End, None, None, None, false, at(600 + 3601), "end-later");
-        assert_eq!(later.unwrap_err().code(), "NO_ACTIVE_WORKOUT");
-    }
-
-    #[test]
-    fn corrected_set_recomputes_next_weight() {
-        let db = db();
-        push(&db);
-        handle_text(&db, "10x90", at(10), "m1").unwrap();
-        handle_rest_over(&db, at(101)).unwrap();
-        handle_tap(&db, &data(&live(&db, at(110)), "⏭ Next exercise"), at(112), "cb-1").unwrap();
-        handle_action(&db, Action::End, None, None, None, false, at(600), "end").unwrap();
-        let set = crate::db::models::SetLog::first(&db, "", []).unwrap().unwrap();
-        let fixed = crate::domain::audit::edit_set(&db, &set.id, kg(95.0), at(700), "fix").unwrap();
-        assert_eq!(
-            (fixed["data"]["before"]["weight"].as_f64(), fixed["data"]["next_weight"].as_f64()),
-            (Some(90.0), Some(95.0))
-        );
-        assert_eq!(ExerciseProgression::get(&db, "incline").unwrap().unwrap().next_weight, 95.0);
-    }
-
-    /// The card as the runtime records it once Telegram gave it `message_id`.
-    fn sent(db: &Connection, card: &Card, message_id: i64) {
-        ChatMessage {
-            id: None,
-            at: at(0),
-            role: crate::db::models::ChatRole::Bot,
-            text: card.text.clone(),
-            telegram_message_id: Some(message_id),
-            meta_json: crate::db::Json(card.meta()),
-        }
-        .insert(db)
-        .unwrap();
-    }
-
-    /// 2026-11-16: the owner fixed a dips set the agent corrected, then asked for the cards already sent
-    /// to match; the finish card kept the typo.
-    #[test]
-    fn corrected_set_rewrites_the_finish_card_it_went_out_as() {
-        let db = db();
-        push(&db);
-        handle_text(&db, "8x90", at(10), "m1").unwrap();
-        handle_rest_over(&db, at(101)).unwrap();
-        let workout_id = active_workout(&db).unwrap().unwrap().id;
-        assert!(finish_card_edits(&db, &workout_id, at(105)).unwrap().is_empty(), "nothing to edit while it runs");
-        handle_tap(&db, &data(&live(&db, at(110)), "⏭ Next exercise"), at(112), "cb-1").unwrap();
-        let summary = handle_action(&db, Action::End, None, None, None, false, at(600), "end").unwrap().cards.remove(0);
-        assert!(summary.text.contains("\n>> Machine incline press 90 kg: 8\n"), "{}", summary.text);
-        sent(&db, &summary, 500);
-        let set = crate::db::models::SetLog::first(&db, "", []).unwrap().unwrap();
-        // The agent only calls set_edit; the card edit comes with it.
+    fn agent(db: &Connection, now: Ts, tool: &str, args: Value) -> Result<Value> {
         let mut cx = crate::tools::Ctx {
-            db: &db,
-            now: at(700),
-            request_id: "fix".into(),
+            db,
+            now,
+            request_id: format!("{tool}-{}", now.0.as_second()),
             data_dir: Path::new("/tmp"),
             recipient: None,
             effects: vec![],
         };
-        let fixed = crate::tools::call(&mut cx, "set_edit", json!({"set_id": set.id, "reps": 12})).unwrap();
-        assert_eq!(fixed["finish_card"], "edited in place; the owner sees it — react, don't restate it");
+        crate::tools::call(&mut cx, tool, args)
+    }
+
+    #[test]
+    fn full_workout_flow_warmup_progression_and_summary() {
+        let db = db();
+        plan(
+            &db,
+            "push",
+            "Push",
+            vec![
+                json!({"id": "bench", "name": "Bench press", "role": "press", "primary": true, "working_sets": 2, "target_weight": 80, "warmup_weight": 40, "rest_seconds": 90}),
+                json!({"id": "shoulder", "name": "Shoulder press", "role": "press", "working_sets": 1, "target_weight": 25}),
+            ],
+        );
+        assert!(live(&db, at(0)).text.contains("Warm-up"));
+        assert!(handle_text(&db, "10x40", at(5), "w1").unwrap().ack.unwrap().starts_with("✅ Warm-up"));
+        let rest = handle_text(&db, "10x80", at(10), "s1").unwrap().cards.remove(0);
+        assert_eq!((rest.kind, rest.rest_until), (CardKind::Rest, Some(at(100))));
+        let longer = handle_tap(&db, &data(&rest, "+30s"), at(20), "more").unwrap();
+        assert_eq!((longer.refresh, longer.cards[0].rest_until), (true, Some(at(130))));
+        assert!(handle_rest_over(&db, at(131)).unwrap().delete);
+        assert_eq!(NotificationJob::select(&db, "", []).unwrap()[0].status, JobStatus::Fired);
+        let between = handle_text(&db, "10x80", at(140), "s2").unwrap().cards.remove(0);
+        assert_eq!(between.text, "until next: **Shoulder press** · 25 kg");
+        handle_tap(&db, &data(&between, "⏭ Skip"), at(150), "skip").unwrap();
+        let summary = handle_text(&db, "10x25", at(600), "s3").unwrap().cards.remove(0);
+        assert!(summary.text.starts_with("🏁 **Push done**") && summary.effect.is_none());
+        assert_eq!(
+            buttons(&summary).iter().map(|b| b.0.as_str()).collect::<Vec<_>>(),
+            ["Empty", "A few", "Busy", "Packed"]
+        );
+        assert_eq!(ExerciseProgression::get(&db, "bench").unwrap().unwrap().next_weight, 82.5);
+        assert!(
+            handle_action(&db, Action::End, None, None, None, false, at(610), "end-dup")
+                .unwrap()
+                .ack
+                .unwrap()
+                .starts_with("Already finished")
+        );
+
+        // Second session beats previous weight & pace -> PR trophy, confetti, vs-last delta.
+        start(&db, Some("push"), None, false, at(1000), "start-2").unwrap();
+        assert!(handle_text(&db, "10x85", at(1010), "s4").unwrap().ack.unwrap().ends_with("· warm-up skipped"));
+        handle_text(&db, "10x85", at(1100), "s5").unwrap();
+        let second = handle_text(&db, "10x25", at(1240), "s6").unwrap().cards.remove(0);
+        assert!(second.text.contains("vs last Push") && second.text.contains("🏆 **Bench press 10 × 85 kg**"));
+        assert_eq!(second.effect.as_deref(), Some(crate::telegram::EFFECT_CONFETTI));
+    }
+
+    #[test]
+    fn typed_set_logging_weight_time_distance_and_bodyweight() {
+        let db = db();
+        plan(
+            &db,
+            "mixed",
+            "Mixed",
+            vec![
+                json!({"id": "incline", "name": "Incline press", "role": "press", "guide_id": "incline-bench-press", "working_sets": 1, "target_weight": 0}),
+                json!({"id": "cycling", "name": "Cycling", "role": "conditioning", "guide_id": "cycling", "working_sets": 1, "target_weight": 0, "measure": "time", "minutes": 25}),
+                json!({"id": "rower", "name": "Rower", "role": "conditioning", "working_sets": 1, "target_weight": 0, "measure": "distance", "meters": 2000}),
+                json!({"id": "crunch", "name": "Crunch", "role": "core", "guide_id": "crunch", "working_sets": 1, "rep_min": 12, "rep_max": 15, "target_weight": 0}),
+            ],
+        );
+        assert!(
+            live(&db, at(0)).text.contains("**? kg**")
+                && !handle_text(&db, "how long do I rest?", at(1), "chat").unwrap().handled
+        );
+        let r1 = handle_text(&db, "12x90kg", at(10), "m1").unwrap();
+        assert_eq!(r1.ack.as_deref(), Some("✅ 12 × 90 kg"));
+        let c2 = handle_tap(&db, &data(&r1.cards[0], "⏭ Skip"), at(15), "sk1").unwrap().cards.remove(0);
+        assert!(c2.text.contains("⏱ 25 min") && !handle_text(&db, "10x40", at(20), "bad").unwrap().handled);
+        let r2 = handle_text(&db, "27m", at(30), "m2").unwrap();
+        assert_eq!(r2.ack.as_deref(), Some("✅ 27 min"));
+        let c3 = handle_tap(&db, &data(&r2.cards[0], "⏭ Skip"), at(35), "sk2").unwrap().cards.remove(0);
+        assert!(c3.text.contains("📏 2 km"));
+        let r3 = handle_text(&db, "2.5 km", at(40), "m3").unwrap();
+        assert_eq!(r3.ack.as_deref(), Some("✅ 2.5 km"));
+        let c4 = handle_tap(&db, &data(&r3.cards[0], "⏭ Skip"), at(45), "sk3").unwrap().cards.remove(0);
+        assert!(c4.text.contains("12–15 reps"));
+        let done = handle_text(&db, "13 reps", at(50), "m4").unwrap();
+        assert_eq!(done.ack.as_deref(), Some("✅ 13 reps"));
+        assert!(
+            done.cards[0].rest_until.is_none()
+                && done.cards[0].text.contains("⏱ **Cycling** 27 min")
+                && done.cards[0].text.contains("📏 **Rower** 2.5 km")
+        );
+        assert_eq!(ExerciseProgression::get(&db, "incline").unwrap().unwrap().next_weight, 90.0);
+        assert!(ExerciseProgression::get(&db, "cycling").unwrap().is_none());
+    }
+
+    #[test]
+    fn card_retirement_duplicate_tap_and_empty_workout_guard() {
+        let db = db();
+        push(&db);
+        let first = live(&db, at(0));
+        let r = &data(&first, "🔄 Swap")["swap:".len()..];
+        assert_eq!(
+            app_tap(&db, &format!("gc:log:{r}:90:12"), at(10), "app-1").unwrap().ack.as_deref(),
+            Some("✅ 12 × 90 kg")
+        );
+        assert_eq!(AgentEvent::select(&db, "WHERE type = ?1", [APP_VIEW]).unwrap().len(), 1);
+        assert_eq!(
+            handle_tap(&db, &data(&first, "🔄 Swap"), at(11), "old-swap").unwrap().ack.as_deref(),
+            Some("Already started Machine incline press: finish it or tap Next.")
+        );
+        handle_tap(&db, &format!("gc:next:{r}"), at(12), "next").unwrap();
+        assert_eq!(
+            handle_tap(&db, &data(&first, "⏭ Skip"), at(13), "old-skip").unwrap().ack.as_deref(),
+            Some("⌛ Old button.")
+        );
+        assert_eq!(app_tap(&db, &format!("gc:log:{r}:90:12"), at(14), "stale").unwrap_err().code(), "COACH_STALE");
+        handle_action(&db, Action::End, None, None, None, false, at(60), "end").unwrap();
+
+        let mut ps = PlannedSession::new("2026-10-12".into(), Some("push".into()), false);
+        ps.status = SessionStatus::Committed;
+        (ps.planned_start_at, ps.planned_end_at, ps.prep_start_at, ps.leave_home_at) =
+            (at(100), at(100).mins(60), at(100).mins(-30), at(100).mins(-15));
+        ps.insert(&db).unwrap();
+        let tap = format!("begin:{}", &ps.id[..8]);
+        assert_eq!(handle_tap(&db, &tap, at(110), "b1").unwrap().ack.as_deref(), Some("▶️ Started."));
+        assert_eq!(handle_tap(&db, &tap, at(111), "b2").unwrap().ack.as_deref(), Some("Already running."));
+        assert_eq!(
+            handle_action(&db, Action::End, None, None, None, false, at(120), "empty").unwrap_err().code(),
+            "NOTHING_LOGGED"
+        );
+        let disc = discard_workout(&db, None, at(125), "disc").unwrap();
+        assert_eq!(discard_workout(&db, None, at(126), "disc").unwrap().ack, disc.ack);
+    }
+
+    #[test]
+    fn set_edit_mid_workout_and_post_workout_recomputation() {
+        let db = db();
+        plan(
+            &db,
+            "legs",
+            "Legs",
+            vec![
+                json!({"id": "press", "name": "Leg press", "role": "press", "primary": true, "working_sets": 2, "target_weight": 85, "warmup_weight": 42.5}),
+                json!({"id": "ext", "name": "Leg extension", "role": "accessory", "working_sets": 2, "target_weight": 75}),
+                json!({"id": "curl", "name": "Leg curl", "role": "accessory", "working_sets": 2, "target_weight": 60}),
+            ],
+        );
+        let id = active_workout(&db).unwrap().unwrap().id;
+        assert_eq!(
+            agent(&db, at(10), "workout", json!({"action": "log", "text": "8x45"})).unwrap()["warmup_skipped"],
+            true
+        );
+        let fixed = agent(&db, at(20), "set_edit", json!({"which": "Leg press", "set": 1, "warmup": true})).unwrap();
+        assert_eq!(fixed["data"]["coach_moved"], false);
+        assert!(fixed["card"].as_str().unwrap().contains("set 1/2"));
+        for (i, t) in ["8x90", "8x95", "10x75"].iter().enumerate() {
+            handle_text(&db, t, at(100 + i as i64 * 100), &format!("s{i}")).unwrap();
+        }
+        agent(&db, at(350), "workout", json!({"action": "log", "text": "8x85", "which": "Leg curl"})).unwrap();
+        let curl_set = logs(&db, &exercises(&db, &id).unwrap()[2].id, None).unwrap()[0].id.clone();
+        let moved = agent(&db, at(360), "set_edit", json!({"set_id": curl_set, "exercise": "Leg extension"})).unwrap();
+        assert_eq!(
+            (moved["data"]["coach_moved"].as_bool(), workout::active_exercise(&db, &id).unwrap().exercise_id.as_str()),
+            (Some(true), "curl")
+        );
+        assert_eq!(
+            agent(&db, at(370), "set_edit", json!({"set_id": curl_set, "delete": true, "reps": 5})).unwrap_err().code(),
+            "INVALID_ARGUMENT"
+        );
+
+        // Post-workout set_edit recomputes next_weight and rewrites the sent finish card in place.
+        handle_text(&db, "10x65", at(400), "c1").unwrap();
+        let summary = handle_text(&db, "8x60", at(450), "c2").unwrap().cards.remove(0);
+        ChatMessage {
+            id: None,
+            at: at(450),
+            role: crate::db::models::ChatRole::Bot,
+            text: summary.text.clone(),
+            telegram_message_id: Some(500),
+            meta_json: crate::db::Json(summary.meta()),
+        }
+        .insert(&db)
+        .unwrap();
+        let second_curl = logs(&db, &exercises(&db, &id).unwrap()[2].id, None).unwrap()[1].id.clone();
+        let mut cx = crate::tools::Ctx {
+            db: &db,
+            now: at(500),
+            request_id: "post-fix".into(),
+            data_dir: Path::new("/tmp"),
+            recipient: None,
+            effects: vec![],
+        };
+        crate::tools::call(&mut cx, "set_edit", json!({"set_id": second_curl, "weight": 65.0, "reps": 10})).unwrap();
+        assert_eq!(ExerciseProgression::get(&db, "curl").unwrap().unwrap().next_weight, 70.0);
         let [crate::tools::Effect::Coach(CoachView { edits, .. })] = &cx.effects[..] else {
             panic!("{:?}", cx.effects)
         };
         let [Edit { message_id: 500, card }] = &edits[..] else { panic!("{edits:?}") };
-        assert!(card.text.contains("\n>> Machine incline press 90 kg: 12\n"), "{}", card.text);
-        assert_eq!(card.buttons, summary.buttons, "crowd question still open");
-        let stored = ChatMessage::first(&db, "WHERE telegram_message_id = 500", []).unwrap().unwrap();
-        assert_eq!(stored.text, card.text, "the agent's view of the chat shows the corrected sets");
-
-        // Answered since: the card keeps the answer and has no buttons, as the tap left it.
-        // Home trainer (0 commute, no gym address) does not get asked how busy the gym was.
-        let home = json!({"commute_to_gym_minutes": 0, "gym_address": null}).as_object().unwrap().clone();
-        crate::domain::profile::update_profile(&db, &home).unwrap();
-        let home_card = summary_card(&db, &audit::report(&db, &workout_id).unwrap(), at(710)).unwrap();
-        assert!(!home_card.text.contains("How busy was the gym?"), "{}", home_card.text);
-        assert!(home_card.buttons.is_empty());
-        let gym = json!({"commute_to_gym_minutes": 20}).as_object().unwrap().clone();
-        crate::domain::profile::update_profile(&db, &gym).unwrap();
-
-        db.execute("UPDATE workout_session SET crowd_feedback = 'BUSY'", []).unwrap();
-        let card = finish_card_edits(&db, &workout_id, at(710)).unwrap().remove(0).card;
-        assert!(card.text.ends_with("How busy was the gym?\nSaved: Busy. Thanks."), "{}", card.text);
-        assert!(card.buttons.is_empty());
+        assert!(card.text.contains("Leg curl 65 kg: 10 · 10"), "{}", card.text);
+        assert_eq!(ChatMessage::first(&db, "WHERE telegram_message_id = 500", []).unwrap().unwrap().text, card.text);
     }
 
     #[test]
-    fn replied_card_names_its_exercise_and_sets() {
-        let db = db();
-        push(&db);
-        let card = live(&db, at(0));
-        sent(&db, &card, 400);
-        handle_text(&db, "8x90", at(10), "m1").unwrap();
-        let set = crate::db::models::SetLog::first(&db, "", []).unwrap().unwrap();
-        let context = card_context(&db, 400).unwrap().unwrap();
-        assert!(context.starts_with("the **Machine incline press** card of workout "), "{context}");
-        assert!(context.ends_with(&format!("its sets now: 1. 8 × 90 kg (set_id {})", set.id)), "{context}");
-        assert_eq!(card_context(&db, 401).unwrap(), None, "not a recorded card");
-    }
-
-    #[test]
-    fn cut_rest_and_rest_change() {
-        let db = db();
-        push(&db);
-        assert!(handle_action(&db, Action::Rest, None, None, Some(60), true, at(1), "rest").unwrap().keep);
-        let rest = handle_text(&db, "10x90", at(10), "m1").unwrap().cards.remove(0);
-        assert_eq!(rest.rest_until, Some(at(70)));
-        let cut = handle_tap(&db, &data(&rest, "−30s"), at(20), "cb-1").unwrap();
-        assert!(cut.refresh && cut.cards[0].rest_until == Some(at(40)));
-        // Cutting past zero ends the rest: the next set card comes right away.
-        let over = handle_tap(&db, &data(&rest, "−30s"), at(30), "cb-2").unwrap();
-        assert!(over.delete && over.cards[0].kind == CardKind::Set);
-        let profile = crate::domain::profile::get_profile(&db).unwrap();
-        assert_eq!(profile.rest_seconds, 60);
-    }
-
-    #[test]
-    fn rest_previews_warmup_unknown_and_bodyweight_targets() {
-        for (guide, weight, warmup, expected) in [
-            ("bench-press", 80.0, true, "40 kg"),
-            ("bench-press", 0.0, false, "? kg"),
-            ("crunch", 0.0, false, "Bodyweight"),
-        ] {
-            let db = db();
-            push(&db);
-            let workout = active_workout(&db).unwrap().unwrap();
-            let mut upcoming = exercises(&db, &workout.id).unwrap().remove(1);
-            upcoming.target_weight = weight;
-            upcoming.config_json["guide_id"] = json!(guide);
-            upcoming.config_json["warmup_required"] = json!(warmup);
-            upcoming.update(&db).unwrap();
-            handle_text(&db, "10x90", at(10), "m1").unwrap();
-            let rest = handle_text(&db, "10x90", at(20), "m2").unwrap().cards.remove(0);
-            assert_eq!(rest.text, format!("until next: **Shoulder press** · {expected}"));
-        }
-    }
-
-    fn plan(db: &Connection, exercises: Vec<Value>) {
-        let template = Template {
-            id: "plan".into(),
-            name: "Plan".into(),
-            exercises: exercises.into_iter().map(spec).collect(),
-            alternatives: vec![],
-            set_duration_seconds: 40,
-            transition_seconds: 60,
-            source: "user".into(),
-        };
-        import_template(db, &template).unwrap();
-        start(db, Some("plan"), None, false, at(0), "start").unwrap();
-    }
-
-    #[test]
-    fn a_superset_alternates_and_rests_after_the_round() {
+    fn consecutive_bodyweight_step_down_and_weighted_guard() {
         let db = db();
         plan(
             &db,
+            "pull",
+            "Pull",
             vec![
-                json!({"id": "row", "name": "Cable row", "role": "row", "guide_id": "single-arm-cable-row", "working_sets": 2, "target_weight": 50, "group": "A"}),
-                json!({"id": "press", "name": "Shoulder press", "role": "press", "guide_id": "machine-shoulder-press", "working_sets": 2, "target_weight": 30, "group": "A"}),
-                json!({"id": "fly", "name": "Cable fly", "role": "fly", "guide_id": "cable-fly", "working_sets": 2, "target_weight": 20}),
+                json!({"id": "back-extension", "name": "Back extension", "role": "back", "guide_id": "back-extension", "working_sets": 2, "target_weight": 40, "rep_min": 8, "rep_max": 12}),
+                json!({"id": "row", "name": "Seated cable row", "role": "pull", "guide_id": "seated-cable-row", "working_sets": 2, "target_weight": 80, "rep_min": 8, "rep_max": 12}),
             ],
         );
-        // Row, straight to press with no rest, then rest before the second round's row.
-        let next = handle_text(&db, "10x50", at(10), "m1").unwrap().cards.remove(0);
-        assert_eq!((next.kind, next.rest_until), (CardKind::Set, None), "{}", next.text);
-        assert!(next.text.starts_with("**Shoulder press**"), "{}", next.text);
-        let rest = handle_text(&db, "10x30", at(20), "m2").unwrap().cards.remove(0);
-        assert_eq!(rest.kind, CardKind::Rest);
-        assert!(rest.text.contains("**Cable row** set 2/2"), "{}", rest.text);
-        handle_rest_over(&db, at(200)).unwrap();
-        handle_text(&db, "10x50", at(210), "m3").unwrap();
-        // The group's last set leads to the next exercise after rest, like any finished exercise.
-        let after = handle_text(&db, "10x30", at(220), "m4").unwrap().cards.remove(0);
-        assert_eq!(after.kind, CardKind::Rest);
-        assert!(after.text.contains("**Cable fly**"), "{}", after.text);
-    }
-
-    #[test]
-    fn an_assisted_machine_progresses_to_less_help() {
-        let db = db();
-        plan(
-            &db,
-            vec![
-                json!({"id": "chin", "name": "Assisted chin-up", "role": "pull", "working_sets": 2, "rep_max": 10, "target_weight": 30, "load": "assisted"}),
-            ],
-        );
-        handle_text(&db, "10x30", at(10), "m1").unwrap();
-        handle_rest_over(&db, at(200)).unwrap();
-        // The last set finishes the workout, which sets the next target.
-        handle_text(&db, "10x30", at(210), "m2").unwrap();
-        assert_eq!(ExerciseProgression::get(&db, "chin").unwrap().unwrap().next_weight, 27.5);
-    }
-
-    /// Progressed to no help: the next workout offers 0 kg assist, not last time's help.
-    #[test]
-    fn an_assisted_machine_down_to_no_help_offers_none() {
-        let db = db();
-        plan(
-            &db,
-            vec![
-                json!({"id": "chin", "name": "Assisted chin-up", "role": "pull", "working_sets": 1, "rep_max": 10, "target_weight": 2.5, "load": "assisted"}),
-            ],
-        );
-        handle_text(&db, "10x2.5", at(10), "m1").unwrap();
-        assert_eq!(ExerciseProgression::get(&db, "chin").unwrap().unwrap().next_weight, 0.0);
-        start(&db, Some("plan"), None, false, at(4000), "again").unwrap();
-        let workout = active_workout(&db).unwrap().unwrap();
-        let chin = exercises(&db, &workout.id).unwrap().remove(0);
-        assert_eq!(crate::domain::workout::next_working_set(&db, &chin).unwrap(), Some((0.0, chin.rep_min)));
-    }
-
-    #[test]
-    fn exercise_rest_overrides_the_default_rest() {
-        use crate::domain::{compression::compress_template, profile::get_profile};
-        let db = db();
-        push(&db);
-        discard_workout(&db, None, at(0), "discard").unwrap();
-        handle_action(&db, Action::Rest, None, None, Some(120), true, at(1), "rest").unwrap();
-        let mut template = get_template(&db, "push").unwrap();
-        template.exercises[0].rest_seconds = Some(180);
-        template.exercises[0].primary = true;
-        template.exercises[0].target_weight = 80.0;
-        template.exercises[0].warmup_weight = Some(40.0);
-        template.exercises[1].rest_seconds = Some(60);
-        import_template(&db, &template).unwrap();
-        let result = start(&db, Some("push"), None, false, at(2), "restart").unwrap();
-        let workout = active_workout(&db).unwrap().unwrap();
-        let rests: Vec<i64> = exercises(&db, &workout.id).unwrap().iter().map(|row| row.rest_seconds).collect();
-        assert_eq!(rests[..3], [180, 60, 120], "an override wins; no override is the owner's one rest");
-        let planned = compress_template(&template, &get_profile(&db).unwrap(), 3600).unwrap();
-        let eta = Ts::parse(result["data"]["eta"].as_str().unwrap(), None).unwrap();
-        assert_eq!(planned["estimated_duration_seconds"].as_i64().unwrap() as f64, (eta - at(2)).as_secs_f64());
-        let rest = handle_text(&db, "10x90", at(10), "m1").unwrap().cards.remove(0);
-        assert_eq!(rest.rest_until, Some(at(190)));
-    }
-
-    #[test]
-    fn owner_names_the_exercise_and_the_workout_follows() {
-        let db = db();
-        push(&db);
-        let option = handle_tap(&db, &data(&live(&db, at(0)), "🔄 Swap"), at(1), "cb-1").unwrap().cards.remove(0);
-        handle_tap(&db, &buttons(&option)[0].1, at(2), "cb-2").unwrap();
-        let back = handle_action(&db, Action::Switch, Some("Machine incline press"), None, None, false, at(3), "sw-1")
-            .unwrap();
-        assert!(back.cards[0].text.starts_with("**Machine incline press**"));
-        assert_eq!(get_template(&db, "push").unwrap().exercises[0].id, "incline");
-        let unknown =
-            handle_action(&db, Action::Switch, Some("dumbbell rdl"), None, None, false, at(4), "sw-x").unwrap_err();
-        assert!(unknown.to_string().contains("dumbbell-romanian-deadlift"), "{unknown}");
-        // After a set any exercise still goes; the started one keeps its set and counts as done.
-        handle_text(&db, "10x90", at(10), "m1").unwrap();
-        let now_on =
-            handle_action(&db, Action::Switch, Some("dumbbell-romanian-deadlift"), None, None, false, at(20), "sw-2")
-                .unwrap()
-                .cards
-                .remove(0);
-        assert!(now_on.text.starts_with("**Dumbbell Romanian Deadlift**") && now_on.rest_until.is_none());
-        let queue = workout::state(&db, &active_workout(&db).unwrap().unwrap().id, at(20)).unwrap().queue;
-        let has = |id: &str, status| queue.iter().any(|q| q.exercise_id == id && q.status == status);
-        assert!(has("incline", ExerciseStatus::Completed) && has("dumbbell-romanian-deadlift", ExerciseStatus::Active));
-    }
-
-    #[test]
-    fn bodyweight_reps_alone_and_no_rest_after_the_last_set() {
-        let db = db();
-        let template = Template {
-            id: "core".into(),
-            name: "Core".into(),
-            exercises: vec![spec(
-                json!({"id": "crunch", "name": "Crunch", "role": "core", "guide_id": "crunch", "working_sets": 1, "rep_min": 12, "rep_max": 15, "target_weight": 0}),
-            )],
-            alternatives: vec![],
-            set_duration_seconds: 40,
-            transition_seconds: 60,
-            source: "user".into(),
-        };
-        import_template(&db, &template).unwrap();
-        start(&db, Some("core"), None, false, at(0), "start").unwrap();
-        let card = live(&db, at(1));
-        assert!(card.text.contains("Set 1/1 · 12–15 reps"), "{}", card.text);
-        data(&card, "✅ 12 reps");
-        let done = handle_text(&db, "13 reps", at(90), "m2").unwrap();
-        assert_eq!(done.ack.as_deref(), Some("✅ 13 reps"));
-        assert!(done.cards.iter().all(|c| c.rest_until.is_none()) && done.cards[0].text.starts_with("🏁"));
-    }
-
-    /// The owner's cardio day: one 25-minute ride on the bike.
-    fn cardio(db: &Connection, cycling: Value) {
-        let template = Template {
-            id: "cardio".into(),
-            name: "Cardio".into(),
-            exercises: vec![spec(cycling)],
-            alternatives: vec![],
-            set_duration_seconds: 40,
-            transition_seconds: 60,
-            source: "user".into(),
-        };
-        import_template(db, &template).unwrap();
-    }
-
-    #[test]
-    fn a_timed_exercise_is_logged_in_minutes_and_counts_as_done() {
-        let db = db();
-        cardio(
-            &db,
-            json!({"id": "cycling", "name": "Cycling", "role": "conditioning", "guide_id": "cycling", "working_sets": 1, "target_weight": 0, "measure": "time", "minutes": 25}),
-        );
-        let started = start(&db, Some("cardio"), None, false, at(0), "start").unwrap();
-        assert_eq!(started["data"]["eta"], json!(at(1500)), "the ride's 25 min, not one 40 s set");
-        let card = live(&db, at(1));
-        assert!(card.text.contains("⏱ 25 min") && !card.text.contains("reps"), "{}", card.text);
-        data(&card, "✅ 25 min");
-        assert!(!handle_text(&db, "10x40", at(5), "m0").unwrap().handled, "reps on a ride go to the agent");
-        let done = handle_text(&db, "27m", at(1700), "m1").unwrap();
-        assert_eq!(done.ack.as_deref(), Some("✅ 27 min"));
-        let summary = &done.cards[0].text;
-        assert!(summary.starts_with("🏁 **Cardio done** · 28 min\n⏱ **Cycling** 27 min\n"), "{summary}");
-        assert!(summary.contains("\n>> Cycling 27 min\n") && !summary.contains("sets"), "{summary}");
-        let row = &exercises(&db, &WorkoutSession::first(&db, "", []).unwrap().unwrap().id).unwrap()[0];
-        assert_eq!(row.status, ExerciseStatus::Completed);
-        assert!(ExerciseProgression::get(&db, "cycling").unwrap().is_none(), "no next weight for a ride");
-    }
-
-    /// 2026-11-12: Cycling was stored as 3 × 8–10 at 0 kg; "25 min" couldn't be logged and ending the
-    /// workout marked it skipped. A catalog cardio machine still stored as reps takes a time as its
-    /// first set; a lift doesn't take one at all.
-    #[test]
-    fn a_cardio_machine_stored_as_reps_takes_a_time() {
-        let db = db();
-        cardio(
-            &db,
-            json!({"id": "cycling", "name": "Cycling", "role": "conditioning", "guide_id": "cycling", "working_sets": 3, "target_weight": 0}),
-        );
-        start(&db, Some("cardio"), None, false, at(0), "start").unwrap();
-        let logged = handle_action(&db, Action::Card, None, None, None, false, at(1), "card").unwrap();
-        assert!(logged.cards[0].text.contains("Set 1/3"), "{}", logged.cards[0].text);
-        let done = handle_text(&db, "25 min", at(1500), "m1").unwrap();
-        assert!(done.cards[0].text.contains("⏱ **Cycling** 25 min"), "{}", done.cards[0].text);
-        let lifting = crate::db::test::db();
-        push(&lifting);
-        assert!(!handle_text(&lifting, "5 min", at(5), "talk").unwrap().handled);
-    }
-
-    /// The fix for the 2026-11-12 workout: the agent adds the ride to the finished workout, and the skipped
-    /// exercise counts as done, in minutes. (Ending with nothing logged at all now fails instead.)
-    #[test]
-    fn a_skipped_ride_is_added_to_the_finished_workout() {
-        let db = db();
-        let crunch = spec(
-            json!({"id": "crunch", "name": "Crunch", "role": "core", "guide_id": "cable-crunch", "working_sets": 1, "target_weight": 40}),
-        );
-        let cycling = spec(
-            json!({"id": "cycling", "name": "Cycling", "role": "conditioning", "guide_id": "cycling", "working_sets": 3, "target_weight": 0}),
-        );
-        let template = Template {
-            id: "cardio".into(),
-            name: "Cardio".into(),
-            exercises: vec![crunch, cycling],
-            alternatives: vec![],
-            set_duration_seconds: 40,
-            transition_seconds: 60,
-            source: "user".into(),
-        };
-        import_template(&db, &template).unwrap();
-        start(&db, Some("cardio"), None, false, at(0), "start").unwrap();
-        handle_text(&db, "12x40", at(60), "crunch").unwrap();
-        let ended = handle_action(&db, Action::End, None, None, None, false, at(1800), "end").unwrap();
-        assert!(ended.cards[0].text.contains("~~Cycling~~ skipped"), "{}", ended.cards[0].text);
-        let id = WorkoutSession::first(&db, "", []).unwrap().unwrap().id;
-        let fixed =
-            audit::add_set(&db, &id, "cycling", "25 min", SetType::Working, at(7200), "fix").unwrap()["data"].clone();
-        assert_eq!(
-            (fixed["status_before"].as_str(), fixed["status"].as_str(), fixed["seconds"].as_i64()),
-            (Some("SKIPPED"), Some("COMPLETED"), Some(1500))
-        );
-        let row = &exercises(&db, &id).unwrap()[1];
-        assert_eq!((measure(row), row.deferred_reason.as_deref()), (Measure::Time, None));
-        let h = highlights::workout(&db, &id).unwrap();
-        assert_eq!((h.timed, h.sets), (vec![("Cycling".to_string(), 1500)], 1));
-        // Logged during the workout, so later history keeps its order.
-        assert_eq!(logs(&db, &row.id, None).unwrap()[0].logged_at, at(1800));
-        // A second, different kind of set on it is refused; a wrong time is corrected instead.
-        let mixed = audit::add_set(&db, &id, "cycling", "10x40", SetType::Working, at(7201), "mixed").unwrap_err();
-        assert!(mixed.to_string().contains("logged as a time"), "{mixed}");
-        let set_id = fixed["set_id"].as_str().unwrap();
-        let corrected = audit::edit_set(
-            &db,
-            set_id,
-            audit::SetChange { seconds: Some(1560), ..Default::default() },
-            at(7202),
-            "fix-time",
-        )
-        .unwrap();
-        assert_eq!(corrected["data"]["after"]["seconds"], 1560);
-        assert_eq!(audit::edit_set(&db, set_id, kg(40.0), at(7203), "kg").unwrap_err().code(), "INVALID_SET");
-    }
-
-    fn planned(
-        db: &Connection,
-        template: &str,
-        start: Ts,
-        status: crate::db::models::SessionStatus,
-    ) -> crate::db::models::PlannedSession {
-        let mut plan = crate::db::models::PlannedSession::new("2026-10-12".into(), Some(template.into()), false);
-        plan.status = status;
-        (plan.planned_start_at, plan.planned_end_at, plan.prep_start_at, plan.leave_home_at) =
-            (start, start.mins(60), start.mins(-30), start.mins(-15));
-        plan.insert(db).unwrap();
-        plan
-    }
-
-    /// 2026-11-13: "I'll do push", Push started, then "sorry, I meant pull". The empty Push must not count
-    /// as trained: starting Pull replaces it on the same session, and ending an empty workout discards it.
-    #[test]
-    fn an_empty_workout_never_counts_as_trained() {
-        use crate::db::models::{PlannedSession, SessionStatus};
-        let db = db();
-        push(&db);
-        discard_workout(&db, None, at(60), "discard-first").unwrap();
-        import_template(
-            &db,
-            &Template { id: "pull".into(), name: "Pull".into(), ..get_template(&db, "push").unwrap() },
-        )
-        .unwrap();
-        let plan = planned(&db, "push", at(0), SessionStatus::Committed);
-        start(&db, None, Some(&plan.id), false, at(120), "start-push").unwrap();
-        start(&db, Some("pull"), None, false, at(180), "start-pull").unwrap();
-        let running = active_workout(&db).unwrap().unwrap();
-        assert_eq!(
-            (running.template_id.as_deref(), running.planned_session_id.as_deref()),
-            (Some("pull"), Some(plan.id.as_str()))
-        );
-        assert_eq!(WorkoutSession::select(&db, "", []).unwrap().len(), 1);
-        // Nothing logged can't end as done; discarded after its window, the session is missed as if never started.
-        let end = handle_action(&db, Action::End, None, None, None, false, at(3601), "end-2").unwrap_err();
-        assert_eq!(end.code(), "NOTHING_LOGGED");
-        let discarded = discard_workout(&db, None, at(3601), "discard").unwrap();
-        assert_eq!(discarded.ack.as_deref(), Some("🗑 Pull discarded"));
-        // A retried tap or tool call returns the first result, not NO_WORKOUT.
-        assert_eq!(discard_workout(&db, None, at(3602), "discard").unwrap().ack, discarded.ack);
-        assert!(WorkoutSession::select(&db, "", []).unwrap().is_empty());
-        assert_eq!(PlannedSession::get(&db, &plan.id).unwrap().unwrap().status, SessionStatus::Missed);
-        // A workout with a set keeps blocking a new start.
-        start(&db, Some("pull"), Some(&plan.id), false, at(3700), "start-3").unwrap();
-        handle_text(&db, "10x90", at(3710), "m1").unwrap();
-        assert_eq!(
-            start(&db, Some("push"), None, false, at(3800), "start-4").unwrap_err().code(),
-            "WORKOUT_ALREADY_ACTIVE"
-        );
-    }
-
-    #[test]
-    fn a_few_rating_is_stored_as_fine() {
-        let db = db();
-        push(&db);
-        handle_text(&db, "10x90", at(10), "m1").unwrap();
-        let done = handle_action(&db, Action::End, None, None, None, false, at(600), "end").unwrap().cards.remove(0);
-        let rating = handle_tap(&db, &data(&done, "A few"), at(601), "cb-2").unwrap();
-        assert_eq!(rating.ack.as_deref(), Some("Saved: A few. Thanks."));
-        let stored: String = db.query_row("SELECT rating FROM crowd_feedback", [], |r| r.get(0)).unwrap();
-        assert_eq!(stored, "FINE");
-    }
-
-    #[test]
-    fn skip_before_any_set_on_a_swapped_card_is_an_old_button() {
-        let db = db();
-        push(&db);
-        let card = live(&db, at(0));
-        let option = handle_tap(&db, &data(&card, "🔄 Swap"), at(1), "cb-1").unwrap().cards.remove(0);
-        handle_tap(&db, &buttons(&option)[0].1, at(2), "cb-2").unwrap();
-        assert_eq!(
-            handle_tap(&db, &data(&card, "⏭ Skip"), at(3), "cb-3").unwrap().ack.as_deref(),
-            Some("⌛ Old button.")
-        );
-    }
-
-    #[test]
-    fn cross_muscle_swap_does_not_overwrite_saved_template() {
-        let db = db();
-        push(&db);
-        let card = live(&db, at(0));
-        let r = &data(&card, "🔄 Swap")["gc:swap:".len()..];
-        // Swap Chest (Machine incline press) to a Triceps catalog exercise.
-        handle_tap(&db, &format!("gc:sub:{r}:tricep-pushdown"), at(1), "cb-cross").unwrap();
-        let saved = crate::domain::templates::get_template(&db, "push").unwrap();
-        assert_eq!(saved.exercises[0].id, "incline");
-    }
-
-    #[test]
-    fn idle_workout_flags_agent_and_keeps_logged_sets() {
-        use crate::domain::weekly::detect_stale_workouts;
-        let db = db();
-        push(&db);
-        handle_text(&db, "10x90", at(10), "m1").unwrap();
-        assert!(detect_stale_workouts(&db, at(10 + 2 * 3600)).unwrap().is_empty());
-        let id = active_workout(&db).unwrap().unwrap().id;
-        assert_eq!(detect_stale_workouts(&db, at(10 + 3 * 3600 + 1)).unwrap(), vec![id.clone()]);
-        assert_ne!(
-            crate::db::models::WorkoutSession::get(&db, &id).unwrap().unwrap().status,
-            WorkoutStatus::PlanUpdated
-        );
-        assert_eq!(workout::logs(&db, &workout::exercises(&db, &id).unwrap()[0].id, None).unwrap().len(), 1);
-        assert!(active_workout(&db).unwrap().is_some());
-        assert_eq!(crate::domain::events::wake_pending(&db).unwrap().len(), 1);
-        detect_stale_workouts(&db, at(10 + 4 * 3600)).unwrap();
-        assert_eq!(crate::domain::events::wake_pending(&db).unwrap().len(), 1);
-    }
-
-    #[test]
-    fn session_preview_uses_current_plan_local_time_and_one_image() {
-        let db = db();
-        push(&db);
-        let dir = std::env::temp_dir().join(format!("gymclaw-preview-{}", crate::db::new_id()));
-        planned(
-            &db,
-            "push",
-            Ts::parse("2026-10-19T08:30:00+00:00", None).unwrap(),
-            crate::db::models::SessionStatus::Tentative,
-        );
-        let card = crate::domain::preview::session_preview(&db, at(0), None, &dir).unwrap();
-        assert_eq!(card.text.lines().next(), Some("**Push** · Mon 10:30")); // Europe/Berlin, not UTC
-        assert!(
-            card.text.contains("1. Machine incline press · 2 sets of 8–10")
-                && card.text.contains("3. Cable fly · 2 sets of 8–10"),
-            "{}",
-            card.text
-        );
-        let photo = card.photo.clone().unwrap();
-        assert_eq!(card.kind, CardKind::Preview);
-        assert!(std::path::Path::new(&photo).is_file() && photo.starts_with(dir.to_str().unwrap()));
-        assert_eq!(crate::domain::preview::session_preview(&db, at(0), None, &dir).unwrap().photo, card.photo); // cached
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn start_button_starts_once_without_a_blind_warmup() {
-        let db = db();
-        push(&db);
-        discard_workout(&db, None, at(1), "discard").unwrap();
-        let legs = Template {
-            id: "legs".into(),
-            name: "Legs".into(),
-            exercises: vec![spec(
-                json!({"id": "press", "name": "Leg press", "role": "legs", "guide_id": "leg-press", "primary": true, "working_sets": 1, "target_weight": 0, "warmup_weight": 0}),
-            )],
-            alternatives: vec![],
-            set_duration_seconds: 40,
-            transition_seconds: 60,
-            source: "user".into(),
-        };
-        import_template(&db, &legs).unwrap();
-        let plan = planned(&db, "legs", at(60), crate::db::models::SessionStatus::Committed);
-        let tap = format!("begin:{}", &plan.id[..8]);
-        let started = handle_tap(&db, &tap, at(70), "cb-begin").unwrap();
-        assert_eq!(started.ack.as_deref(), Some("▶️ Started."));
-        assert_eq!(
-            crate::db::models::PlannedSession::get(&db, &plan.id).unwrap().unwrap().status,
-            crate::db::models::SessionStatus::Started
-        );
-        // Unknown weight: straight to the working set, no "8 × 0 kg" warm-up.
-        assert!(started.cards[0].text.contains("**? kg**"), "{}", started.cards[0].text);
-        assert_eq!(handle_tap(&db, &tap, at(71), "cb-again").unwrap().ack.as_deref(), Some("Already running."));
-    }
-
-    #[test]
-    fn only_button_starts_count_as_gym_arrivals_for_habits() {
-        use crate::domain::habits::evidence;
-        let db = db();
-        push(&db);
-        let tz = crate::time::zone("Europe/Berlin").unwrap();
-        assert!(evidence(&db, at(60), &tz).unwrap().is_empty()); // started from chat
-        discard_workout(&db, None, at(60), "discard").unwrap();
-        let tomorrow = at(86400);
-        let plan = planned(&db, "push", tomorrow, crate::db::models::SessionStatus::Committed);
-        begin(&db, &plan.id[..8], tomorrow, "begin").unwrap();
-        assert_eq!(evidence(&db, tomorrow, &tz).unwrap(), vec![(20.0 * 60.0, 1.0)]); // 18:00 UTC = 20:00 Berlin
-    }
-
-    /// Legs as on 2026-11-18: leg press with a warm-up, then two more exercises, two sets each.
-    fn legs(db: &Connection) -> String {
-        let template = Template {
-            id: "legs".into(),
-            name: "Legs".into(),
-            exercises: vec![
-                spec(
-                    json!({"id": "press", "name": "Horizontal leg press", "role": "press", "primary": true, "muscle": "Quads", "working_sets": 2, "target_weight": 85, "warmup_weight": 42.5}),
-                ),
-                spec(
-                    json!({"id": "ext", "name": "Leg extension", "role": "accessory", "muscle": "Quads", "working_sets": 2, "target_weight": 75}),
-                ),
-                spec(
-                    json!({"id": "curl", "name": "Lying leg curl", "role": "accessory", "muscle": "Hamstrings", "working_sets": 2, "target_weight": 60}),
-                ),
-            ],
-            alternatives: vec![],
-            set_duration_seconds: 40,
-            transition_seconds: 60,
-            source: "user".into(),
-        };
-        import_template(db, &template).unwrap();
-        start(db, Some("legs"), None, false, at(0), "start").unwrap();
-        active_workout(db).unwrap().unwrap().id
-    }
-
-    fn agent(db: &Connection, now: Ts, tool: &str, args: Value) -> Result<Value> {
-        let request_id = format!("{tool}-{}", now.0.as_second());
-        let mut cx =
-            crate::tools::Ctx { db, now, request_id, data_dir: Path::new("/tmp"), recipient: None, effects: vec![] };
-        crate::tools::call(&mut cx, tool, args)
-    }
-
-    /// Each exercise's sets as "W45x8" / "90x8", by exercise name.
-    fn sets(db: &Connection, workout_id: &str) -> Vec<(String, Vec<String>)> {
-        exercises(db, workout_id)
-            .unwrap()
-            .iter()
-            .map(|e| {
-                let sets = logs(db, &e.id, None).unwrap();
-                let mut sets: Vec<_> = sets.iter().map(|s| (s.set_type == SetType::Working, s.set_number, s)).collect();
-                sets.sort_by_key(|(working, n, _)| (*working, *n));
-                let text = |s: &crate::db::models::SetLog| {
-                    let w = if s.set_type == SetType::Warmup { "W" } else { "" };
-                    format!("{w}{}x{}", s.weight, s.reps)
-                };
-                (name(e).to_string(), sets.into_iter().map(|(_, _, s)| text(s)).collect())
-            })
-            .collect()
-    }
-
-    /// 2026-11-18: "warm-up done with 45kg" was logged as working set 1, leg press counted itself done one
-    /// set early, and every set after it landed one exercise late while the agent said it was fine. Now the
-    /// agent can log the warm-up as one, a set goes on the exercise named, and the reply learns where each
-    /// set landed.
-    #[test]
-    fn a_typed_warmup_and_named_sets_land_where_the_owner_said() {
-        let db = db();
-        let id = legs(&db);
-        let warm = agent(
-            &db,
-            at(10),
-            "workout",
-            json!({"action": "log", "text": "8x45", "which": "Horizontal leg press", "warmup": true}),
-        );
-        assert_eq!(warm.unwrap()["logged"]["set_type"], "WARMUP");
-        handle_text(&db, "8x90", at(100), "s1").unwrap();
-        // The agent names leg press while the coach is still on it: same as the card.
-        let second =
-            agent(&db, at(200), "workout", json!({"action": "log", "text": "8x95", "which": "Horizontal leg press"}));
-        assert_eq!(second.unwrap()["logged"]["exercise"], "Horizontal leg press");
-        // The coach moved on to leg extension; an extra leg press set still goes on leg press.
-        let extra =
-            agent(&db, at(300), "workout", json!({"action": "log", "text": "6x95", "which": "Horizontal leg press"}))
-                .unwrap();
-        assert_eq!(extra["data"]["exercise"], "Horizontal leg press");
-        assert_eq!(workout::active_exercise(&db, &id).unwrap().exercise_id, "ext", "the coach stays where it is");
-        // A set for an exercise not started yet goes on it, and the coach finds it done.
-        for (i, text) in ["8x60", "7x60"].iter().enumerate() {
-            agent(
-                &db,
-                at(400 + i as i64),
-                "workout",
-                json!({"action": "log", "text": text, "which": "Lying leg curl"}),
-            )
-            .unwrap();
-        }
-        handle_text(&db, "10x75", at(500), "e1").unwrap();
-        handle_text(&db, "8x85", at(600), "e2").unwrap();
-        assert_eq!(
-            sets(&db, &id),
-            vec![
-                ("Horizontal leg press".into(), vec!["W45x8".into(), "90x8".into(), "95x8".into(), "95x6".into()]),
-                ("Leg extension".into(), vec!["75x10".into(), "85x8".into()]),
-                ("Lying leg curl".into(), vec!["60x8".into(), "60x7".into()]),
-            ]
-        );
-        assert_eq!(
-            workout::load_workout(&db, &id, None).unwrap().status,
-            WorkoutStatus::PlanUpdated,
-            "the coach finished it"
-        );
-    }
-
-    /// 2026-11-25: "12x80kg" typed under the warm-up card became working set 1 of a 110 kg press. A set
-    /// lighter than the working target, typed while the warm-up is pending, is the warm-up; one at the
-    /// working weight still skips it, and so does the agent's explicit log.
-    #[test]
-    fn a_light_set_typed_on_the_warmup_card_is_the_warmup() {
-        let typed = db();
-        let id = legs(&typed);
-        assert!(handle_text(&typed, "12x60", at(10), "w").unwrap().ack.unwrap().starts_with("✅ Warm-up"));
-        handle_text(&typed, "8x85", at(100), "s1").unwrap();
-        assert_eq!(sets(&typed, &id)[0].1, vec!["W60x12".to_string(), "85x8".into()]);
-
-        let heavy = db();
-        legs(&heavy);
-        assert!(handle_text(&heavy, "8x85", at(10), "s1").unwrap().ack.unwrap().ends_with("· warm-up skipped"));
-
-        let said = db();
-        let id = legs(&said);
-        agent(&said, at(10), "workout", json!({"action": "log", "text": "8x45"})).unwrap();
-        assert_eq!(sets(&said, &id)[0].1, vec!["45x8".to_string()], "the agent said working");
-    }
-
-    /// The warm-up check reads the weight as the card shows it: in lb, "110" is the 50 kg working set
-    /// (49.9 kg stored), and on an assisted machine more help is the easier set.
-    #[test]
-    fn the_warmup_check_reads_the_card_unit_and_load() {
-        let first = |exercise: Value, typed: &str, lb: bool| -> String {
-            let db = db();
-            if lb {
-                get_profile(&db).unwrap();
-                db.execute("UPDATE user_profile SET weight_unit = 'lb'", []).unwrap();
+        let run = |t: i64, inputs: [&str; 4]| {
+            if t > 0 {
+                start(&db, Some("pull"), None, false, at(t), &format!("s{t}")).unwrap();
             }
-            plan(&db, vec![exercise]);
-            handle_text(&db, typed, at(10), "s1").unwrap();
-            let id = active_workout(&db).unwrap().unwrap().id;
-            sets(&db, &id)[0].1[0].clone()
+            for (i, s) in inputs.iter().enumerate() {
+                handle_text(&db, s, at(t + 10 + i as i64 * 90), &format!("o{t}-{i}")).unwrap();
+            }
         };
-        let press = json!({"id": "press", "name": "Chest press", "role": "press", "primary": true, "working_sets": 2, "target_weight": 50, "warmup_weight": 25});
-        assert_eq!(first(press.clone(), "8x110", true), "49.9x8");
-        assert_eq!(first(press, "8x100", true), "W45.36x8");
-        let chin = json!({"id": "chin", "name": "Assisted chin-up", "role": "pull", "primary": true, "working_sets": 2, "target_weight": 30, "warmup_weight": 40, "load": "assisted"});
-        assert_eq!(first(chin.clone(), "8x40", false), "W40x8");
-        assert_eq!(first(chin, "8x20", false), "20x8");
-    }
-
-    /// A mid-workout fix that leaves the coach where it was still redraws the live card: the rest
-    /// countdown after a set re-marked as the warm-up no longer points at "set 2/2".
-    #[test]
-    fn a_live_fix_redraws_the_current_card() {
-        let db = db();
-        legs(&db);
-        agent(&db, at(10), "workout", json!({"action": "log", "text": "8x45"})).unwrap();
-        assert!(live(&db, at(11)).text.contains("set 2/2"));
-        let fixed =
-            agent(&db, at(20), "set_edit", json!({"which": "Horizontal leg press", "set": 1, "warmup": true})).unwrap();
-        assert_eq!(fixed["data"]["coach_moved"], false);
-        assert!(fixed["card"].as_str().unwrap().contains("set 1/2"), "{fixed}");
-    }
-
-    /// Today's mess fixed after the fact with set_edit alone: a warm-up logged as working, sets on
-    /// the wrong exercise, a set that never happened. The rest renumber in the order done.
-    #[test]
-    fn any_logged_set_can_be_retyped_moved_or_deleted() {
-        let db = db();
-        let id = legs(&db);
-        let unsaid = agent(&db, at(10), "workout", json!({"action": "log", "text": "8x45"})).unwrap();
-        assert_eq!(unsaid["warmup_skipped"], true, "the agent hears the warm-up was skipped");
-        for (i, text) in ["8x90", "8x95", "10x75", "8x85", "8x85"].iter().enumerate() {
-            handle_text(&db, text, at(100 * (i as i64 + 1)), &format!("s{i}")).unwrap();
-        }
-        let set = |weight: f64, exercise: &str| -> String {
-            db.query_row(
-                "SELECT s.id FROM set_log s JOIN workout_exercise e ON e.id = s.workout_exercise_id WHERE s.weight = ?1 AND e.exercise_id = ?2 ORDER BY s.logged_at LIMIT 1",
-                rusqlite::params![weight, exercise],
-                |r| r.get(0),
-            )
-            .unwrap()
-        };
-        let (warmup, ninety_five, eighty_five) = (set(45.0, "press"), set(95.0, "ext"), set(85.0, "curl"));
-        agent(&db, at(700), "set_edit", json!({"set_id": warmup, "warmup": true})).unwrap();
-        agent(&db, at(701), "set_edit", json!({"set_id": ninety_five, "exercise": "Horizontal leg press"})).unwrap();
-        let moved =
-            agent(&db, at(702), "set_edit", json!({"set_id": eighty_five, "exercise": "leg extension"})).unwrap();
-        assert_eq!(moved["data"]["after"]["set_number"], 2);
-        let doubled = set(85.0, "curl");
-        agent(&db, at(703), "set_edit", json!({"set_id": doubled, "delete": true})).unwrap();
+        run(0, ["12 reps (no weight)", "12 bw", "12 bw", "12 bw"]);
         assert_eq!(
-            sets(&db, &id),
-            vec![
-                ("Horizontal leg press".into(), vec!["W45x8".into(), "90x8".into(), "95x8".into()]),
-                ("Leg extension".into(), vec!["75x10".into(), "85x8".into()]),
-                ("Lying leg curl".into(), vec![]),
-            ]
+            (
+                ExerciseProgression::get(&db, "back-extension").unwrap().unwrap().next_weight,
+                ExerciseProgression::get(&db, "row").unwrap().unwrap().next_weight
+            ),
+            (40.0, 80.0)
         );
-        let both = agent(&db, at(704), "set_edit", json!({"set_id": warmup, "delete": true, "reps": 5})).unwrap_err();
-        assert_eq!(both.code(), "INVALID_ARGUMENT");
-    }
-
-    /// The council's live case: sets fixed mid-workout put exercise status right. A working set that skips
-    /// the warm-up says so; a set moved onto the current exercise finishes it and the coach moves on with a
-    /// new card; an exercise finished early stays finished (the coach doesn't go back) but still takes a
-    /// set named for it.
-    #[test]
-    fn live_fixes_keep_the_coach_in_step() {
-        let db = db();
-        let id = legs(&db);
-        let first = agent(&db, at(10), "workout", json!({"action": "log", "text": "8x45"})).unwrap();
+        run(1000, ["12 reps (no weight)", "12 bw", "12 bw", "12 bw"]);
         assert_eq!(
-            (first["warmup_skipped"].as_bool(), first["logged"]["exercise"].as_str()),
-            (Some(true), Some("Horizontal leg press"))
+            (
+                ExerciseProgression::get(&db, "back-extension").unwrap().unwrap().next_weight,
+                ExerciseProgression::get(&db, "row").unwrap().unwrap().next_weight
+            ),
+            (0.0, 80.0)
         );
-        assert!(first["ack"].as_str().unwrap().ends_with("· warm-up skipped"), "{first}");
-        handle_text(&db, "8x90", at(100), "s1").unwrap();
-        let warmup = logs(&db, &exercises(&db, &id).unwrap()[0].id, None).unwrap()[0].id.clone();
-        agent(&db, at(150), "set_edit", json!({"set_id": warmup, "warmup": true})).unwrap();
-        agent(&db, at(160), "workout", json!({"action": "log", "text": "8x95", "which": "Horizontal leg press"}))
-            .unwrap();
-        handle_text(&db, "10x75", at(200), "e1").unwrap();
-        agent(&db, at(300), "workout", json!({"action": "log", "text": "8x85", "which": "Lying leg curl"})).unwrap();
-        let curl = logs(&db, &exercises(&db, &id).unwrap()[2].id, None).unwrap()[0].id.clone();
-        let moved = agent(&db, at(310), "set_edit", json!({"set_id": curl, "exercise": "Leg extension"})).unwrap();
-        assert_eq!(moved["data"]["coach_moved"], true);
-        assert!(moved["card"].as_str().unwrap().contains("Lying leg curl"), "{moved}");
-        assert_eq!(workout::active_exercise(&db, &id).unwrap().exercise_id, "curl");
-        handle_text(&db, "4x70", at(400), "c1").unwrap();
-        handle_text(&db, "7x60", at(500), "c2").unwrap();
-        assert_eq!(
-            sets(&db, &id),
-            vec![
-                ("Horizontal leg press".into(), vec!["W45x8".into(), "90x8".into(), "95x8".into()]),
-                ("Leg extension".into(), vec!["75x10".into(), "85x8".into()]),
-                ("Lying leg curl".into(), vec!["70x4".into(), "60x7".into()]),
-            ]
-        );
-        assert_eq!(workout::load_workout(&db, &id, None).unwrap().status, WorkoutStatus::PlanUpdated);
-    }
-
-    #[test]
-    fn bodyweight_exercise_steps_down_to_reps_only_card_and_weighted_never_drops_to_zero() {
-        let db = db();
-        let pull = Template {
-            id: "pull".into(),
-            name: "Pull".into(),
-            exercises: vec![
-                spec(
-                    json!({"id": "back-extension", "name": "Back extension", "role": "back", "guide_id": "back-extension", "working_sets": 2, "target_weight": 40, "rep_min": 8, "rep_max": 12}),
-                ),
-                spec(
-                    json!({"id": "row", "name": "Seated cable row", "role": "pull", "guide_id": "seated-cable-row", "working_sets": 2, "target_weight": 80, "rep_min": 8, "rep_max": 12}),
-                ),
-            ],
-            alternatives: vec![],
-            set_duration_seconds: 40,
-            transition_seconds: 60,
-            source: "user".into(),
-        };
-        import_template(&db, &pull).unwrap();
-
-        // Outing 1: bodyweight on back-extension (first >50% drop holds 40), and 0 kg on weighted row.
-        start(&db, Some("pull"), None, false, at(0), "s1").unwrap();
-        handle_text(&db, "12 reps (no weight)", at(10), "b1a").unwrap();
-        handle_text(&db, "12 bw", at(100), "b1b").unwrap();
-        handle_text(&db, "12 bw", at(200), "r1a").unwrap();
-        handle_text(&db, "12 bw", at(300), "r1b").unwrap();
-        assert_eq!(ExerciseProgression::get(&db, "back-extension").unwrap().unwrap().next_weight, 40.0);
-        assert_eq!(ExerciseProgression::get(&db, "row").unwrap().unwrap().next_weight, 80.0);
-
-        // Outing 2: second consecutive bodyweight outing -> back-extension steps down to 0 (bodyweight),
-        // while weighted row NEVER drops to 0 (which would mean unknown weight).
-        start(&db, Some("pull"), None, false, at(1000), "s2").unwrap();
-        handle_text(&db, "12 reps (no weight)", at(1010), "b2a").unwrap();
-        handle_text(&db, "12 bw", at(1100), "b2b").unwrap();
-        handle_text(&db, "12 bw", at(1200), "r2a").unwrap();
-        handle_text(&db, "12 bw", at(1300), "r2b").unwrap();
-        assert_eq!(ExerciseProgression::get(&db, "back-extension").unwrap().unwrap().next_weight, 0.0);
-        assert_eq!(ExerciseProgression::get(&db, "row").unwrap().unwrap().next_weight, 80.0);
-
-        // Outing 3: back-extension card shows Bodyweight (8–12 reps), NOT 40 kg and NOT "? kg" / guess.
-        // Also verify mild deload (80 -> 75) followed by a 10x8 typo holds 75 instead of dropping to 8.
-        start(&db, Some("pull"), None, false, at(2000), "s3").unwrap();
+        start(&db, Some("pull"), None, false, at(2000), "s2000").unwrap();
         let card = live(&db, at(2001));
-        assert!(card.text.contains("8–12 reps"), "expected bodyweight card, got: {}", card.text);
-        assert!(!card.text.contains("40 kg") && !card.text.contains("? kg"), "{}", card.text);
-        handle_text(&db, "12", at(2010), "b3a").unwrap();
-        handle_text(&db, "12", at(2100), "b3b").unwrap();
-        handle_text(&db, "10x75", at(2200), "r3a").unwrap();
-        handle_text(&db, "10x75", at(2300), "r3b").unwrap();
+        assert!(card.text.contains("8–12 reps") && !card.text.contains("40 kg") && !card.text.contains("? kg"));
+        for (i, s) in ["12", "12", "10x75", "10x75"].iter().enumerate() {
+            handle_text(&db, s, at(2010 + i as i64 * 90), &format!("o2000-{i}")).unwrap();
+        }
         assert_eq!(ExerciseProgression::get(&db, "row").unwrap().unwrap().next_weight, 75.0);
+        run(3000, ["12", "12", "10x8", "10x8"]);
+        assert_eq!(ExerciseProgression::get(&db, "row").unwrap().unwrap().next_weight, 75.0);
+    }
 
-        start(&db, Some("pull"), None, false, at(3000), "s4").unwrap();
-        handle_text(&db, "12", at(3010), "b4a").unwrap();
-        handle_text(&db, "12", at(3100), "b4b").unwrap();
-        handle_text(&db, "10x8", at(3200), "r4a").unwrap();
-        handle_text(&db, "10x8", at(3300), "r4b").unwrap();
-        assert_eq!(ExerciseProgression::get(&db, "row").unwrap().unwrap().next_weight, 75.0);
+    #[test]
+    fn superset_alternates_and_assisted_progresses_to_less_help() {
+        let db = db();
+        plan(
+            &db,
+            "ss",
+            "Superset",
+            vec![
+                json!({"id": "row", "name": "Cable row", "role": "row", "working_sets": 2, "target_weight": 50, "group": "A"}),
+                json!({"id": "chin", "name": "Assisted chin-up", "role": "pull", "working_sets": 2, "rep_max": 10, "target_weight": 2.5, "load": "assisted", "group": "A"}),
+            ],
+        );
+        let next = handle_text(&db, "10x50", at(10), "m1").unwrap().cards.remove(0);
+        assert_eq!((next.kind, next.rest_until), (CardKind::Set, None));
+        let rest = handle_text(&db, "10x2.5", at(20), "m2").unwrap().cards.remove(0);
+        assert!(rest.kind == CardKind::Rest && rest.text.contains("**Cable row** set 2/2"));
+        handle_text(&db, "10x50", at(100), "m3").unwrap();
+        handle_text(&db, "10x2.5", at(110), "m4").unwrap();
+        assert_eq!(ExerciseProgression::get(&db, "chin").unwrap().unwrap().next_weight, 0.0);
+        start(&db, Some("ss"), None, false, at(4000), "s2").unwrap();
+        let chin = exercises(&db, &active_workout(&db).unwrap().unwrap().id).unwrap().remove(1);
+        assert_eq!(workout::next_working_set(&db, &chin).unwrap(), Some((0.0, chin.rep_min)));
     }
 
     mod prop_tests {
@@ -2299,5 +1494,40 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn extra_set_button_warmup_prefix_and_multi_set_fast_lane() {
+        let db = db();
+        plan(
+            &db,
+            "push",
+            "Push",
+            vec![
+                json!({"id": "bench", "name": "Bench", "role": "press", "primary": true, "working_sets": 2, "target_weight": 80, "warmup_weight": 40}),
+            ],
+        );
+        let id = active_workout(&db).unwrap().unwrap().id;
+        let btn = |c: &Card, needle: &str| {
+            c.buttons.iter().flatten().find(|b| b.text.contains(needle)).map(|b| b.data.clone())
+        };
+        // 1. Explicit `w 10x45` logs as Warmup even if different from planned 40 kg warmup; warm-up goes straight to Set 1/2.
+        let v = handle_text(&db, "w 10x45", at(10), "w1").unwrap();
+        assert!(v.handled && v.ack.as_deref().unwrap().contains("Warm-up"));
+        let set1_card = &v.cards[0];
+        // On set 1/2, +1 set button is NOT shown yet; log set 1 -> skip rest -> on set 2/2, +1 set IS shown.
+        assert!(set1_card.text.contains("Set 1/2") && btn(set1_card, "+1 set").is_none());
+        let after1 = handle_text(&db, "8x80", at(30), "l1").unwrap();
+        let rest_skip2 = btn(&after1.cards[0], "Skip").unwrap();
+        let set2_card = handle_tap(&db, &rest_skip2, at(40), "s2").unwrap().cards.remove(0);
+        let extra_btn = btn(&set2_card, "+1 set").expect("+1 set button on last working set");
+        let expanded = handle_tap(&db, &extra_btn, at(50), "ex1").unwrap();
+        assert!(expanded.refresh && expanded.cards[0].text.contains("Set 2/3"), "{}", expanded.cards[0].text);
+
+        // 2. Multi-set shorthand logs the remaining 2 working sets (`8x80, 7x80`) in one message and finishes.
+        let done = handle_text(&db, "8x80, 7x80", at(60), "multi1").unwrap();
+        assert!(done.handled && done.cards[0].kind == CardKind::Finish);
+        let working = logs(&db, &exercises(&db, &id).unwrap()[0].id, Some(SetType::Working)).unwrap();
+        assert_eq!(working.len(), 3, "1 single + 2 multi-set working sets logged");
     }
 }

@@ -41,6 +41,8 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/015_hot_query_indexes.sql"),
     include_str!("migrations/016_crowd_observation_index.sql"),
     include_str!("migrations/017_session_reminders.sql"),
+    include_str!("migrations/018_memory_v2.sql"),
+    include_str!("migrations/019_drop_unused_tables.sql"),
 ];
 
 /// Schema `PRAGMA user_version` this binary expects after `migrate()`.

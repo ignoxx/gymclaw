@@ -661,14 +661,10 @@ pub fn todays_session(db: &Connection, now: Ts) -> Result<Option<PlannedSession>
         .min_by_key(|s| (s.planned_start_at - now).abs()))
 }
 
-/// An availability block (travel, sick) is in effect at `now`.
-fn blocked_at(db: &Connection, now: Ts) -> Result<bool> {
-    Ok(!crate::domain::availability::blocks(db, now, now + SignedDuration::from_micros(1))?.is_empty())
-}
-
 /// Start a workout. Without `template_id` it starts the given planned session, else today's one.
 /// A running workout with nothing logged is replaced ("sorry, I meant pull"): it is discarded, and
-/// the new one takes its slot unless `planned_session_id` names another.
+/// the new one takes its slot unless `planned_session_id` names another. Any active time-off block
+/// covering `now` is lifted automatically so the owner is never locked out of training.
 pub fn start(
     db: &Connection,
     template_id: Option<&str>,
@@ -679,12 +675,7 @@ pub fn start(
 ) -> Result<Value> {
     let intent = json!({"template_id": template_id, "planned_session_id": planned_session_id});
     mutate(db, "workout.started", request_id, intent, now, || {
-        if blocked_at(db, now)? {
-            crate::bail!(
-                "AVAILABILITY_BLOCKED",
-                "An availability block (travel, sick, unavailable) covers now; availability_remove lifts it"
-            );
-        }
+        crate::domain::availability::resume_if_blocked(db, now)?;
         let mut planned_session_id = planned_session_id.map(String::from);
         if let Some(running) = active_workout(db)? {
             if logged_sets(db, &running.id)? > 0 {
@@ -694,7 +685,17 @@ pub fn start(
             planned_session_id = planned_session_id.or(replaced.map(|p| p.id));
         }
         let (template_id, planned_session_id) = match template_id {
-            Some(t) => (t.to_string(), planned_session_id),
+            Some(t) => {
+                // If starting today's planned template without an explicit planned_session_id, claim that
+                // slot so it transitions to STARTED/COMPLETED instead of staying open and firing a no-show.
+                let linked = match planned_session_id {
+                    Some(id) => Some(id),
+                    None => {
+                        todays_session(db, now)?.filter(|p| p.workout_template_id.as_deref() == Some(t)).map(|p| p.id)
+                    }
+                };
+                (t.to_string(), linked)
+            }
             None => {
                 let planned = match &planned_session_id {
                     Some(id) => PlannedSession::get(db, id)?,
@@ -993,6 +994,41 @@ pub fn cut_rest(db: &Connection, workout_id: &str, seconds: i64, now: Ts, reques
         }
         touch(db, &mut workout, now)
     })
+}
+
+/// Add one extra planned working set to the active exercise (capped at 12 so repeated taps can't run away).
+pub fn add_working_set(
+    db: &Connection,
+    workout_id: &str,
+    exercise_row_id: &str,
+    now: Ts,
+    request_id: &str,
+) -> Result<i64> {
+    let res = mutate(
+        db,
+        "workout.add_set",
+        request_id,
+        json!({"workout_id": workout_id, "exercise_row_id": exercise_row_id}),
+        now,
+        || {
+            let mut workout = load_workout(db, workout_id, Some(now))?;
+            let Some(mut row) = WorkoutExercise::get(db, exercise_row_id)?
+                .filter(|r| r.workout_session_id == workout_id && r.status == ExerciseStatus::Active)
+            else {
+                crate::bail!("EXERCISE_NOT_ACTIVE", "Exercise is not active");
+            };
+            if row.planned_working_sets >= 12 {
+                crate::bail!("TOO_MANY_SETS", "Already at 12 planned working sets");
+            }
+            row.planned_working_sets += 1;
+            row.update(db)?;
+            let count = row.planned_working_sets;
+            let mut out = touch(db, &mut workout, now)?;
+            out["working_sets"] = json!(count);
+            Ok(out)
+        },
+    )?;
+    Ok(res["data"]["working_sets"].as_i64().unwrap_or(0))
 }
 
 /// Parse a stored template snapshot (the workout's copy of its template).

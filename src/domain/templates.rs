@@ -634,7 +634,9 @@ pub fn edit_exercise(
                     unknown(exercise)
                 ),
             };
-            spec.as_object_mut().unwrap().extend(changes.clone());
+            if let Some(map) = spec.as_object_mut() {
+                map.extend(changes.clone());
+            }
             // Exercises are told apart by id; the guide_id only picks the picture, so two machine
             // variants can share one.
             let same = |a: &Value, b: &Value| {
@@ -665,7 +667,9 @@ pub fn edit_exercise(
         }
         ExerciseEdit::Change(changes) => {
             let Some(i) = find(rows)? else { return not_found() };
-            let row = rows[i].as_object_mut().unwrap();
+            let Some(row) = rows[i].as_object_mut() else {
+                crate::bail!("INVALID_TEMPLATE", "Exercise row is not an object");
+            };
             row.extend(changes.clone());
             // A new measure drops the other measure's target (back to reps: the time goes with it).
             if let Some(measure) = changes.get("measure") {

@@ -5,7 +5,6 @@ pub mod extensions;
 pub mod meta;
 pub mod ops;
 pub mod plan;
-pub mod progress;
 pub mod train;
 
 use std::path::Path;
@@ -143,7 +142,8 @@ pub fn schema<T: JsonSchema>() -> Value {
         match value {
             Value::Object(object) => {
                 object.remove("format");
-                if object.get("default").is_some_and(Value::is_null) {
+                object.remove("additionalProperties");
+                if object.get("default").is_some_and(|v| v.is_null() || v == false) {
                     object.remove("default");
                 }
                 for (key, child) in object.iter_mut() {
@@ -215,18 +215,10 @@ pub fn def<T: Tool>() -> ToolDef {
 }
 
 pub fn all() -> Vec<ToolDef> {
-    [
-        plan::tools(),
-        train::tools(),
-        progress::tools(),
-        exercises::tools(),
-        meta::tools(),
-        ops::tools(),
-        extensions::tools(),
-    ]
-    .into_iter()
-    .flatten()
-    .collect()
+    [plan::tools(), train::tools(), exercises::tools(), meta::tools(), ops::tools(), extensions::tools()]
+        .into_iter()
+        .flatten()
+        .collect()
 }
 
 pub fn call(cx: &mut Ctx, name: &str, args: Value) -> Result<Value> {
@@ -409,11 +401,11 @@ mod tests {
             .collect();
         for required in [
             "note",
+            "chat_search",
+            "week_set",
             "delivery",
             "runtime",
             "extension",
-            "data",
-            "availability",
             "crowd",
             "personal_calendar",
             "template",
@@ -421,6 +413,8 @@ mod tests {
         ] {
             assert!(offered.contains(&required), "missing consolidated tool {required}");
         }
+        let total_chars: usize = crate::agent::tool_specs(true).iter().map(|s| s.to_string().len()).sum();
+        assert!(total_chars < 23_000, "offered tool schemas bloated back to {total_chars} chars");
         // Smoke-test serde tag dispatch on structs that live behind consolidated enums.
         let db = crate::db::test::with_short_template();
         let dir = std::env::temp_dir();

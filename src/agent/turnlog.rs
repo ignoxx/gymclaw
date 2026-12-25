@@ -47,20 +47,22 @@ pub const COMMIT: &str = match option_env!("GYMCLAW_COMMIT") {
     None => "dev",
 };
 
-static SECRET_KEY: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)token|secret|password|passwd|api.?key|authorization|cookie|credential").unwrap());
+static SECRET_KEY: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)token|secret|password|passwd|api.?key|authorization|cookie|credential").expect("valid regex")
+});
 static SECRET_VALUE: LazyLock<[Regex; 4]> = LazyLock::new(|| {
     [
-        Regex::new(r"(?i)\bBearer\s+[\w.~+/=-]+").unwrap(),
-        Regex::new(r"\bsk-[\w-]{16,}").unwrap(),
+        Regex::new(r"(?i)\bBearer\s+[\w.~+/=-]+").expect("valid regex"),
+        Regex::new(r"\bsk-[\w-]{16,}").expect("valid regex"),
         // Match both bare Telegram bot tokens and `api.telegram.org/bot<id>:<secret>/...` URLs.
-        Regex::new(r"(?:\bbot|\b)\d{6,12}:[\w-]{30,}").unwrap(),
+        Regex::new(r"(?:\bbot|\b)\d{6,12}:[\w-]{30,}").expect("valid regex"),
         // Private ICS calendar feed bearer URLs (`/calendar/<hex-token>.ics`).
-        Regex::new(r"/calendar/[0-9a-fA-F]{16,}\.ics").unwrap(),
+        Regex::new(r"/calendar/[0-9a-fA-F]{16,}\.ics").expect("valid regex"),
     ]
 });
 // Inline media: data URLs and long unbroken base64 runs are stored as size + hash only.
-static BLOB: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^data:[^,]*,|^[A-Za-z0-9+/=\r\n]{2000,}$").unwrap());
+static BLOB: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^data:[^,]*,|^[A-Za-z0-9+/=\r\n]{2000,}$").expect("valid regex"));
 
 pub fn sha(text: &str) -> String {
     hex::encode(Sha256::digest(text.as_bytes()))[..12].to_string()

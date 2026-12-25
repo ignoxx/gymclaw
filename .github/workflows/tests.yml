@@ -52,7 +52,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           cache-on-failure: true
-      - run: cargo clippy --all-targets --locked -- -D warnings
+      - run: cargo clippy --all-targets --all-features --locked -- -D warnings
 
   test:
     runs-on: ubuntu-24.04
@@ -68,7 +68,7 @@ jobs:
         with:
           cache-on-failure: true
       # Inline #[cfg(test)] tests only; skips empty doc-tests (~2.5s saved).
-      - run: cargo test --locked --lib --bins
+      - run: cargo test --locked --all-features --lib --bins
 
   secrets:
     runs-on: ubuntu-24.04

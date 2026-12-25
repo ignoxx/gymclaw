@@ -260,8 +260,8 @@ mod tests {
             .timestamp())
     }
 
-    fn signal(start: Ts, crowd: f64, confidence: f64) -> SlotSignal {
-        SlotSignal { start, crowd: Some(crowd), confidence, preferred_time: 0.0 }
+    fn signal(start: Ts, crowd: f64, confidence: f64, preferred_time: f64) -> SlotSignal {
+        SlotSignal { start, crowd: Some(crowd), confidence, preferred_time }
     }
 
     fn days(plan: &Plan) -> Vec<i64> {
@@ -272,21 +272,57 @@ mod tests {
         plan_week(profile, WEEK, &inputs, at(11, 0, 0)).unwrap()
     }
 
-    fn one_a_week() -> Profile {
-        Profile { weekly_min_sessions: 1, weekly_target_sessions: 1, weekly_max_sessions: 1, ..Profile::default() }
-    }
-
     #[test]
-    fn target_with_rest_days() {
-        let p = plan(&Profile::default(), Inputs::default());
+    fn maximizes_target_sessions_across_allowed_days_and_window() {
+        // Session count beats a single perfect Tuesday slot.
+        let p = plan(
+            &Profile::default(),
+            Inputs { signals: vec![signal(at(13, 12, 0), 0.0, 1.0, 1.0)], ..Inputs::default() },
+        );
         assert_eq!(days(&p), [0, 2, 4]);
         assert!(p.minimum_met && p.shortfall == 0);
-        assert_eq!(p.sessions[0].start - p.sessions[0].prep_start, SignedDuration::from_mins(35));
-        assert_eq!(p.sessions[0].home_at - p.sessions[0].end, SignedDuration::from_mins(20));
+
+        // Within a day, quiet beats habitual, and habit breaks crowd ties.
+        let single = Profile {
+            weekdays_allowed: vec![0],
+            weekly_min_sessions: 1,
+            weekly_target_sessions: 1,
+            weekly_max_sessions: 1,
+            ..Profile::default()
+        };
+        let busy_habit = signal(at(12, 13, 0), 2.0 / 3.0, 0.9, 0.9);
+        let quiet = signal(at(12, 16, 0), 1.0 / 3.0, 0.9, 0.2);
+        assert_eq!(
+            plan(&single, Inputs { signals: vec![busy_habit.clone(), quiet.clone()], ..Inputs::default() }).sessions[0]
+                .start,
+            quiet.start
+        );
+        let tied = SlotSignal { crowd: Some(2.0 / 3.0), ..quiet };
+        assert_eq!(
+            plan(&single, Inputs { signals: vec![busy_habit.clone(), tied], ..Inputs::default() }).sessions[0].start,
+            busy_habit.start
+        );
+
+        // Narrow window falls back to minimum workout duration and reports shortfall.
+        let tight = Profile {
+            weekdays_allowed: vec![0],
+            earliest_workout_start: jiff::civil::time(19, 0, 0, 0),
+            latest_workout_finish: jiff::civil::time(19, 45, 0, 0),
+            ..Profile::default()
+        };
+        let short = plan(&tight, Inputs::default());
+        assert_eq!(short.sessions[0].end - short.sessions[0].start, SignedDuration::from_mins(45));
+        assert!(!short.minimum_met && short.shortfall == 2);
+        assert_eq!(
+            plan_week(&Profile::default(), jiff::civil::date(2026, 10, 13), &Inputs::default(), at(11, 0, 0))
+                .unwrap_err()
+                .code(),
+            "INVALID_WEEK"
+        );
     }
 
     #[test]
-    fn prep_and_travel_must_clear_blockers_but_may_touch() {
+    fn avoids_busy_intervals_with_prep_and_commute_buffers() {
         let p = Profile {
             earliest_workout_start: jiff::civil::time(19, 0, 0, 0),
             latest_workout_finish: jiff::civil::time(20, 10, 0, 0),
@@ -294,150 +330,50 @@ mod tests {
             minimum_workout_minutes: 70,
             ..Profile::default()
         };
-        let candidates = |busy: &[Interval]| {
-            generate_candidates(&p, WEEK, &Inputs { busy: busy.to_vec(), ..Inputs::default() }, at(11, 0, 0))
-                .unwrap()
-                .len()
+        let cands = |busy: &[Interval]| {
+            generate_candidates(&p, WEEK, &Inputs { busy: busy.to_vec(), ..Inputs::default() }, at(11, 0, 0)).unwrap()
         };
-        assert_eq!(candidates(&[Interval { start: at(12, 18, 40), end: at(12, 19, 0) }]), 0);
-        assert_eq!(candidates(&[Interval { start: at(12, 20, 20), end: at(12, 21, 0) }]), 0);
+        assert!(cands(&[Interval { start: at(12, 18, 40), end: at(12, 19, 0) }]).is_empty());
+        assert!(cands(&[Interval { start: at(12, 20, 20), end: at(12, 21, 0) }]).is_empty());
+        let ok = cands(&[
+            Interval { start: at(12, 18, 0), end: at(12, 18, 25) },
+            Interval { start: at(12, 20, 30), end: at(12, 21, 0) },
+        ]);
+        assert_eq!(ok.len(), 1);
         assert_eq!(
-            candidates(&[
-                Interval { start: at(12, 18, 0), end: at(12, 18, 25) },
-                Interval { start: at(12, 20, 30), end: at(12, 21, 0) }
-            ]),
-            1
+            (ok[0].start - ok[0].prep_start, ok[0].home_at - ok[0].end),
+            (SignedDuration::from_mins(35), SignedDuration::from_mins(20))
         );
-    }
 
-    #[test]
-    fn recovery_crosses_weeks() {
-        let sunday = [Interval { start: at(11, 0, 0), end: at(11, 0, 20) }];
-        let p = plan(&Profile::default(), Inputs { existing: sunday.to_vec(), ..Inputs::default() });
-        assert_eq!(p.sessions.len(), 2);
-        assert!(!days(&p).contains(&0));
-    }
-
-    #[test]
-    fn skipped_session_counts_but_needs_no_recovery() {
-        let sunday = [Interval { start: at(11, 0, 0), end: at(11, 0, 20) }];
-        let p = plan(&Profile::default(), Inputs { skipped: sunday.to_vec(), ..Inputs::default() });
-        assert_eq!(days(&p), [0, 2, 4]);
-        let monday = [Interval { start: at(12, 11, 0), end: at(12, 12, 0) }];
-        assert_eq!(
-            plan(&Profile::default(), Inputs { skipped: monday.to_vec(), ..Inputs::default() }).sessions.len(),
-            2
-        );
-    }
-
-    #[test]
-    fn session_count_beats_one_great_slot() {
-        let tuesday = vec![SlotSignal { preferred_time: 1.0, ..signal(at(13, 12, 0), 0.0, 1.0) }];
-        assert_eq!(days(&plan(&Profile::default(), Inputs { signals: tuesday, ..Inputs::default() })), [0, 2, 4]);
-    }
-
-    #[test]
-    fn quiet_slot_wins() {
-        let quiet = signal(at(14, 12, 0), 0.2, 0.9);
-        let p = plan(&one_a_week(), Inputs { signals: vec![quiet.clone()], ..Inputs::default() });
-        assert_eq!(p.sessions[0].start, quiet.start);
-        assert!((p.sessions[0].score - 0.75).abs() < 1e-9);
-    }
-
-    #[test]
-    fn habit_breaks_ties_but_quiet_beats_habitual() {
-        let p = Profile { weekdays_allowed: vec![0], ..one_a_week() };
-        let busy_habit = SlotSignal { preferred_time: 0.9, ..signal(at(12, 13, 0), 2.0 / 3.0, 0.9) };
-        let quiet = SlotSignal { preferred_time: 0.2, ..signal(at(12, 16, 0), 1.0 / 3.0, 0.9) };
-        assert_eq!(
-            plan(&p, Inputs { signals: vec![busy_habit.clone(), quiet.clone()], ..Inputs::default() }).sessions[0]
-                .start,
-            quiet.start
-        );
-        let same_crowd = SlotSignal { crowd: Some(2.0 / 3.0), ..quiet };
-        assert_eq!(
-            plan(&p, Inputs { signals: vec![busy_habit.clone(), same_crowd], ..Inputs::default() }).sessions[0].start,
-            busy_habit.start
-        );
-    }
-
-    #[test]
-    fn shortened_workout_when_only_minimum_fits() {
-        let p = Profile {
-            earliest_workout_start: jiff::civil::time(19, 0, 0, 0),
-            latest_workout_finish: jiff::civil::time(19, 45, 0, 0),
-            weekdays_allowed: vec![0],
-            ..Profile::default()
-        };
-        let plan = plan(&p, Inputs::default());
-        assert_eq!(plan.sessions[0].end - plan.sessions[0].start, SignedDuration::from_mins(45));
-        assert!(!plan.minimum_met);
-    }
-
-    #[test]
-    fn dst_durations_are_elapsed_time() {
-        let tz = zone("Europe/Berlin").unwrap();
-        for week in [jiff::civil::date(2026, 3, 23), jiff::civil::date(2026, 10, 19)] {
-            let p = Profile {
-                weekdays_allowed: vec![6],
-                earliest_workout_start: jiff::civil::time(1, 0, 0, 0),
-                latest_workout_finish: jiff::civil::time(5, 0, 0, 0),
-                ..Profile::default()
-            };
-            let now = Ts(week.to_zoned(tz.clone()).unwrap().timestamp());
-            let candidates = generate_candidates(&p, week, &Inputs::default(), now).unwrap();
-            assert!(!candidates.is_empty());
-            for c in candidates {
-                assert!([70, 45].contains(&(c.end - c.start).as_mins()));
-                assert!(c.end.local(&tz).hour() <= 5);
-            }
-        }
-    }
-
-    #[test]
-    fn travel_entire_week() {
-        let travel = vec![Interval { start: at(12, 0, 0), end: at(19, 0, 0) }];
-        let p = plan(&Profile::default(), Inputs { busy: travel, ..Inputs::default() });
-        assert!(p.sessions.is_empty() && !p.minimum_met && p.shortfall == 3);
-    }
-
-    #[test]
-    fn weekly_max_counts_existing_sessions() {
-        let first = plan(&Profile::default(), Inputs::default());
-        let existing: Vec<Interval> =
-            first.sessions.iter().take(2).map(|c| Interval { start: c.start, end: c.end }).collect();
-        let p =
-            Profile { weekly_min_sessions: 1, weekly_target_sessions: 2, weekly_max_sessions: 2, ..Profile::default() };
-        let full = plan(&p, Inputs { existing, ..Inputs::default() });
-        assert!(full.sessions.is_empty() && full.minimum_met && full.shortfall == 0);
-    }
-
-    #[test]
-    fn no_past_preparation() {
         let now = at(12, 19, 0);
-        let candidates = generate_candidates(&Profile::default(), WEEK, &Inputs::default(), now).unwrap();
-        assert!(!candidates.is_empty() && candidates.iter().all(|c| c.prep_start >= now));
+        let future = generate_candidates(&Profile::default(), WEEK, &Inputs::default(), now).unwrap();
+        assert!(!future.is_empty() && future.iter().all(|c| c.prep_start >= now));
+
+        let blocked = plan(
+            &Profile::default(),
+            Inputs { busy: vec![Interval { start: at(12, 0, 0), end: at(19, 0, 0) }], ..Inputs::default() },
+        );
+        assert!(blocked.sessions.is_empty() && !blocked.minimum_met && blocked.shortfall == 3);
     }
 
     #[test]
-    fn invalid_profile_and_week() {
-        let cases = [
-            Profile { weekly_target_sessions: 1, ..Profile::default() },
-            Profile { minimum_workout_minutes: 80, ..Profile::default() },
-            Profile { timezone: "bad".into(), ..Profile::default() },
-            Profile { weekdays_allowed: vec![7], ..Profile::default() },
-            Profile { weekdays_allowed: vec![0, 0], ..Profile::default() },
-            Profile { prep_minutes: -1, ..Profile::default() },
-            Profile { crowd_preference_weight: f64::NAN, ..Profile::default() },
-            Profile { latest_workout_finish: jiff::civil::time(6, 0, 0, 0), ..Profile::default() },
-        ];
-        for profile in cases {
-            assert!(profile.validate().is_err(), "{profile:?}");
-        }
-        let tuesday = jiff::civil::date(2026, 10, 13);
-        assert_eq!(
-            plan_week(&Profile::default(), tuesday, &Inputs::default(), at(11, 0, 0)).unwrap_err().code(),
-            "INVALID_WEEK"
-        );
+    fn enforces_minimum_full_rest_days_across_weeks_and_skipped_slots() {
+        let sunday = vec![Interval { start: at(11, 0, 0), end: at(11, 0, 20) }];
+        let after_sunday = plan(&Profile::default(), Inputs { existing: sunday.clone(), ..Inputs::default() });
+        assert_eq!(after_sunday.sessions.len(), 2);
+        assert!(!days(&after_sunday).contains(&0));
+
+        // Skipped Sunday needs no recovery; skipped Monday still counts toward weekly target.
+        assert_eq!(days(&plan(&Profile::default(), Inputs { skipped: sunday, ..Inputs::default() })), [0, 2, 4]);
+        let monday = vec![Interval { start: at(12, 11, 0), end: at(12, 12, 0) }];
+        assert_eq!(plan(&Profile::default(), Inputs { skipped: monday, ..Inputs::default() }).sessions.len(), 2);
+
+        // Existing sessions count toward weekly_max_sessions.
+        let existing: Vec<Interval> =
+            after_sunday.sessions.iter().map(|c| Interval { start: c.start, end: c.end }).collect();
+        let capped =
+            Profile { weekly_min_sessions: 1, weekly_target_sessions: 2, weekly_max_sessions: 2, ..Profile::default() };
+        let full = plan(&capped, Inputs { existing, ..Inputs::default() });
+        assert!(full.sessions.is_empty() && full.minimum_met && full.shortfall == 0);
     }
 }

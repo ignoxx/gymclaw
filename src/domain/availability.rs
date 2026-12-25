@@ -4,14 +4,14 @@ use std::collections::BTreeSet;
 use jiff::civil::Date;
 use serde_json::{Value, json};
 
-use crate::db::models::{AvailabilityBlock, BlockKind, BlockStatus, PlannedSession};
+use crate::db::models::{AvailabilityBlock, BlockKind, BlockStatus, PlannedSession, SessionStatus, WorkoutSession};
 use crate::db::{Connection, new_id};
 use crate::domain::calendar::week_of;
 use crate::domain::core::mutate;
 use crate::domain::notifications::cancel_session_jobs;
 use crate::domain::planning::Interval;
 use crate::domain::profile::get_profile;
-use crate::domain::replanning::{commit_upcoming, expanded, inspect_weeks};
+use crate::domain::replanning::{commit_upcoming, expanded, inspect_weeks, retire_session};
 use crate::error::Result;
 use crate::time::Ts;
 
@@ -50,13 +50,22 @@ pub fn affected_weeks(db: &Connection, now: Ts) -> Result<BTreeSet<Date>> {
     Ok(weeks)
 }
 
-/// Owner is away/sick/busy over [start, end): sessions in it stay saved but lose their reminders, and
-/// come back as warnings for the agent to resolve (cancel or move with `session_update`).
-pub fn add(db: &Connection, start: Ts, end: Ts, kind: BlockKind, now: Ts, request_id: &str) -> Result<Value> {
+/// Owner is away/sick/busy over [start, end): reminders in that window stop, and when
+/// `cancel_sessions` is true any open unstarted sessions in that window are cancelled cleanly.
+/// Starting a workout during the block still works and automatically ends the pause.
+pub fn add(
+    db: &Connection,
+    start: Ts,
+    end: Ts,
+    kind: BlockKind,
+    cancel_sessions: bool,
+    now: Ts,
+    request_id: &str,
+) -> Result<Value> {
     if start >= end {
         crate::bail!("INVALID_INTERVAL", "Interval end must follow start");
     }
-    let intent = json!({"start": start, "end": end, "kind": kind});
+    let intent = json!({"start": start, "end": end, "kind": kind, "cancel_sessions": cancel_sessions});
     mutate(db, "availability.added", request_id, intent, now, || {
         let profile = get_profile(db)?;
         let row = AvailabilityBlock {
@@ -69,19 +78,93 @@ pub fn add(db: &Connection, start: Ts, end: Ts, kind: BlockKind, now: Ts, reques
             retracted_at: None,
         };
         row.insert(db)?;
-        for plan in PlannedSession::select(
+        let mut cancelled = Vec::new();
+        for mut plan in PlannedSession::select(
             db,
-            "WHERE status IN ('TENTATIVE', 'COMMITTED') AND planned_start_at >= ?1 ORDER BY rowid",
+            "WHERE status IN ('TENTATIVE', 'COMMITTED') AND planned_end_at >= ?1 ORDER BY rowid",
             [now],
         )? {
             let (prep, home) = expanded(&plan, &profile);
             if prep < end && home > start {
-                cancel_session_jobs(db, &plan.id, now)?;
+                let trained =
+                    WorkoutSession::first(db, "WHERE planned_session_id = ?1 AND started_at IS NOT NULL", [&plan.id])?
+                        .is_some();
+                if cancel_sessions && !trained {
+                    retire_session(db, &mut plan, SessionStatus::Cancelled, now)?;
+                    cancelled.push(plan.id);
+                } else {
+                    cancel_session_jobs(db, &plan.id, now)?;
+                }
             }
         }
-        let warnings = inspect_weeks(db, &affected_weeks(db, now)?, now)?;
-        Ok(json!({"block_id": row.id, "kind": kind, "start": start, "end": end, "warnings": warnings}))
+        let warnings = if cancel_sessions { vec![] } else { inspect_weeks(db, &affected_weeks(db, now)?, now)? };
+        Ok(json!({
+            "block_id": row.id,
+            "kind": kind,
+            "start": start,
+            "end": end,
+            "cancelled_sessions": cancelled,
+            "warnings": warnings,
+        }))
     })
+}
+
+/// Auto-lift any active time-off block covering `now` when the owner chooses to start a workout.
+/// Rules are defaults, never lockouts.
+pub fn resume_if_blocked(db: &Connection, now: Ts) -> Result<usize> {
+    let active = AvailabilityBlock::select(
+        db,
+        "WHERE status = 'ACTIVE' AND start_at <= ?1 AND end_at > ?1 ORDER BY start_at",
+        [now],
+    )?;
+    let count = active.len();
+    for mut block in active {
+        block.status = BlockStatus::Retracted;
+        block.retracted_at = Some(now);
+        block.update(db)?;
+    }
+    if count > 0 {
+        commit_upcoming(db, now)?;
+    }
+    Ok(count)
+}
+
+/// After an active time-off block ends, if the owner hasn't trained since it began and has no
+/// upcoming sessions in the next 7 days, emit one gentle check-in wake.
+pub fn check_ended_pauses(db: &Connection, now: Ts) -> Result<Vec<String>> {
+    let window = now - jiff::SignedDuration::from_hours(48);
+    let next_week = now + jiff::SignedDuration::from_hours(24 * 7);
+    let ended = AvailabilityBlock::select(
+        db,
+        "WHERE status = 'ACTIVE' AND end_at <= ?1 AND end_at >= ?2 ORDER BY end_at",
+        (now, window),
+    )?;
+    let mut nudged = Vec::new();
+    for block in ended {
+        let trained = WorkoutSession::first(db, "WHERE started_at >= ?1", [block.start_at])?.is_some();
+        let has_upcoming = PlannedSession::first(
+            db,
+            "WHERE status IN ('TENTATIVE', 'COMMITTED') AND planned_start_at >= ?1 AND planned_start_at < ?2",
+            (now, next_week),
+        )?
+        .is_some();
+        if trained || has_upcoming {
+            continue;
+        }
+        crate::domain::events::request(
+            db,
+            "planning.attention",
+            json!({
+                "reason": "pause_ended",
+                "block_id": block.id,
+                "kind": block.kind,
+                "instruction": "The owner's time-off pause just ended and nothing is planned for the next 7 days. Send one short, low-pressure line asking if they're ready to ease back in or want a few more days.",
+            }),
+            now,
+        )?;
+        nudged.push(block.id);
+    }
+    Ok(nudged)
 }
 
 /// Remove a block; planning around it resumes.
@@ -138,33 +221,42 @@ mod tests {
     }
 
     #[test]
-    fn pause_keeps_slots_reports_conflicts_and_expires() {
+    fn pause_cancels_sessions_auto_lifts_on_start_and_nudges_when_ended() {
         let db = db();
         weekly_plan(&db, "short", sunday(0)).unwrap();
         let end = sunday(6 * 24 * 60);
-        let result = add(&db, sunday(0), end, BlockKind::Sick, sunday(0), "pause").unwrap();
-        assert!(!result["data"]["warnings"].as_array().unwrap().is_empty());
-        assert!(PlannedSession::select(&db, "", []).unwrap().iter().all(|s| s.status.is_open()));
+        let result = add(&db, sunday(0), end, BlockKind::Sick, true, sunday(0), "pause").unwrap();
+        assert!(!result["data"]["cancelled_sessions"].as_array().unwrap().is_empty());
+        assert!(PlannedSession::select(&db, "WHERE status IN ('TENTATIVE', 'COMMITTED')", []).unwrap().is_empty());
         assert_eq!(pending_jobs(&db, None), 0);
-        let blocked = start(&db, Some("short"), None, false, sunday(60), "blocked-start").unwrap_err();
-        assert_eq!(blocked.code(), "AVAILABILITY_BLOCKED");
-        assert!(
-            !weekly_plan(&db, "short", sunday(7 * 24 * 60)).unwrap()["plan"]["sessions"].as_array().unwrap().is_empty()
-        );
-        assert!(
-            PlannedSession::select(&db, "WHERE status IN ('TENTATIVE', 'COMMITTED')", [])
+
+        // When the pause ends with no workouts and nothing planned, check_ended_pauses emits one nudge.
+        let nudged = check_ended_pauses(&db, end.mins(60)).unwrap();
+        assert_eq!(nudged.len(), 1);
+        let pause_wakes = || {
+            crate::domain::events::wake_pending(&db)
                 .unwrap()
-                .iter()
-                .all(|s| s.planned_start_at >= end)
-        );
-        start(&db, Some("short"), None, false, end, "allowed-at-end").unwrap();
+                .into_iter()
+                .filter(|e| e["payload"]["reason"] == "pause_ended")
+                .count()
+        };
+        assert_eq!(pause_wakes(), 1);
+        // Deduplicated: calling again emits nothing new.
+        check_ended_pauses(&db, end.mins(120)).unwrap();
+        assert_eq!(pause_wakes(), 1);
+
+        // Starting a workout mid-pause succeeds immediately and auto-lifts the covering block.
+        let b2 = add(&db, end.mins(180), end.mins(48 * 60), BlockKind::Travel, true, end.mins(180), "pause-2").unwrap();
+        let b2_id = b2["data"]["block_id"].as_str().unwrap();
+        start(&db, Some("short"), None, false, end.mins(240), "early-return").unwrap();
+        assert_eq!(AvailabilityBlock::get(&db, b2_id).unwrap().unwrap().status, BlockStatus::Retracted);
     }
 
     #[test]
-    fn locked_slot_preserved_but_reminders_suppressed_until_explicit_removal() {
+    fn pause_without_cancel_preserves_locked_slot_until_retracted() {
         let db = db();
         let row = first_session_locked(&db);
-        let block = add(&db, sunday(0), sunday(2 * 24 * 60), BlockKind::Travel, sunday(0), "travel").unwrap();
+        let block = add(&db, sunday(0), sunday(2 * 24 * 60), BlockKind::Travel, false, sunday(0), "travel").unwrap();
         let warnings = block["data"]["warnings"].as_array().unwrap();
         assert!(
             warnings.iter().any(|w| w.as_str().unwrap().starts_with(&format!("Session {}:", row.id))),

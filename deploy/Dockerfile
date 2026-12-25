@@ -18,7 +18,7 @@ RUN cargo chef prepare --recipe-path recipe.json
 
 FROM chef AS build
 COPY --from=plan /src/recipe.json recipe.json
-RUN cargo chef cook --release --locked --recipe-path recipe.json
+RUN cargo chef cook --release --locked --features heic --recipe-path recipe.json
 COPY Cargo.toml Cargo.lock ./
 COPY src ./src
 COPY web ./web
@@ -26,7 +26,7 @@ COPY web ./web
 ARG GYMCLAW_COMMIT=dev
 # Remove target/ in the same layer so BuildKit's mode=max cache doesn't re-upload it on every push
 # (the cooked dependency layer above stays cached).
-RUN cargo build --release --locked \
+RUN cargo build --release --locked --features heic \
     && cp target/release/gymclaw /usr/local/bin/gymclaw \
     && rm -rf target
 

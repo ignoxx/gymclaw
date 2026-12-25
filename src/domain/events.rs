@@ -14,9 +14,8 @@ use crate::time::Ts;
 /// Only decisions wake the model. Delivery/permission issues stay open until explicitly resolved;
 /// acknowledging a model wake must not imply the owner granted authority. A no-show is sent by the
 /// outbox as the session's own message; the owner's answer reaches the agent. `extension.trigger` is a
-/// trigger the agent set itself; `agent.reflect` (`extensions::reflect`) asks it to learn from a hard turn,
-/// and is never open, so it runs only once the chat is quiet.
-const KINDS: [Kind; 11] = [
+/// conditional trigger the agent set itself.
+const KINDS: [Kind; 10] = [
     Kind { name: "notifications.delivery_unknown", open: true, wake: false, mid_workout: false },
     Kind { name: "notifications.delivery_failed", open: true, wake: false, mid_workout: false },
     Kind { name: "planning.attention", open: true, wake: true, mid_workout: false },
@@ -27,7 +26,6 @@ const KINDS: [Kind; 11] = [
     Kind { name: "planning.memory_review", open: false, wake: true, mid_workout: false },
     Kind { name: "workout.stale", open: true, wake: true, mid_workout: true },
     Kind { name: "extension.trigger", open: true, wake: true, mid_workout: false },
-    Kind { name: "agent.reflect", open: false, wake: true, mid_workout: false },
 ];
 
 struct Kind {
@@ -176,11 +174,28 @@ pub fn raised_since(db: &Connection, mark: i64) -> Result<Vec<AgentEvent>> {
     )
 }
 
+/// Whether any pending wake event is runnable right now (respects live-workout and overnight holds,
+/// matching `wake_batch`). Used by multi-tenant hosts (`gymclawd`) to avoid reopening idle runtimes
+/// every minute while a midnight `workout.missed` event is held until morning.
+pub fn has_runnable_wake(db: &Connection, now: Ts) -> Result<bool> {
+    let live = crate::domain::workout::live(db, now)?;
+    let overnight = is_overnight(db, now)?;
+    let is_held = |e: &Value| is_held_now(e["type"].as_str().unwrap_or(""), &e["payload"], live, overnight);
+    if let Some(batch) =
+        AgentEvent::first(db, "WHERE type = 'runtime.agent_wake' AND handled_at IS NULL ORDER BY created_at, id", [])?
+        && !batch.payload_json["events"].as_array().is_some_and(|es| es.iter().any(is_held))
+    {
+        return Ok(true);
+    }
+    Ok(wake_pending(db)?.iter().any(|e| !is_held(e)))
+}
+
 /// Freeze a decision batch before calling the model. A retry reuses this batch and its tool request
 /// IDs even when new events arrive meanwhile, so a partial failed turn cannot duplicate mutations.
 /// Mid-workout (`workout::live`) only `mid_workout` events go out: a frozen batch holding any other is
 /// retired unsent (its events stay pending, like a batch an owner turn settled) and a filtered one follows.
 /// Overnight (midnight until morning), `workout.missed` waits so a midnight miss doesn't wake the owner.
+/// `planning.memory_review` always runs in its own isolated batch so attention/trigger events don't drown it out.
 pub fn wake_batch(db: &Connection, now: Ts) -> Result<Option<AgentEvent>> {
     let live = crate::domain::workout::live(db, now)?;
     let overnight = is_overnight(db, now)?;
@@ -197,6 +212,11 @@ pub fn wake_batch(db: &Connection, now: Ts) -> Result<Option<AgentEvent>> {
     events.retain(|e| !is_held(e));
     if events.is_empty() {
         return Ok(None);
+    }
+    // Keep weekly memory synthesis in its own dedicated turn rather than mixing it with planning alerts.
+    let has_other = events.iter().any(|e| e["type"] != "planning.memory_review");
+    if has_other {
+        events.retain(|e| e["type"] != "planning.memory_review");
     }
     Ok(Some(crate::domain::core::emit(db, "runtime.agent_wake", now, json!({"events": events}))?))
 }
@@ -272,6 +292,35 @@ mod tests {
         let batch = super::wake_batch(&db, nine).unwrap().unwrap();
         assert_eq!(batch.payload_json["events"][0]["type"], "workout.missed");
         assert_eq!(super::open_issues(&db, nine).unwrap()[0].r#type, "workout.missed");
+    }
+
+    /// `has_runnable_wake` must match `wake_batch`'s overnight and live-workout holds so `gymclawd`
+    /// never churns open/evict loops all night while `workout.missed` waits for morning.
+    #[test]
+    fn has_runnable_wake_respects_holds_and_isolates_memory_review() {
+        use serde_json::json;
+        let db = crate::db::test::db();
+        let midnight = crate::time::Ts::parse("2026-12-24T23:05:00Z", None).unwrap(); // 00:05 Berlin
+        let nine = crate::time::Ts::parse("2026-12-25T08:05:00Z", None).unwrap(); // 09:05 Berlin
+        super::request(&db, "workout.missed", json!({"session_id": "s1"}), midnight).unwrap();
+        assert!(!super::has_runnable_wake(&db, midnight).unwrap(), "held overnight miss must not wake runtime");
+        assert!(super::has_runnable_wake(&db, nine).unwrap(), "morning miss must wake runtime");
+
+        // `planning.memory_review` runs in its own isolated batch rather than mixing with planning.attention.
+        super::request(&db, "planning.memory_review", json!({"week_start": "2026-12-28"}), nine).unwrap();
+        super::request(&db, "planning.attention", json!({"warnings": ["clash"]}), nine).unwrap();
+        let first = super::wake_batch(&db, nine).unwrap().unwrap();
+        let first_types: Vec<&str> =
+            first.payload_json["events"].as_array().unwrap().iter().filter_map(|e| e["type"].as_str()).collect();
+        assert!(!first_types.contains(&"planning.memory_review"), "memory_review must stay isolated: {first_types:?}");
+        for e in first.payload_json["events"].as_array().unwrap() {
+            super::ack(&db, e["id"].as_str().unwrap(), nine).unwrap();
+        }
+        super::ack(&db, &first.id, nine).unwrap();
+        let second = super::wake_batch(&db, nine).unwrap().unwrap();
+        let second_types: Vec<&str> =
+            second.payload_json["events"].as_array().unwrap().iter().filter_map(|e| e["type"].as_str()).collect();
+        assert_eq!(second_types, vec!["planning.memory_review"]);
     }
 
     /// Every event type a query reads is written somewhere. Habit learning once read
