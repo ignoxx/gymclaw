@@ -22,7 +22,7 @@ use crate::domain::crowd::{LABELS, record_feedback};
 use crate::domain::highlights::{self, Change};
 use crate::domain::illustrations::{catalog, timed};
 use crate::domain::profile::{get_profile, update_profile};
-use crate::domain::set_parser::{SetInput, parse_block, parse_set};
+use crate::domain::set_parser::{SetInput, parse_block, parse_set, split_chunks};
 use crate::domain::templates::{Load, Measure, SetKind, remember_swap};
 use crate::domain::view::{Button, Card, CardKind, CoachView, Edit};
 use crate::domain::workout::{
@@ -134,7 +134,7 @@ pub fn exercise_card(db: &Connection, workout_id: &str, now: Ts) -> Result<Card>
         format!("**{}**{}", active.name, active.primary_muscle.as_ref().map(|m| format!(" · {m}")).unwrap_or_default());
     let set_kind = active.kind().in_unit(unit);
     let has_pending = rows.iter().any(|e| e.status == ExerciseStatus::Pending);
-    let (lines, mut buttons) = if active.set_type == SetType::Warmup {
+    let (mut lines, mut buttons) = if active.set_type == SetType::Warmup {
         let mut row2 = vec![button("🔄 Swap", &["swap", r])?];
         if has_pending {
             row2.push(button("↪ Later", &["later", r])?);
@@ -191,15 +191,24 @@ pub fn exercise_card(db: &Connection, workout_id: &str, now: Ts) -> Result<Card>
             }
         }
         // Swap / defer only before the first set: once the owner is on the machine it isn't taken.
-        // Nothing logged yet means moving on skips the exercise; say so.
-        let mut row = if active.new_exercise { vec![button("🔄 Swap", &["swap", r])?] } else { vec![] };
+        // On the final planned working set, offer a 1-tap `+1 set` button.
+        let mut row_btns = if active.new_exercise { vec![button("🔄 Swap", &["swap", r])?] } else { vec![] };
         if active.new_exercise && has_pending {
-            row.push(button("↪ Later", &["later", r])?);
+            row_btns.push(button("↪ Later", &["later", r])?);
         }
-        row.push(button(if active.new_exercise { "⏭ Skip" } else { "⏭ Next exercise" }, &["next", r])?);
-        buttons.push(row);
+        if active.measure == Measure::Reps && active.set_number == active.working_sets && active.working_sets < 12 {
+            row_btns.push(button("➕ +1 set", &["extra", r])?);
+        }
+        row_btns.push(button(if active.new_exercise { "⏭ Skip" } else { "⏭ Next exercise" }, &["next", r])?);
+        buttons.push(row_btns);
         (lines, buttons)
     };
+    if active.new_exercise
+        && active.measure == Measure::Reps
+        && let Ok(Some(tip)) = crate::domain::trends::cue(db, &row.exercise_id, now)
+    {
+        lines.push(tip);
+    }
     if let Some(first) = deferred.first() {
         buttons.push(vec![button(format!("↩ {} free?", name(first)), &["free", reference(&first.id)])?]);
     }
@@ -562,53 +571,83 @@ pub fn log_text(
     let active = exercises(db, &workout.id)?.into_iter().find(|e| e.status == ExerciseStatus::Active);
     let unit = get_profile(db)?.weight_unit;
     let set_kind = active.as_ref().map(|r| kind(r).in_unit(unit)).unwrap_or_default();
-    let value = match &active {
-        // A time or distance counts on an exercise done for one, or a catalog cardio machine still stored
-        // as reps; until its first set either one goes (it decides): on a lift, "5 min" is talk, not a set.
-        Some(row) => {
-            let measured = measure(row);
-            let fresh = working_count(db, &row.id)? == 0;
-            match parse_block(text, measured) {
-                Some(value) if (measured != Measure::Reps || timed(guide_id(row))) && fresh => Some(value),
-                Some(value) if value.measure() == measured => Some(value),
-                _ if measured != Measure::Reps => return Ok((CoachView::default(), Value::Null)),
-                _ => None,
+    let chunks = split_chunks(text);
+    if chunks.is_empty() {
+        return Ok((CoachView::default(), Value::Null));
+    }
+    let parse_one = |chunk: &str| -> Result<Option<SetInput>> {
+        let block = match &active {
+            Some(row) => {
+                let measured = measure(row);
+                let fresh = working_count(db, &row.id)? == 0;
+                match parse_block(chunk, measured) {
+                    Some(v) if (measured != Measure::Reps || timed(guide_id(row))) && fresh => Some(v),
+                    Some(v) if v.measure() == measured => Some(v),
+                    _ if measured != Measure::Reps => return Ok(None),
+                    _ => None,
+                }
             }
+            None => None,
+        };
+        if let Some(v) = block {
+            return Ok(Some(v));
         }
-        None => None,
+        let reps_alone = active.as_ref().is_some_and(workout::reps_alone);
+        let expected = active.as_ref().map(|row| workout::next_working_set(db, row)).transpose()?.flatten();
+        match parse_set(chunk, expected.map(|(weight, _)| weight), reps_alone, default_unit) {
+            Ok(v) => Ok(Some(v)),
+            Err(Error::Domain { .. }) => Ok(None),
+            Err(other) => Err(other),
+        }
     };
-    let value = match value {
-        Some(value) => value,
-        None => {
-            let reps_alone = active.as_ref().is_some_and(workout::reps_alone);
-            // The weight the card offers decides an unclear order.
-            let expected = active.as_ref().map(|row| workout::next_working_set(db, row)).transpose()?.flatten();
-            match parse_set(text, expected.map(|(weight, _)| weight), reps_alone, default_unit) {
-                Ok(value) => value,
-                Err(Error::Domain { .. }) => return Ok((CoachView::default(), Value::Null)),
-                Err(other) => return Err(other),
+    let mut parsed = Vec::with_capacity(chunks.len());
+    for chunk in &chunks {
+        let Some(v) = parse_one(chunk)? else {
+            return Ok((CoachView::default(), Value::Null));
+        };
+        parsed.push(v);
+    }
+    let mut acks = Vec::with_capacity(parsed.len());
+    let mut logged_sets = Vec::with_capacity(parsed.len());
+    let mut any_warmup_skipped = false;
+    for (idx, mut value) in parsed.into_iter().enumerate() {
+        // Explicit warmup from agent param (`warmup: Some(true)`) or parser (`w 10x45`); otherwise
+        // infer warmup when a lighter-than-target set arrives while the warm-up is still pending.
+        let is_warmup = match (warmup, value.set_type == SetType::Warmup, &active) {
+            (Some(said), _, _) => said,
+            (None, true, _) => true,
+            (None, false, Some(row)) => {
+                let shown = |kg: f64| set_kind.signed(unit.to_display(kg));
+                value.weight > 0.0
+                    && shown(value.weight) < shown(row.target_weight)
+                    && workout::warmup_pending(db, row)?
             }
+            (None, false, None) => false,
+        };
+        if is_warmup {
+            value.set_type = SetType::Warmup;
         }
-    };
-    let warmup = match (warmup, &active) {
-        (Some(said), _) => said,
-        // Compared as the card shows it (110 lb typed is 49.9 kg against a 50 kg target), and signed so
-        // that on an assisted machine more help is the easier set.
-        (None, Some(row)) => {
-            let shown = |kg: f64| set_kind.signed(unit.to_display(kg));
-            value.weight > 0.0 && shown(value.weight) < shown(row.target_weight) && workout::warmup_pending(db, row)?
+        let req = if chunks.len() == 1 { request_id.to_string() } else { format!("{request_id}:s{idx}") };
+        let result = log_set(db, &workout.id, &value, now, &req)?;
+        let skipped = result["data"]["warmup_skipped"] == true;
+        any_warmup_skipped |= skipped;
+        let what = if value.set_type == SetType::Warmup { "Warm-up " } else { "" };
+        acks.push(format!("{what}{}", set_kind.set(value.weight, value.reps, value.seconds, value.meters)));
+        logged_sets.push(result["data"]["logged_set"].clone());
+        // Stop logging further chunks if the workout finished early.
+        if workout::load_workout(db, &workout.id, None)?.status == WorkoutStatus::WorkoutComplete {
+            break;
         }
-        (None, None) => false,
-    };
-    let value = if warmup { SetInput { set_type: SetType::Warmup, ..value } } else { value };
-    let result = log_set(db, &workout.id, &value, now, request_id)?;
-    let skipped = result["data"]["warmup_skipped"] == true;
-    let what = if value.set_type == SetType::Warmup { "Warm-up " } else { "" };
-    let mut ack = format!("✅ {what}{}", set_kind.set(value.weight, value.reps, value.seconds, value.meters));
-    if skipped {
+    }
+    let mut ack = format!("✅ {}", acks.join(" · "));
+    if any_warmup_skipped {
         ack.push_str(" · warm-up skipped");
     }
-    let logged = json!({"logged": result["data"]["logged_set"], "warmup_skipped": skipped});
+    let logged = if logged_sets.len() == 1 {
+        json!({"logged": logged_sets.pop().unwrap_or(Value::Null), "warmup_skipped": any_warmup_skipped})
+    } else {
+        json!({"logged": logged_sets, "warmup_skipped": any_warmup_skipped})
+    };
     Ok((CoachView { react: Some("👍".into()), ..acked(ack, after_change(db, &workout.id, now, request_id)?) }, logged))
 }
 
@@ -755,6 +794,15 @@ pub fn handle_tap(db: &Connection, payload: &str, now: Ts, request_id: &str) -> 
         "free" => {
             adaptation::machine_free(db, id, &row.id, now, request_id)?;
             next(Some(format!("↩ Back to {}.", name(&row))))
+        }
+        "extra" => {
+            let total = workout::add_working_set(db, id, &row.id, now, request_id)?;
+            Ok(CoachView {
+                refresh: true,
+                ack: Some(format!("➕ {total} working sets")),
+                cards: vec![exercise_card(db, id, now)?],
+                ..handled()
+            })
         }
         "drop" => {
             adaptation::skip_exercise(db, id, &row.id, "owner_skipped", now, request_id)?;
@@ -1446,5 +1494,40 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn extra_set_button_warmup_prefix_and_multi_set_fast_lane() {
+        let db = db();
+        plan(
+            &db,
+            "push",
+            "Push",
+            vec![
+                json!({"id": "bench", "name": "Bench", "role": "press", "primary": true, "working_sets": 2, "target_weight": 80, "warmup_weight": 40}),
+            ],
+        );
+        let id = active_workout(&db).unwrap().unwrap().id;
+        let btn = |c: &Card, needle: &str| {
+            c.buttons.iter().flatten().find(|b| b.text.contains(needle)).map(|b| b.data.clone())
+        };
+        // 1. Explicit `w 10x45` logs as Warmup even if different from planned 40 kg warmup; warm-up goes straight to Set 1/2.
+        let v = handle_text(&db, "w 10x45", at(10), "w1").unwrap();
+        assert!(v.handled && v.ack.as_deref().unwrap().contains("Warm-up"));
+        let set1_card = &v.cards[0];
+        // On set 1/2, +1 set button is NOT shown yet; log set 1 -> skip rest -> on set 2/2, +1 set IS shown.
+        assert!(set1_card.text.contains("Set 1/2") && btn(set1_card, "+1 set").is_none());
+        let after1 = handle_text(&db, "8x80", at(30), "l1").unwrap();
+        let rest_skip2 = btn(&after1.cards[0], "Skip").unwrap();
+        let set2_card = handle_tap(&db, &rest_skip2, at(40), "s2").unwrap().cards.remove(0);
+        let extra_btn = btn(&set2_card, "+1 set").expect("+1 set button on last working set");
+        let expanded = handle_tap(&db, &extra_btn, at(50), "ex1").unwrap();
+        assert!(expanded.refresh && expanded.cards[0].text.contains("Set 2/3"), "{}", expanded.cards[0].text);
+
+        // 2. Multi-set shorthand logs the remaining 2 working sets (`8x80, 7x80`) in one message and finishes.
+        let done = handle_text(&db, "8x80, 7x80", at(60), "multi1").unwrap();
+        assert!(done.handled && done.cards[0].kind == CardKind::Finish);
+        let working = logs(&db, &exercises(&db, &id).unwrap()[0].id, Some(SetType::Working)).unwrap();
+        assert_eq!(working.len(), 3, "1 single + 2 multi-set working sets logged");
     }
 }

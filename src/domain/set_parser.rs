@@ -148,14 +148,47 @@ pub fn parse_block(text: &str, measure: Measure) -> Option<SetInput> {
     distance.or_else(|| parse_duration(text).map(SetInput::timed))
 }
 
-/// Whether a whole message reads as a set in any form these parsers take (reps and weight, reps
-/// alone, a time or a distance), so it goes to the coach before the agent. Ambiguous pairs ("8x8")
-/// count: the coach asks.
+/// Explicit warmup prefix/suffix ("w 10x45", "wu 8x40", "warmup 10x45kg", "10x45 warmup", "10x45 (w)").
+static WARMUP_PREFIX: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^(?:warm[\s-]?up|warm|wu|w)\s+").expect("valid regex"));
+static WARMUP_SUFFIX: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\s+(?:\((?:warm[\s-]?up|warm|wu|w)\)|warm[\s-]?up|wu)$").expect("valid regex"));
+/// Multi-set separators: semicolon, newline, or comma followed by whitespace (never matches European
+/// decimal commas like `8x72,5`).
+static MULTI_SEP: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[;\n]|,\s+").expect("valid regex"));
+const MAX_MULTI_SETS: usize = 8;
+
+/// Strips an explicit warmup tag (`w `, `wu `, `warm `, `warmup `, `warm-up `, or trailing `(w)`/`warmup`).
+fn strip_warmup(clean: &str) -> (&str, bool) {
+    if let Some(m) = WARMUP_PREFIX.find(clean) {
+        return (clean[m.end()..].trim(), true);
+    }
+    if let Some(m) = WARMUP_SUFFIX.find(clean) {
+        return (clean[..m.start()].trim(), true);
+    }
+    (clean, false)
+}
+
+/// Split a multi-set shorthand message (`8x80, 8x80, 7x80`, `w 10x40; 8x80`, newline-separated) into
+/// individual trimmed set chunks without splitting European decimal commas (`8x72,5`).
+pub fn split_chunks(text: &str) -> Vec<&str> {
+    MULTI_SEP.split(text.trim()).map(str::trim).filter(|s| !s.is_empty()).collect()
+}
+
+fn looks_like_single_set(text: &str) -> bool {
+    let lowered = PER_SIDE.replace_all(&text.trim().to_lowercase(), "").trim().to_string();
+    let (clean, _) = strip_warmup(&lowered);
+    parse_bodyweight(clean).is_some()
+        || [&PAIR, &AT, &REPS_ONLY].iter().any(|r| r.is_match(clean))
+        || parse_block(clean, Measure::Distance).is_some()
+}
+
+/// Whether a whole message reads as one or more sets (reps and weight, optional warmup tag, reps
+/// alone, a time or a distance, or up to 8 comma/semicolon/newline-separated sets), so it goes to
+/// the coach before the agent. Ambiguous pairs ("8x8") count: the coach asks.
 pub fn looks_like_set(text: &str) -> bool {
-    let clean = PER_SIDE.replace_all(&text.trim().to_lowercase(), "").trim().to_string();
-    parse_bodyweight(&clean).is_some()
-        || [&PAIR, &AT, &REPS_ONLY].iter().any(|r| r.is_match(&clean))
-        || parse_block(text, Measure::Distance).is_some()
+    let chunks = split_chunks(text);
+    !chunks.is_empty() && chunks.len() <= MAX_MULTI_SETS && chunks.iter().all(|c| looks_like_single_set(c))
 }
 
 fn ambiguous<T>() -> Result<T> {
@@ -175,27 +208,29 @@ pub fn parse_set(
     bodyweight: bool,
     default_unit: WeightUnit,
 ) -> Result<SetInput> {
-    let clean = PER_SIDE.replace_all(&text.trim().to_lowercase(), "").trim().to_string();
-    let set = |weight: f64, reps: i64| Ok(SetInput::reps(weight, reps, SetType::Working));
+    let lowered = PER_SIDE.replace_all(&text.trim().to_lowercase(), "").trim().to_string();
+    let (clean, is_warmup) = strip_warmup(&lowered);
+    let set_type = if is_warmup { SetType::Warmup } else { SetType::Working };
+    let set = |weight: f64, reps: i64| Ok(SetInput::reps(weight, reps, set_type));
     let explicit_unit = |u: Option<&str>| match u {
         Some("kg") => Some(WeightUnit::Kg),
         Some("lb" | "lbs") => Some(WeightUnit::Lb),
         _ => None,
     };
-    if BODYWEIGHT.is_match(&clean) {
-        return match parse_bodyweight(&clean) {
+    if BODYWEIGHT.is_match(clean) {
+        return match parse_bodyweight(clean) {
             Some(reps) => set(0.0, reps),
             None => ambiguous(),
         };
     }
     if bodyweight
-        && let Some(m) = REPS_ONLY.captures(&clean)
+        && let Some(m) = REPS_ONLY.captures(clean)
         && let Ok(reps) = m[1].parse::<i64>()
         && reps > 0
     {
         return set(0.0, reps);
     }
-    if let Some(m) = AT.captures(&clean) {
+    if let Some(m) = AT.captures(clean) {
         let Ok(reps) = m[1].parse::<i64>() else { return ambiguous() };
         if reps <= 0 {
             return ambiguous();
@@ -207,7 +242,7 @@ pub fn parse_set(
         let unit = explicit_unit(m.get(3).map(|u| u.as_str())).unwrap_or(default_unit);
         return set(unit.to_kg(weight), reps);
     }
-    let Some(m) = PAIR.captures(&clean) else { return ambiguous() };
+    let Some(m) = PAIR.captures(clean) else { return ambiguous() };
     let (a, b) = (number(&m[2]), number(&m[5]));
     // "+" marks the weight like a unit word does: "+10x8" is 8 reps with 10 added.
     let unit = |plus: usize, unit: usize| m.get(unit).map(|u| u.as_str()).or(m.get(plus).map(|_| "+"));
@@ -245,6 +280,24 @@ mod tests {
 
     fn set(weight: f64, reps: i64) -> SetInput {
         SetInput::reps(weight, reps, SetType::Working)
+    }
+
+    #[test]
+    fn parses_warmup_markers_and_multi_set_shorthand_without_breaking_decimal_comma() {
+        for raw in ["w 10x45", "wu 10x45kg", "warmup 10x45", "warm-up 10x45", "10x45 warmup", "10x45 (w)"] {
+            assert!(looks_like_set(raw), "{raw}");
+            assert_eq!(
+                parse_set(raw, Some(80.0), false, WeightUnit::Kg).unwrap(),
+                SetInput::reps(45.0, 10, SetType::Warmup),
+                "{raw}"
+            );
+        }
+        assert!(looks_like_set("8x80, 8x80, 7x80"));
+        assert!(looks_like_set("w 10x40; 8x80; 8x80"));
+        assert!(looks_like_set("8x72,5, 8x72,5"));
+        assert_eq!(split_chunks("8x72,5"), vec!["8x72,5"]);
+        assert_eq!(split_chunks("8x72,5, 8x72,5"), vec!["8x72,5", "8x72,5"]);
+        assert!(!looks_like_set("8x80, skipped the last one"));
     }
 
     #[test]

@@ -995,6 +995,41 @@ pub fn cut_rest(db: &Connection, workout_id: &str, seconds: i64, now: Ts, reques
     })
 }
 
+/// Add one extra planned working set to the active exercise (capped at 12 so repeated taps can't run away).
+pub fn add_working_set(
+    db: &Connection,
+    workout_id: &str,
+    exercise_row_id: &str,
+    now: Ts,
+    request_id: &str,
+) -> Result<i64> {
+    let res = mutate(
+        db,
+        "workout.add_set",
+        request_id,
+        json!({"workout_id": workout_id, "exercise_row_id": exercise_row_id}),
+        now,
+        || {
+            let mut workout = load_workout(db, workout_id, Some(now))?;
+            let Some(mut row) = WorkoutExercise::get(db, exercise_row_id)?
+                .filter(|r| r.workout_session_id == workout_id && r.status == ExerciseStatus::Active)
+            else {
+                crate::bail!("EXERCISE_NOT_ACTIVE", "Exercise is not active");
+            };
+            if row.planned_working_sets >= 12 {
+                crate::bail!("TOO_MANY_SETS", "Already at 12 planned working sets");
+            }
+            row.planned_working_sets += 1;
+            row.update(db)?;
+            let count = row.planned_working_sets;
+            let mut out = touch(db, &mut workout, now)?;
+            out["working_sets"] = json!(count);
+            Ok(out)
+        },
+    )?;
+    Ok(res["data"]["working_sets"].as_i64().unwrap_or(0))
+}
+
 /// Parse a stored template snapshot (the workout's copy of its template).
 pub fn snapshot(workout: &WorkoutSession) -> Result<Template> {
     serde_json::from_value(workout.template_snapshot.0.clone())
