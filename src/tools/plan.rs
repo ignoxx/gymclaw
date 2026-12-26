@@ -8,7 +8,7 @@ use super::{Ctx, Listed, Tool, ToolDef, def};
 use crate::db::models::{BlockKind, PlannedSession, SessionStatus};
 use crate::domain::calendar::{get_week, week_of};
 use crate::domain::profile::{get_profile, update_profile};
-use crate::domain::{availability, crowd, personal_calendar, replanning, scheduling};
+use crate::domain::{availability, crowd, personal_calendar, replanning};
 use crate::error::Result;
 use crate::providers::http::Net;
 use crate::time::Ts;
@@ -19,18 +19,14 @@ pub fn tools() -> Vec<ToolDef> {
         def::<SessionCreate>(),
         def::<SessionUpdate>(),
         def::<WeekSet>(),
-        def::<PlanWeek>(),
         def::<ProfileUpdate>(),
         def::<Availability>(),
         def::<Crowd>(),
         def::<PersonalCalendar>(),
-        def::<AvailabilityAdd>(),
-        def::<AvailabilityRemove>(),
         def::<PersonalCalendarConnect>(),
         def::<PersonalCalendarStatus>(),
         def::<PersonalCalendarDisconnect>(),
         def::<CrowdFeedback>(),
-        def::<CrowdStatus>(),
         def::<CrowdForecast>(),
     ]
 }
@@ -266,53 +262,6 @@ impl Tool for WeekSet {
             data["warnings"] = json!(warnings);
             Ok(data)
         })
-    }
-}
-
-#[derive(Deserialize, JsonSchema)]
-pub struct PlanWeek {
-    /// Any date in the week (YYYY-MM-DD).
-    pub day: String,
-    /// Only when the owner wants this workout in every new slot. Default: the default rotation; then give each slot its workout.
-    pub template_id: Option<String>,
-}
-
-impl Tool for PlanWeek {
-    const LISTED: Listed = Listed::Never;
-    const NAME: &'static str = "plan_week";
-    const DESCRIPTION: &'static str =
-        "Fill a week with sessions around the existing ones (normally automatic on Sundays and in the rolling plan).";
-
-    fn run(self, cx: &mut Ctx) -> Result<Value> {
-        let week = monday_of(cx, &Some(self.day))?;
-        let result = crate::domain::core::mutate(
-            cx.db,
-            "planning.agent_week_planned",
-            &cx.request_id,
-            json!({"week": week.to_string(), "template_id": self.template_id}),
-            cx.now,
-            || {
-                let rotate = self.template_id.is_none();
-                let template = match self.template_id {
-                    Some(id) => Some(id),
-                    None => crate::runtime::outbox::runtime_authority(cx.db)?.template_id,
-                };
-                let draft = scheduling::draft_week(cx.db, week, cx.now, None, None, template.as_deref(), rotate, &[])?;
-                // The agent placed these, like a session it creates: lock them.
-                for id in &draft.created {
-                    if let Some(mut session) = PlannedSession::get(cx.db, id)? {
-                        session.user_locked = true;
-                        session.save(cx.db)?;
-                    }
-                }
-                let mut data = get_week(cx.db, week)?;
-                data["created_count"] = json!(draft.created.len());
-                data["minimum_met"] = json!(draft.minimum_met);
-                data["shortfall"] = json!(draft.shortfall);
-                Ok(data)
-            },
-        )?;
-        Ok(result["data"].clone())
     }
 }
 

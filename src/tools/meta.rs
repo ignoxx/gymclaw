@@ -17,7 +17,6 @@ pub fn tools() -> Vec<ToolDef> {
         def::<NoteAdd>(),
         def::<NoteEdit>(),
         def::<NoteDelete>(),
-        def::<NoteBatch>(),
     ]
 }
 
@@ -418,11 +417,6 @@ pub fn active_notes(db: &Connection, now: crate::time::Ts) -> Result<Vec<AgentNo
     AgentNote::select(db, "WHERE expires_at IS NULL OR expires_at >= ?1 ORDER BY kind, id", [&today])
 }
 
-/// Delete notes whose `expires_at` is strictly before today's local date. Returns count removed.
-pub fn prune_expired(db: &Connection, now: crate::time::Ts) -> Result<usize> {
-    crate::domain::weekly::prune_expired_notes(db, now)
-}
-
 /// Characters each kind of note may use in total. Memory goes into every prompt, so it stays small and
 /// the agent has to choose: a new note past the budget fails until older ones are condensed.
 pub fn budget(kind: NoteKind) -> usize {
@@ -546,7 +540,7 @@ mod tests {
             .unwrap();
         let active = active_notes(&db, now).unwrap();
         assert!(!active.iter().any(|n| n.text == "Holiday week"));
-        assert_eq!(prune_expired(&db, now).unwrap(), 1);
+        assert_eq!(crate::domain::weekly::prune_expired_notes(&db, now).unwrap(), 1);
     }
 
     #[test]

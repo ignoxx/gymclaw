@@ -20,7 +20,7 @@ use crate::{sql_enum, table};
 
 sql_enum!(ExtensionKind { Trigger = "trigger" });
 sql_enum!(Author { Agent = "agent", Owner = "owner" });
-sql_enum!(GapSource { Agent = "agent", StepCap = "step_cap", Deadline = "deadline", RepeatedCall = "repeated_call" });
+sql_enum!(GapSource { StepCap = "step_cap", Deadline = "deadline", RepeatedCall = "repeated_call" });
 
 /// The wake event a conditional trigger raises.
 pub const TRIGGER_EVENT: &str = "extension.trigger";
@@ -568,10 +568,6 @@ pub fn fire_due_with_outbox(db: &Connection, recipient: Option<&str>, now: Ts) -
     Ok(fired)
 }
 
-pub fn fire_due(db: &Connection, now: Ts) -> Result<usize> {
-    fire_due_with_outbox(db, None, now)
-}
-
 pub fn log_gap(
     db: &Connection,
     source: GapSource,
@@ -608,7 +604,6 @@ pub fn log_turn_gap(
         GapSource::StepCap => "hit the step cap before finishing",
         GapSource::Deadline => "ran past the turn deadline",
         GapSource::RepeatedCall => "kept repeating the same call",
-        GapSource::Agent => "logged by the agent",
     };
     log_gap(db, source, asked, &format!("{calls} tool calls (turn log run {run_id})"), why, Some(run_id), now)
 }
@@ -736,7 +731,7 @@ mod tests {
         };
         let ext = save(&db, "chalk", spec1.clone(), Author::Agent, t0).unwrap();
         let id = ext.id();
-        assert_eq!(fire_due(&db, at("2026-12-11T09:05:00+01:00")).unwrap(), 1);
+        assert_eq!(fire_due_with_outbox(&db, None, at("2026-12-11T09:05:00+01:00")).unwrap(), 1);
         assert!(!Extension::get(&db, id).unwrap().unwrap().enabled, "one-off disables after firing");
 
         // Saving a new future one-off re-enables an agent-disabled trigger; rolling back restores v1.

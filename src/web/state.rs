@@ -226,7 +226,7 @@ fn active_workout(db: &Connection, tz: &TimeZone, now: Ts) -> Result<Value> {
     let last = coach::app_last(db, &w.id)?;
     Ok(
         json!({"id": w.id, "template": w.template_snapshot.get("name").cloned().unwrap_or(json!("Workout")), "eta": eta, "active": active,
-        "rest_until": data["rest_job"].get("due_at"), "last_set": last["text"], "last": last, "exercises": exercises,
+        "rest_until": data["rest_job"].get("due_at"), "last": last, "exercises": exercises,
         "live": coach::app_live(db, &w.id, now)?}),
     )
 }
@@ -674,7 +674,6 @@ pub fn snapshot(db: &Connection, now: Ts) -> Result<Vec<u8>> {
         },
         "runtime": {
             "enabled": settings.as_ref().is_some_and(|s| s.enabled),
-            "crowd_polling_enabled": settings.as_ref().is_some_and(|s| s.crowd_polling_enabled),
         },
         "range": week_range(today)?,
         "days": days(db, &tz, today)?, "next": next, "workout": workout,

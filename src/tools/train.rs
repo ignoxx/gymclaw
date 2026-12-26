@@ -25,18 +25,13 @@ pub fn tools() -> Vec<ToolDef> {
         def::<SetEdit>(),
         def::<TemplateTool>(),
         def::<Body>(),
-        def::<TemplateGet>(),
-        def::<TemplateImport>(),
         def::<TemplateEditExercise>(),
-        def::<TemplateAddExercise>(),
-        def::<TemplateRemoveExercise>(),
         def::<CatalogSearch>(),
         def::<OnboardingStatus>(),
         def::<OnboardingAnswer>(),
         def::<PlanSet>(),
         def::<OnboardingFinish>(),
         def::<BodyLog>(),
-        def::<BodyDelete>(),
     ]
 }
 

@@ -28,16 +28,6 @@ pub fn session_blocked(db: &Connection, session: &PlannedSession) -> Result<bool
     Ok(!blocks(db, prep, home)?.is_empty())
 }
 
-pub fn list_blocks(db: &Connection, now: Ts) -> Result<Vec<Value>> {
-    Ok(AvailabilityBlock::select(db, "ORDER BY start_at, id", [])?
-        .into_iter()
-        .map(|row| {
-            json!({"id": row.id, "kind": row.kind, "status": row.status, "start": row.start_at, "end": row.end_at,
-            "in_effect": row.status == BlockStatus::Active && row.start_at <= now && now < row.end_at})
-        })
-        .collect())
-}
-
 /// This week, next week and every week with an upcoming open session.
 pub fn affected_weeks(db: &Connection, now: Ts) -> Result<BTreeSet<Date>> {
     let tz = get_profile(db)?.tz();

@@ -1,14 +1,14 @@
-//! Scheduled reminder trigger tools (`domain::extensions`) and capability gap logging.
+//! Scheduled reminder trigger tools (`domain::extensions`).
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::{Ctx, Listed, Tool, ToolDef, def};
-use crate::domain::extensions::{self as ext, Author, GapSource, Spec, When};
+use crate::domain::extensions::{self as ext, Author, Spec, When};
 use crate::error::Result;
 
 pub fn tools() -> Vec<ToolDef> {
-    vec![def::<ExtensionTool>(), def::<ExtensionEdit>(), def::<CapabilityGapLog>(), def::<CapabilityGapDelete>()]
+    vec![def::<ExtensionTool>(), def::<ExtensionEdit>()]
 }
 
 fn author(cx: &Ctx) -> Author {
@@ -90,40 +90,6 @@ impl Tool for ExtensionEdit {
             Some(e) => Ok(shown(&e)),
             None => crate::bail!("NOTHING_TO_CHANGE", "Pass enabled or restore_version"),
         }
-    }
-}
-
-#[derive(Deserialize, JsonSchema)]
-pub struct CapabilityGapLog {
-    pub asked: String,
-    pub tried: String,
-    pub why: String,
-}
-
-impl Tool for CapabilityGapLog {
-    const LISTED: Listed = Listed::Never;
-    const NAME: &'static str = "capability_gap";
-    const DESCRIPTION: &'static str = "Log a request no tool can handle for the developer.";
-
-    fn run(self, cx: &mut Ctx) -> Result<Value> {
-        let id = ext::log_gap(cx.db, GapSource::Agent, &self.asked, &self.tried, &self.why, None, cx.now)?;
-        Ok(json!({"id": id}))
-    }
-}
-
-#[derive(Deserialize, JsonSchema)]
-pub struct CapabilityGapDelete {
-    pub id: i64,
-}
-
-impl Tool for CapabilityGapDelete {
-    const LISTED: Listed = Listed::Never;
-    const NAME: &'static str = "capability_gap_delete";
-    const DESCRIPTION: &'static str = "Delete a resolved capability_gap entry.";
-
-    fn run(self, cx: &mut Ctx) -> Result<Value> {
-        let deleted = cx.db.execute("DELETE FROM capability_gap WHERE id = ?1", [self.id])?;
-        Ok(json!({"deleted": deleted == 1}))
     }
 }
 

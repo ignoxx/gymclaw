@@ -173,26 +173,6 @@ pub fn effort_of(db: &Connection, exercise: &WorkoutExercise, sets: &[Performanc
     Ok(effort(sets, exercise.rep_min, exercise.rep_max, exercise.target_weight, recent_best(&earlier)))
 }
 
-/// A lift's best, as `lift_best` reports it.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Best {
-    /// Estimated 1-rep max in kg.
-    E1rm(f64),
-    /// Most reps in a set of a bodyweight lift.
-    Reps(i64),
-}
-
-/// A lift's recent best (last `RECENT` outings) and all-time best before `until`.
-pub fn lift_best(db: &Connection, exercise_id: &str, until: Ts) -> Result<Option<(Best, Best)>> {
-    let history = outings(db, Some(exercise_id))?;
-    let before: Vec<&Outing> = history.iter().filter(|o| o.at < until).collect();
-    let bodyweight = before.last().is_some_and(|latest| latest.sets.iter().all(|s| s.weight == 0.0));
-    let best =
-        |score: f64| if bodyweight { Best::Reps(score as i64) } else { Best::E1rm((score * 10.0).round() / 10.0) };
-    let ever = before.iter().map(|o| score(&o.sets)).reduce(f64::max);
-    Ok(recent_best(&before).zip(ever).map(|(recent, ever)| (best(recent), best(ever))))
-}
-
 /// What the Sunday wake says about one lift trained in the reviewed week, when anything stands out:
 /// "Bench: est. 1-rep max 92→92→92→91, stalled; last 80 kg × 10/8/7 on 8–10, grinding". `history` is
 /// the lift's outings up to the end of that week, oldest first.
