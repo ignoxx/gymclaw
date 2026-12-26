@@ -1,8 +1,9 @@
+# syntax=docker/dockerfile:1
 # gymclaw: one Rust binary (bot, agent, scheduler, dashboard) on Debian slim.
 # Build from repo root: docker build -f deploy/Dockerfile .
 # cargo-chef: dependencies compile in their own layer keyed only on Cargo.toml/Cargo.lock, so with
 # CI's layer cache (.github/workflows/image.yml) a source-only change recompiles just this crate.
-FROM lukemathwalker/cargo-chef:latest-rust-1-bookworm AS chef
+FROM lukemathwalker/cargo-chef:0.1.79-rust-1.100.1-bookworm AS chef
 # libheif from bookworm-backports (1.19): bookworm's 1.15 rejects current iPhone HEICs.
 RUN echo "deb http://deb.debian.org/debian bookworm-backports main" > /etc/apt/sources.list.d/bookworm-backports.list \
     && apt-get update && apt-get install -y --no-install-recommends pkg-config clang lld \
@@ -18,7 +19,9 @@ RUN cargo chef prepare --recipe-path recipe.json
 
 FROM chef AS build
 COPY --from=plan /src/recipe.json recipe.json
-RUN cargo chef cook --release --locked --features heic --recipe-path recipe.json
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/usr/local/cargo/git \
+    cargo chef cook --release --locked --features heic --recipe-path recipe.json
 COPY Cargo.toml Cargo.lock ./
 COPY src ./src
 COPY web ./web
@@ -26,7 +29,9 @@ COPY web ./web
 ARG GYMCLAW_COMMIT=dev
 # Remove target/ in the same layer so BuildKit's mode=max cache doesn't re-upload it on every push
 # (the cooked dependency layer above stays cached).
-RUN cargo build --release --locked --features heic \
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/usr/local/cargo/git \
+    cargo build --release --locked --features heic \
     && cp target/release/gymclaw /usr/local/bin/gymclaw \
     && rm -rf target
 
