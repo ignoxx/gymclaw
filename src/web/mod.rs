@@ -29,10 +29,11 @@ use sha2::{Digest, Sha256};
 use crate::error::Result;
 use crate::time::Ts;
 
-const ASSETS: [(&str, &[u8], &str); 8] = [
+const ASSETS: [(&str, &[u8], &str); 9] = [
     ("/", include_bytes!("../../web/index.html"), "text/html"),
     ("/styles.css", include_bytes!("../../web/styles.css"), "text/css"),
     ("/app.js", include_bytes!("../../web/app.js"), "text/javascript"),
+    ("/extra.js", include_bytes!("../../web/extra.js"), "text/javascript"),
     ("/favicon.svg", include_bytes!("../../web/favicon.svg"), "image/svg+xml"),
     // Home screen icon: iOS ignores SVG icons and falls back to a letter without it.
     ("/apple-touch-icon.png", include_bytes!("../../web/apple-touch-icon.png"), "image/png"),
@@ -301,7 +302,43 @@ fn strip_block_comments(input: &str, open: &str, close: &str) -> String {
 }
 
 fn minify_css(input: &str) -> String {
-    strip_block_comments(input, "/*", "*/")
+    let stripped = strip_block_comments(input, "/*", "*/");
+    let mut out = String::with_capacity(stripped.len());
+    let mut prev_space = false;
+    let mut in_str: Option<char> = None;
+    for ch in stripped.chars() {
+        if let Some(q) = in_str {
+            out.push(ch);
+            if ch == q {
+                in_str = None;
+            }
+            continue;
+        }
+        if ch == '\'' || ch == '"' {
+            if prev_space {
+                out.push(' ');
+                prev_space = false;
+            }
+            in_str = Some(ch);
+            out.push(ch);
+            continue;
+        }
+        if ch.is_whitespace() {
+            prev_space = true;
+            continue;
+        }
+        if matches!(ch, '{' | '}' | ';') {
+            prev_space = false;
+            out.push(ch);
+            continue;
+        }
+        if prev_space && !out.ends_with(['{', '}', ';', ',']) {
+            out.push(' ');
+        }
+        prev_space = false;
+        out.push(ch);
+    }
+    out
 }
 
 fn minify_html(input: &str) -> String {
@@ -348,6 +385,11 @@ fn minify_js(input: &str) -> String {
 fn short_hash(bytes: &[u8]) -> String {
     let digest = Sha256::digest(bytes);
     hex::encode(&digest[..6])
+}
+
+fn csp_sha256(bytes: &[u8]) -> String {
+    use base64::Engine;
+    format!("'sha256-{}'", base64::engine::general_purpose::STANDARD.encode(Sha256::digest(bytes)))
 }
 
 fn weak_etag(tag: &str) -> String {
@@ -591,29 +633,33 @@ pub async fn handle_request(
         return error(StatusCode::UNAUTHORIZED);
     }
     type Build = fn(&crate::db::Connection, Ts) -> crate::error::Result<Vec<u8>>;
-    let build: Option<(&str, Build)> = match path {
-        "/api/state" => Some(("state", state::snapshot)),
-        "/api/today" => Some(("today", |db, now| Ok(serde_json::to_vec(&state::today_snapshot(db, now)?)?))),
-        "/api/live" => Some(("live", |db, now| Ok(serde_json::to_vec(&state::live_snapshot(db, now)?)?))),
+    let build: Option<(&'static str, Build, bool)> = match path {
+        "/api/state" => Some(("state", state::snapshot, true)),
+        "/api/today" => Some(("today", |db, now| Ok(serde_json::to_vec(&state::today_snapshot(db, now)?)?), true)),
+        "/api/live" => Some(("live", |db, now| Ok(serde_json::to_vec(&state::live_snapshot(db, now)?)?), false)),
         _ => None,
     };
-    if let Some((name, build)) = build {
+    if let Some((name, build, cacheable)) = build {
         let req_headers = headers.clone();
         let result = tokio::task::spawn_blocking(move || {
+            let now = Ts::now();
+            if cacheable {
+                return cached_snapshot(name, &db_path, now, build);
+            }
             let db = crate::db::open_readonly(&db_path)?;
-            let body = build(&db, Ts::now())?;
+            let body = build(&db, now)?;
             let tag = short_hash(etag_seed(&body));
-            Ok::<_, crate::error::Error>((body, tag))
+            Ok::<_, crate::error::Error>(Arc::new(CachedSnapshot { body, gzip: None, tag }))
         })
         .await;
         return match result {
-            Ok(Ok((body, tag))) => reply_cached(
+            Ok(Ok(snap)) => reply_cached(
                 &req_headers,
-                body,
-                None,
+                snap.body.clone(),
+                snap.gzip.as_deref(),
                 "application/json",
                 "private, no-cache, must-revalidate",
-                Some(tag.as_bytes()),
+                Some(snap.tag.as_bytes()),
             ),
             Ok(Err(e)) => {
                 tracing::warn!("dashboard {name}: {} {e}", e.code());
@@ -652,6 +698,59 @@ pub async fn handle_request(
     error(StatusCode::NOT_FOUND)
 }
 
+struct CachedSnapshot {
+    body: Vec<u8>,
+    gzip: Option<Vec<u8>>,
+    tag: String,
+}
+
+struct SnapshotSlot {
+    path: PathBuf,
+    probe: crate::db::Connection,
+    key: (i64, i64),
+    snap: Arc<CachedSnapshot>,
+}
+
+static SNAPSHOT_CACHE: LazyLock<std::sync::Mutex<HashMap<&'static str, SnapshotSlot>>> =
+    LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
+
+/// Cache serialized + pre-gzipped `/api/state` and `/api/today` snapshots until SQLite's
+/// `PRAGMA data_version` advances (any commit) or the wall-clock minute ticks over.
+fn cached_snapshot(
+    name: &'static str,
+    db_path: &Path,
+    now: Ts,
+    build: fn(&crate::db::Connection, Ts) -> crate::error::Result<Vec<u8>>,
+) -> crate::error::Result<Arc<CachedSnapshot>> {
+    let minute = now.0.as_second().div_euclid(60);
+    let slot = {
+        let mut map = SNAPSHOT_CACHE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        map.remove(name).filter(|s| s.path == db_path)
+    };
+    let probe = match slot {
+        Some(slot) => {
+            let version: i64 = slot.probe.query_row("PRAGMA data_version", [], |r| r.get(0))?;
+            if slot.key == (version, minute) {
+                let snap = slot.snap.clone();
+                SNAPSHOT_CACHE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(name, slot);
+                return Ok(snap);
+            }
+            slot.probe
+        }
+        None => crate::db::open_readonly(db_path)?,
+    };
+    let version: i64 = probe.query_row("PRAGMA data_version", [], |r| r.get(0))?;
+    let body = build(&probe, now)?;
+    let tag = short_hash(etag_seed(&body));
+    let gzip = (body.len() >= 256).then(|| gzip_bytes(&body, Compression::default())).flatten();
+    let snap = Arc::new(CachedSnapshot { body, gzip, tag });
+    SNAPSHOT_CACHE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(name, SnapshotSlot { path: db_path.to_path_buf(), probe, key: (version, minute), snap: snap.clone() });
+    Ok(snap)
+}
+
 fn host_allowed(hosts: &[String], headers: &HeaderMap) -> bool {
     let host = headers.get(header::HOST).and_then(|h| h.to_str().ok()).unwrap_or("");
     let cross_site = headers.get("sec-fetch-site").is_some_and(|v| v == "cross-site");
@@ -663,13 +762,14 @@ struct PreparedAsset {
     gzip: Option<Vec<u8>>,
     hash: String,
     mime: &'static str,
+    csp: Option<String>,
 }
 
 fn build_assets() -> HashMap<&'static str, PreparedAsset> {
     let mut raw: HashMap<&'static str, (Vec<u8>, &'static str)> =
         ASSETS.iter().map(|(route, embedded, mime)| (*route, (asset(route, embedded), *mime))).collect();
 
-    // Hash leaf assets first so CSS can version font URLs and HTML can version CSS/JS/icon URLs.
+    // Hash leaf assets first so CSS can version font URLs and HTML can inline CSS and version JS/icon URLs.
     // Skip minification in debug builds so DevTools line numbers match `web/` on disk.
     let minify = !cfg!(debug_assertions);
     let font_barlow_hash = short_hash(&raw["/fonts/BarlowCondensed-SemiBold.woff2"].0);
@@ -686,26 +786,47 @@ fn build_assets() -> HashMap<&'static str, PreparedAsset> {
             .replace("/fonts/DM-Sans.woff2", &format!("/fonts/DM-Sans.woff2?v={font_dm_hash}"));
         *css_bytes = versioned.into_bytes();
     }
-    if minify
-        && let Some((js_bytes, _)) = raw.get_mut("/app.js")
-        && let Ok(js) = String::from_utf8(js_bytes.clone())
-    {
-        *js_bytes = minify_js(&js).into_bytes();
+    if minify {
+        for route in ["/app.js", "/extra.js"] {
+            if let Some((js_bytes, _)) = raw.get_mut(route)
+                && let Ok(js) = String::from_utf8(js_bytes.clone())
+            {
+                *js_bytes = minify_js(&js).into_bytes();
+            }
+        }
     }
 
-    let css_hash = short_hash(&raw["/styles.css"].0);
-    let js_hash = short_hash(&raw["/app.js"].0);
+    let css_inline = String::from_utf8(raw["/styles.css"].0.clone()).unwrap_or_default();
+    let js_inline = String::from_utf8(raw["/app.js"].0.clone()).unwrap_or_default();
+    let extra_hash = short_hash(&raw["/extra.js"].0);
     let fav_hash = short_hash(&raw["/favicon.svg"].0);
     let icon_hash = short_hash(&raw["/apple-touch-icon.png"].0);
+    let mut html_csp: Option<String> = None;
     if let Some((html_bytes, _)) = raw.get_mut("/")
         && let Ok(html) = String::from_utf8(html_bytes.clone())
     {
         let base = if minify { minify_html(&html) } else { html };
+        let style_tag = format!("<style>{css_inline}</style>");
+        let app_tag = format!("<script>{js_inline}</script>");
         let versioned = base
-            .replace("href=\"/styles.css\"", &format!("href=\"/styles.css?v={css_hash}\""))
-            .replace("src=\"/app.js\"", &format!("src=\"/app.js?v={js_hash}\""))
+            .replace("<link rel=\"stylesheet\" href=\"/styles.css\">", &style_tag)
+            .replace("<script src=\"/app.js\" defer></script>", &app_tag)
+            .replace("data-extra=\"/extra.js\"", &format!("data-extra=\"/extra.js?v={extra_hash}\""))
             .replace("href=\"/favicon.svg\"", &format!("href=\"/favicon.svg?v={fav_hash}\""))
             .replace("href=\"/apple-touch-icon.png\"", &format!("href=\"/apple-touch-icon.png?v={icon_hash}\""));
+        let style_hash = csp_sha256(css_inline.as_bytes());
+        let app_hash = csp_sha256(js_inline.as_bytes());
+        let boot_hash = versioned
+            .split_once("<script id=\"boot-script\">")
+            .and_then(|(_, rest)| rest.split_once("</script>"))
+            .map(|(inner, _)| csp_sha256(inner.as_bytes()));
+        let script_src = match boot_hash {
+            Some(h) => format!("'self' {h} {app_hash} https://telegram.org"),
+            None => format!("'self' {app_hash} https://telegram.org"),
+        };
+        html_csp = Some(format!(
+            "default-src 'self'; style-src 'self' {style_hash}; script-src {script_src}; connect-src 'self'; img-src 'self' data:; font-src 'self'; frame-ancestors https://web.telegram.org"
+        ));
         *html_bytes = versioned.into_bytes();
     }
 
@@ -714,20 +835,47 @@ fn build_assets() -> HashMap<&'static str, PreparedAsset> {
         .map(|(route, (body, mime))| {
             let hash = short_hash(&body);
             let gzip = (is_compressible(mime) && body.len() >= 256).then(|| gzip_bytes(&body, level)).flatten();
-            (route, PreparedAsset { body, gzip, hash, mime })
+            let csp = if route == "/" { html_csp.clone() } else { None };
+            (route, PreparedAsset { body, gzip, hash, mime, csp })
         })
         .collect()
 }
 
+type CachedSvg = Arc<(Vec<u8>, Option<Vec<u8>>)>;
+
 static RELEASE_ASSETS: LazyLock<HashMap<&'static str, PreparedAsset>> = LazyLock::new(build_assets);
+static SVG_CACHE: LazyLock<std::sync::Mutex<HashMap<String, CachedSvg>>> =
+    LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
+
+fn cached_svg(slug: &str) -> Option<CachedSvg> {
+    if let Ok(cache) = SVG_CACHE.lock()
+        && let Some(hit) = cache.get(slug)
+    {
+        return Some(hit.clone());
+    }
+    let bytes = std::fs::read(crate::domain::illustrations::svg_path(slug)?).ok()?;
+    let gz = (bytes.len() >= 256).then(|| gzip_bytes(&bytes, Compression::default())).flatten();
+    let entry = Arc::new((bytes, gz));
+    if let Ok(mut cache) = SVG_CACHE.lock() {
+        cache.insert(slug.to_string(), entry.clone());
+    }
+    Some(entry)
+}
 
 fn public_response(path: &str, query: Option<&str>, req_headers: &HeaderMap) -> Option<Response> {
     if let Some(slug) = path.strip_prefix("/illustrations/").and_then(|p| p.strip_suffix(".svg")) {
-        return Some(match crate::domain::illustrations::svg_path(slug).map(std::fs::read) {
-            Some(Ok(bytes)) => {
+        return Some(match cached_svg(slug) {
+            Some(svg) => {
                 // Without a cache, every dashboard redraw (each 10 s poll that changed the state) downloaded
                 // every picture again. A redrawn picture shows within a day.
-                reply_cached(req_headers, bytes, None, "image/svg+xml", "private, max-age=86400", None)
+                reply_cached(
+                    req_headers,
+                    svg.0.clone(),
+                    svg.1.as_deref(),
+                    "image/svg+xml",
+                    "private, max-age=86400",
+                    None,
+                )
             }
             _ => error(StatusCode::NOT_FOUND),
         });
@@ -738,7 +886,11 @@ fn public_response(path: &str, query: Option<&str>, req_headers: &HeaderMap) -> 
         } else {
             "no-cache, must-revalidate"
         };
-        reply_cached(req_headers, a.body.clone(), a.gzip.as_deref(), a.mime, cc, None)
+        let mut res = reply_cached(req_headers, a.body.clone(), a.gzip.as_deref(), a.mime, cc, None);
+        if let Some(csp) = &a.csp {
+            res.headers_mut().insert(header::CONTENT_SECURITY_POLICY, HeaderValue::from_str(csp).expect("csp"));
+        }
+        res
     };
     if cfg!(debug_assertions) {
         if path == "/sw.js" {
@@ -793,7 +945,18 @@ pub async fn dashboard(
 ) -> Result<()> {
     let port = addr.port();
     let hosts = vec![format!("127.0.0.1:{port}"), format!("localhost:{port}"), allowed_host];
-    let app = router(db_path, data_dir, hosts, auth);
+    let app = router(db_path.clone(), data_dir, hosts, auth);
+    // Warm release assets, illustration catalog, and initial Today snapshot off the accept loop so
+    // the very first cold Mini App open after a deploy hits warm caches immediately.
+    tokio::task::spawn_blocking(move || {
+        if !cfg!(debug_assertions) {
+            let _ = &*RELEASE_ASSETS;
+        }
+        let _ = crate::domain::illustrations::catalog();
+        let _ = cached_snapshot("today", &db_path, Ts::now(), |db, now| {
+            Ok(serde_json::to_vec(&state::today_snapshot(db, now)?)?)
+        });
+    });
     let listener = tokio::net::TcpListener::bind(addr).await?;
     tracing::info!("gymclaw dashboard: http://{addr}");
     axum::serve(listener, app).await?;
@@ -838,7 +1001,7 @@ mod tests {
     }
 
     async fn body_str(res: Response) -> String {
-        String::from_utf8(axum::body::to_bytes(res.into_body(), 65536).await.unwrap().to_vec()).unwrap()
+        String::from_utf8(axum::body::to_bytes(res.into_body(), 512 * 1024).await.unwrap().to_vec()).unwrap()
     }
 
     fn sign_init_data(bot_token: &str, user_id: i64, auth_date: i64) -> String {
@@ -1090,18 +1253,32 @@ mod tests {
             StatusCode::NOT_MODIFIED
         );
 
-        let html = body_str(req(&app, Method::GET, "/", "gym.example", &[], "").await).await;
-        let start = html.find("/styles.css?v=").expect("versioned stylesheet");
-        let css =
-            req(&app, Method::GET, &html[start..start + html[start..].find('"').unwrap()], "gym.example", &[], "")
+        let index_res = req(&app, Method::GET, "/", "gym.example", &[], "").await;
+        let csp = index_res.headers()[header::CONTENT_SECURITY_POLICY].to_str().unwrap().to_string();
+        assert!(csp.contains("style-src 'self' 'sha256-"), "inline style CSP hash: {csp}");
+        assert!(csp.contains("script-src 'self' 'sha256-"), "inline boot script CSP hash: {csp}");
+        assert!(!csp.contains("unsafe-inline"), "no unsafe-inline in CSP: {csp}");
+        let html = body_str(index_res).await;
+        assert!(html.contains("<style>") && !html.contains("href=\"/styles.css\""), "CSS should be inlined");
+        assert!(html.contains("<script>") && !html.contains("src=\"/app.js\""), "app.js should be inlined");
+        assert!(html.contains("telegram-web-app.js?59\" async"), "Telegram SDK should be async");
+        let start = html.find("/fonts/DM-Sans.woff2?v=").expect("versioned font");
+        let font =
+            req(&app, Method::GET, &html[start..start + html[start..].find('\'').unwrap()], "gym.example", &[], "")
                 .await;
-        assert_eq!(css.status(), StatusCode::OK);
-        assert_eq!(css.headers()[header::CACHE_CONTROL], "public, max-age=31536000, immutable");
+        assert_eq!(font.status(), StatusCode::OK);
+        assert_eq!(font.headers()[header::CACHE_CONTROL], "public, max-age=31536000, immutable");
 
         let today = req(&app, Method::GET, "/api/today", "gym.example", &[], "").await;
         let today_etag = today.headers()[header::ETAG].to_str().unwrap().to_string();
         let body: serde_json::Value = serde_json::from_str(&body_str(today).await).unwrap();
-        assert!(body.get("days").is_some() && body.get("crowd").is_some() && body.get("previews").is_some());
+        assert!(
+            body.get("days").is_some()
+                && body.get("crowd").is_some()
+                && body["crowd"].get("typical").is_some()
+                && body.get("previews").is_some()
+                && body.get("start_templates").is_some()
+        );
         assert!(body.get("history").is_none() && body.get("insights").is_none());
         assert_eq!(
             req(&app, Method::GET, "/api/today", "gym.example", &[("if-none-match", &today_etag)], "").await.status(),

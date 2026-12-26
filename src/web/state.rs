@@ -95,6 +95,8 @@ fn next_session(db: &Connection, tz: &TimeZone, now: Ts, unit: WeightUnit) -> Re
         return Ok(Value::Null);
     };
     let template = get_template(db, row.workout_template_id.as_deref().unwrap_or_default())?;
+    let progression: HashMap<String, f64> =
+        ExerciseProgression::select(db, "", [])?.into_iter().map(|p| (p.exercise_id, p.next_weight)).collect();
     let sets = row.workout_plan_json.get("sets").cloned().unwrap_or(json!({}));
     let forecast = row.workout_plan_json.get("crowd_forecast").filter(|f| f.is_object()).cloned().unwrap_or(json!({}));
     let mut exercises = vec![];
@@ -105,10 +107,11 @@ fn next_session(db: &Connection, tz: &TimeZone, now: Ts, unit: WeightUnit) -> Re
         } else {
             format!("{}–{}", spec.rep_min, spec.rep_max)
         };
+        let next_w = progression.get(&spec.id).copied().unwrap_or(spec.target_weight);
         exercises.push(json!({"id": spec.id, "name": spec.name, "svg_url": svg(&spec.name, spec.guide_id.as_deref()), "sets": sets.get(&spec.id).cloned().unwrap_or(json!(spec.working_sets)),
             "reps": reps, "time": spec.set_seconds().map(workout::format_time),
             // The target with this session's weight (progression included), worded like the plan list.
-            "target": target(spec, ExerciseProgression::get(db, &spec.id)?.map_or(spec.target_weight, |p| p.next_weight), unit),
+            "target": target(spec, next_w, unit),
             "last": last.map(|l| spec.kind().in_unit(unit).set(l.weight, l.reps, l.seconds, l.meters))}));
     }
     // Start shows from the session's "get ready" reminder on (the reminders' own Start button follows),
@@ -688,6 +691,50 @@ pub fn snapshot(db: &Connection, now: Ts) -> Result<Vec<u8>> {
     Ok(serde_json::to_vec(&body)?)
 }
 
+/// Lightweight `{id, name}` list of the owner's workout templates for the Today quick-start picker.
+fn start_templates(db: &Connection) -> Result<Vec<Value>> {
+    let mut templates = WorkoutTemplate::select(db, "ORDER BY id", [])?;
+    if templates.iter().any(|t| t.definition_json.get("source").and_then(Value::as_str) != Some("demo_fixture")) {
+        templates.retain(|t| t.definition_json.get("source").and_then(Value::as_str) != Some("demo_fixture"));
+    }
+    Ok(templates
+        .into_iter()
+        .map(|row| {
+            let name = row.definition_json.get("name").and_then(Value::as_str).unwrap_or(&row.id);
+            json!({"id": row.id, "name": name})
+        })
+        .collect())
+}
+
+/// Typical hourly check-ins for today's weekday (last 13 weeks), matching `typicalDay` in `web/app.js`,
+/// so `/api/today` can draw the typical curve and later-today forecast on the first paint.
+fn crowd_typical_today(db: &Connection, tz: &TimeZone, now: Ts) -> Result<Vec<Value>> {
+    let day = local_minutes(now, tz).div_euclid(1440) * 1440;
+    let rows = CrowdObservation::select(
+        db,
+        "WHERE source = 'GYM_API' AND observed_at <= ?1 AND observed_at >= ?2 ORDER BY observed_at",
+        [now, now - SignedDuration::from_hours(24 * 92)],
+    )?;
+    let mut hours: BTreeMap<i64, BTreeMap<i64, Vec<f64>>> = BTreeMap::new();
+    for r in rows {
+        let m = local_minutes(r.observed_at, tz);
+        let back = day - m.div_euclid(1440) * 1440;
+        if back <= 0 || back > 91 * 1440 || back % (7 * 1440) != 0 {
+            continue;
+        }
+        let hour = (m.rem_euclid(1440)) / 60;
+        hours.entry(hour).or_default().entry(back).or_default().push(r.raw_value);
+    }
+    let avg = |vals: &[f64]| vals.iter().sum::<f64>() / vals.len() as f64;
+    Ok(hours
+        .into_iter()
+        .map(|(hour, dates)| {
+            let day_means: Vec<f64> = dates.values().map(|v| avg(v)).collect();
+            json!([day + hour * 60 + 30, round(avg(&day_means), 1)])
+        })
+        .collect())
+}
+
 /// Fast initial snapshot for cold loads on the Today tab: skips 400-day crowd history, full workout
 /// history, insights, memory and extensions so the first paint arrives in ~2–3 KB gzipped.
 pub fn today_snapshot(db: &Connection, now: Ts) -> Result<Value> {
@@ -696,9 +743,10 @@ pub fn today_snapshot(db: &Connection, now: Ts) -> Result<Value> {
     let today = now.local(&tz).date();
     let settings = RuntimeSettings::get(db, 1)?;
     let polling = settings.as_ref().is_some_and(|s| s.enabled && s.crowd_polling_enabled);
-    let mut crowd = crowd_state(db, &tz, now, polling, 7)?;
-    crowd["series"] = crowd_series(db, &tz, now, 7)?;
-    crowd["sessions"] = json!(crowd_sessions_window(db, &tz, now, 7, 7)?);
+    let mut crowd = crowd_state(db, &tz, now, polling, 2)?;
+    crowd["series"] = crowd_series(db, &tz, now, 2)?;
+    crowd["typical"] = json!(crowd_typical_today(db, &tz, now)?);
+    crowd["sessions"] = json!(crowd_sessions_window(db, &tz, now, 2, 7)?);
     let next = next_session(db, &tz, now, profile.weight_unit)?;
     let workout = active_workout(db, &tz, now)?;
     let previews = collect_previews(&[&next, &workout]);
@@ -707,6 +755,7 @@ pub fn today_snapshot(db: &Connection, now: Ts) -> Result<Value> {
         "setup_done": crate::domain::onboarding::finished(db)?,
         "range": week_range(today)?,
         "days": days(db, &tz, today)?, "next": next, "workout": workout,
+        "start_templates": start_templates(db)?,
         "crowd": crowd, "previews": previews,
         "activity": recent_activity(db, &tz)?,
     }))
