@@ -3,9 +3,7 @@
    Registered by app.js; served only by release builds, so debug builds keep reading web/ from disk.
    Data (/api/*), the calendar feed and the CSV export are never cached here: app.js keeps the last
    state in localStorage and polls for fresh data itself. */
-const CACHE = 'gymclaw-shell-v2';
-// The Mini App SDK (index.html). Cached like our own files so a reopen doesn't wait on telegram.org.
-const SDK_ORIGIN = 'https://telegram.org';
+const CACHE = 'gymclaw-shell-v3';
 
 self.addEventListener('install', () => self.skipWaiting());
 self.addEventListener('activate', event => event.waitUntil((async () => {
@@ -48,9 +46,8 @@ async function respond(event, key) {
   const url = new URL(event.request.url);
   const immutable = url.origin === location.origin && url.searchParams.has('v');
   if (cached && immutable) return cached;
-  const network = fetch(event.request, { cache: 'no-cache' }).then(async response => {
-    // Opaque: the cross-origin SDK, loaded without CORS; its status isn't readable but it's a script.
-    if (response.ok || response.type === 'opaque') await store(cache, key, response.clone());
+  const network = fetch(event.request).then(async response => {
+    if (response.ok) await store(cache, key, response.clone());
     return response;
   });
   if (!cached) return network;
@@ -62,7 +59,7 @@ self.addEventListener('fetch', event => {
   const request = event.request;
   if (request.method !== 'GET') return;
   const url = new URL(request.url);
-  if (url.origin === SDK_ORIGIN && url.pathname.startsWith('/js/')) return event.respondWith(respond(event, request));
+  // Never intercept cross-origin scripts (e.g. telegram.org SDK): WKWebView fails opaque SW fetches.
   if (url.origin !== location.origin) return;
   // Every open of the app is `/` (Telegram's launch data rides in the #hash; `?swap=` is read by app.js).
   if (request.mode === 'navigate') {

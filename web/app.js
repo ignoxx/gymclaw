@@ -15,15 +15,31 @@ const dataClass = (kind, value) => `${kind}-${String(value || '').toLowerCase().
    `tg` is the Mini App API when Telegram opened the page, else null (a browser, or telegram.org didn't
    load), and every Telegram call is skipped. Features are gated on the client's Bot API version. */
 const tgWebApp = window.Telegram?.WebApp || null;
-let tgInitData = tgWebApp?.initData || '';
-try {
-  // Keep initData across Telegram Desktop reloads (where the WebView can drop hash params on reload).
-  if (tgInitData) sessionStorage.setItem('gymclaw_init_data', tgInitData);
-  else tgInitData = sessionStorage.getItem('gymclaw_init_data') || '';
-} catch { /* private mode */ }
+function readInitData() {
+  const fromSdk = window.Telegram?.WebApp?.initData || '';
+  if (fromSdk) {
+    try { sessionStorage.setItem('gymclaw_init_data', fromSdk); } catch { /* private mode */ }
+    return fromSdk;
+  }
+  try {
+    const fromHash = new URLSearchParams(location.hash.replace(/^#/, '')).get('tgWebAppData') || '';
+    if (fromHash) {
+      sessionStorage.setItem('gymclaw_init_data', fromHash);
+      return fromHash;
+    }
+    return sessionStorage.getItem('gymclaw_init_data') || '';
+  } catch {
+    return '';
+  }
+}
+let tgInitData = readInitData();
 const tg = tgInitData && tgWebApp ? tgWebApp : null;
 const tgHas = version => Boolean(tg?.isVersionAtLeast(version));
-const apiHeaders = (extra = {}) => (tgInitData ? { ...extra, 'X-Telegram-Init-Data': tgInitData } : extra);
+const apiHeaders = (extra = {}) => {
+  const data = readInitData();
+  if (data) tgInitData = data;
+  return data ? { ...extra, 'X-Telegram-Init-Data': data } : extra;
+};
 const haptic = {
   // A light tick when a choice changes: tabs, toggles, scrubbing a chart.
   select: () => tgHas('6.1') && tg.HapticFeedback.selectionChanged(),
