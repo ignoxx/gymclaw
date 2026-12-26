@@ -188,14 +188,8 @@ mod tests {
 
     fn call(db: &crate::db::Connection, tool: &str, args: Value) -> Result<Value> {
         let dir = std::env::temp_dir();
-        let mut cx = Ctx {
-            db,
-            now: Ts::parse("2026-10-11T17:00:00+00:00", None).unwrap(),
-            request_id: "r".into(),
-            data_dir: &dir,
-            recipient: Some("99".into()),
-            effects: vec![],
-        };
+        let mut cx = Ctx::test(db, Ts::parse("2026-10-11T17:00:00+00:00", None).unwrap(), "r", &dir);
+        cx.recipient = Some("99".into());
         crate::tools::call(&mut cx, tool, args)
     }
 

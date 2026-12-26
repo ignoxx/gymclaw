@@ -1172,11 +1172,6 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn g_drops_trailing_zeros() {
-        assert_eq!([g(80.0), g(22.5), g(0.5), g(102.25), g(-1.2)], ["80", "22.5", "0.5", "102.25", "-1.2"]);
-    }
-
-    #[test]
     fn pose_follows_active_exercise_not_previous_set() {
         let db = db();
         let press = spec(

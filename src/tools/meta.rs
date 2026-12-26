@@ -483,11 +483,26 @@ mod tests {
         let dir = std::env::temp_dir();
         let mut cx = Ctx::test(&db, Ts::now(), "r", &dir);
         let query = |cx: &mut Ctx, sql: &str| SqlQuery { sql: sql.into() }.run(cx);
-        assert!(query(&mut cx, "DELETE FROM agent_note RETURNING id").is_err());
-        assert!(query(&mut cx, "PRAGMA query_only=OFF").is_err());
-        assert!(query(&mut cx, "ATTACH DATABASE ':memory:' AS other").is_err());
+        for stmt in [
+            "DELETE FROM agent_note RETURNING id",
+            "INSERT INTO agent_note (kind, text, created_at, updated_at) VALUES ('owner','hi','2026-01-01T00:00:00','2026-01-01T00:00:00')",
+            "UPDATE user_profile SET timezone = 'UTC'",
+            "DELETE FROM user_profile",
+            "DROP TABLE user_profile",
+            "PRAGMA query_only=OFF",
+            "ATTACH DATABASE ':memory:' AS other",
+        ] {
+            let err = query(&mut cx, stmt).unwrap_err();
+            assert!(
+                matches!(err.code(), "NOT_READ_ONLY" | "INVALID_SQL"),
+                "sql_query must reject `{stmt}`, got {}",
+                err.code()
+            );
+        }
+        let notes: i64 = db.query_row("SELECT count(*) FROM agent_note", [], |r| r.get(0)).unwrap();
+        assert_eq!(notes, 0, "sql_query write attempt must not mutate DB");
         assert!(query(&mut cx, "SELECT * FROM calendar_credential").is_err());
-        assert!(query(&mut cx, "SELECT * FROM calendar_write").is_err());
+        assert!(query(&mut cx, "SELECT * FROM personal_calendar_state").is_err());
         let result =
             query(&mut cx, "WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM n WHERE x<201) SELECT x FROM n")
                 .unwrap();
@@ -588,14 +603,7 @@ mod tests {
         crate::domain::profile::get_profile(&db).unwrap();
         let token = "secret-ics-token-value";
         db.execute("UPDATE user_profile SET ics_token = ?1 WHERE id = 1", [token]).unwrap();
-        let mut cx = Ctx {
-            db: &db,
-            now: crate::time::Ts::now(),
-            request_id: "r1".into(),
-            data_dir: path.parent().unwrap(),
-            recipient: None,
-            effects: vec![],
-        };
+        let mut cx = Ctx::test(&db, crate::time::Ts::now(), "r1", path.parent().unwrap());
         let direct = SqlQuery { sql: "SELECT ics_token FROM user_profile".into() }.run(&mut cx).unwrap();
         assert_eq!(direct["rows"], json!([[null]]));
         let star = SqlQuery { sql: "SELECT * FROM user_profile".into() }.run(&mut cx).unwrap();

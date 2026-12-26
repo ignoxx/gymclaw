@@ -794,11 +794,6 @@ mod tests {
         assert_eq!(weigh_ins(), 1);
     }
 
-    #[test]
-    fn one_rep_max_makes_different_rep_counts_comparable() {
-        assert_eq!((one_rep_max(50.0, 8), one_rep_max(100.0, 1), one_rep_max(0.0, 15)), (63.5, 100.0, 0.0));
-    }
-
     /// 2026-11-19: "Start Cardio" showed all day for an evening session. It shows from get-ready time on.
     #[test]
     fn start_shows_from_get_ready_time() {

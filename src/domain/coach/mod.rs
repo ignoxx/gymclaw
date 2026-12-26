@@ -1072,14 +1072,7 @@ mod tests {
         exercise_card(db, &active_workout(db).unwrap().unwrap().id, now).unwrap()
     }
     fn agent(db: &Connection, now: Ts, tool: &str, args: Value) -> Result<Value> {
-        let mut cx = crate::tools::Ctx {
-            db,
-            now,
-            request_id: format!("{tool}-{}", now.0.as_second()),
-            data_dir: Path::new("/tmp"),
-            recipient: None,
-            effects: vec![],
-        };
+        let mut cx = crate::tools::Ctx::test(db, now, &format!("{tool}-{}", now.0.as_second()), Path::new("/tmp"));
         crate::tools::call(&mut cx, tool, args)
     }
 
@@ -1260,14 +1253,7 @@ mod tests {
         .insert(&db)
         .unwrap();
         let second_curl = logs(&db, &exercises(&db, &id).unwrap()[2].id, None).unwrap()[1].id.clone();
-        let mut cx = crate::tools::Ctx {
-            db: &db,
-            now: at(500),
-            request_id: "post-fix".into(),
-            data_dir: Path::new("/tmp"),
-            recipient: None,
-            effects: vec![],
-        };
+        let mut cx = crate::tools::Ctx::test(&db, at(500), "post-fix", Path::new("/tmp"));
         crate::tools::call(&mut cx, "set_edit", json!({"set_id": second_curl, "weight": 65.0, "reps": 10})).unwrap();
         assert_eq!(ExerciseProgression::get(&db, "curl").unwrap().unwrap().next_weight, 70.0);
         let [crate::tools::Effect::Coach(CoachView { edits, .. })] = &cx.effects[..] else {

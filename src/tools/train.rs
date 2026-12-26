@@ -716,12 +716,12 @@ mod tests {
         std::fs::copy(&fixture, &outside).unwrap();
 
         let now = crate::time::Ts::parse("2026-10-13T10:00:00Z", None).unwrap();
-        let mut cx = Ctx { db: &db, now, request_id: "r1".into(), data_dir, recipient: None, effects: vec![] };
+        let mut cx = Ctx::test(&db, now, "r1", data_dir);
         let err =
             BodyLog { entries: vec![WeighIn { kg: 80.0, at: None, photo: Some(outside) }] }.run(&mut cx).unwrap_err();
         assert_eq!(err.code(), "MEDIA_FILE");
 
-        let mut cx = Ctx { db: &db, now, request_id: "r2".into(), data_dir, recipient: None, effects: vec![] };
+        let mut cx = Ctx::test(&db, now, "r2", data_dir);
         let ok = BodyLog { entries: vec![WeighIn { kg: 80.0, at: None, photo: Some(inside) }] }.run(&mut cx).unwrap();
         assert_eq!(ok["data"]["logged"].as_array().unwrap().len(), 1);
     }
@@ -745,18 +745,18 @@ mod tests {
                 }]
             }),
         };
-        let mut cx = Ctx { db: &db, now, request_id: "r1".into(), data_dir, recipient: None, effects: vec![] };
+        let mut cx = Ctx::test(&db, now, "r1", data_dir);
         let err = make("Brustpresse", None).run(&mut cx).unwrap_err();
         assert_eq!(err.code(), "EXERCISE_PICTURE_REQUIRED");
 
         // With the matched English catalog guide_id, the German display name saves cleanly with its picture.
-        let mut cx = Ctx { db: &db, now, request_id: "r2".into(), data_dir, recipient: None, effects: vec![] };
+        let mut cx = Ctx::test(&db, now, "r2", data_dir);
         let ok = make("Brustpresse", Some("machine-chest-press")).run(&mut cx).unwrap();
         assert_eq!(ok["exercises"][0]["name"], "Brustpresse");
         assert_eq!(ok["exercises"][0]["guide_id"], "machine-chest-press");
 
         // Exact English catalog names still auto-match without passing guide_id.
-        let mut cx = Ctx { db: &db, now, request_id: "r3".into(), data_dir, recipient: None, effects: vec![] };
+        let mut cx = Ctx::test(&db, now, "r3", data_dir);
         let auto = make("Leg Press", None).run(&mut cx).unwrap();
         assert_eq!(auto["exercises"][0]["guide_id"], "leg-press");
     }
@@ -786,8 +786,7 @@ mod tests {
         coach::log_text(&db, "6x30", None, crate::db::models::WeightUnit::Kg, now.mins(3), "s2").unwrap();
 
         // After finishing, edit set 1 by exercise name + 1-based set number (no sql_query needed).
-        let mut cx =
-            Ctx { db: &db, now: now.mins(4), request_id: "fix1".into(), data_dir, recipient: None, effects: vec![] };
+        let mut cx = Ctx::test(&db, now.mins(4), "fix1", data_dir);
         let edit = SetEdit {
             set_id: None,
             which: Some("Dumbbell curl".into()),
@@ -806,8 +805,7 @@ mod tests {
         assert_eq!(out["data"]["after"]["reps"], 6);
 
         // Out-of-range set number fails cleanly with SET_NOT_FOUND.
-        let mut cx =
-            Ctx { db: &db, now: now.mins(5), request_id: "fix2".into(), data_dir, recipient: None, effects: vec![] };
+        let mut cx = Ctx::test(&db, now.mins(5), "fix2", data_dir);
         let bad = SetEdit {
             set_id: None,
             which: Some("Dumbbell curl".into()),

@@ -90,6 +90,7 @@ mod tests {
             assert_eq!(result.progressed, progressed, "{performance:?}");
             assert_eq!(result.next_weight, if progressed { 82.5 } else { 80.0 });
         }
+        assert_eq!(run(0.2, 10, 1, 0.1, &[(0.2, 10)]).next_weight, 0.3);
     }
 
     #[test]
@@ -103,11 +104,6 @@ mod tests {
         // Progress only once every set is at the new weight and at rep max.
         assert_eq!(run(50.0, 12, 2, 2.5, &[(50.0, 12), (55.0, 12)]).next_weight, 55.0);
         assert_eq!(run(55.0, 12, 2, 2.5, &[(55.0, 12), (55.0, 12)]).next_weight, 57.5);
-    }
-
-    #[test]
-    fn decimal_increment() {
-        assert_eq!(run(0.2, 10, 1, 0.1, &[(0.2, 10)]).next_weight, 0.3);
     }
 
     #[test]
