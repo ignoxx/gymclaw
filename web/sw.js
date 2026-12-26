@@ -3,7 +3,7 @@
    Registered by app.js; served only by release builds, so debug builds keep reading web/ from disk.
    Data (/api/*), the calendar feed and the CSV export are never cached here: app.js keeps the last
    state in localStorage and polls for fresh data itself. */
-const CACHE = 'gymclaw-shell-v3';
+const CACHE = 'gymclaw-shell-v4';
 
 self.addEventListener('install', () => self.skipWaiting());
 self.addEventListener('activate', event => event.waitUntil((async () => {
@@ -23,19 +23,20 @@ async function store(cache, key, response) {
   await cache.put(key, response);
 }
 
-/* Network-first for HTML navigations so opening or reloading always picks up new deploys immediately,
-   falling back to the cached shell only when offline (e.g. basement gym). */
+/* Stale-while-revalidate for HTML navigations: reopen paints immediately from cache with zero
+   network wait, while fetching the latest shell in the background so deploys apply on the next open. */
 async function navigate(event) {
   const cache = await caches.open(CACHE);
-  try {
-    const response = await fetch(event.request, { cache: 'no-cache' });
+  const cached = await cache.match('/');
+  const network = fetch(event.request, { cache: 'no-cache' }).then(async response => {
     if (response.ok) await store(cache, '/', response.clone());
     return response;
-  } catch {
-    const cached = await cache.match('/');
-    if (cached) return cached;
-    throw new Error('Offline and no cached shell');
+  });
+  if (cached) {
+    event.waitUntil(network.catch(() => {}));
+    return cached;
   }
+  return network;
 }
 
 /* Answer from the cache when it can; always refetch in the background unless the file is versioned
