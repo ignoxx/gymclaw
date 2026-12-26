@@ -183,7 +183,7 @@ pub fn verified_telegram_user_id(init_data: &str, bot_token: &str, now: Ts, max_
 }
 
 /// Verify Telegram Mini App `initData` against `auth.bot_token` and `auth.owner_id`.
-pub fn verify_telegram_init_data(init_data: &str, auth: &WebAuth, now: Ts, max_age_secs: i64) -> bool {
+fn verify_telegram_init_data(init_data: &str, auth: &WebAuth, now: Ts, max_age_secs: i64) -> bool {
     verified_telegram_user_id(init_data, &auth.bot_token, now, max_age_secs) == Some(auth.owner_id)
 }
 
@@ -930,7 +930,7 @@ fn asset(route: &str, embedded: &[u8]) -> Vec<u8> {
 
 /// Build the dashboard axum `Router` without binding a TCP listener.
 /// Requests whose `Host` header isn't in `hosts` are rejected.
-pub fn router(db_path: PathBuf, data_dir: PathBuf, hosts: Vec<String>, auth: Option<WebAuth>) -> Router {
+fn router(db_path: PathBuf, data_dir: PathBuf, hosts: Vec<String>, auth: Option<WebAuth>) -> Router {
     Router::new().fallback(handle).with_state(Arc::new(App { db_path, data_dir, hosts, auth }))
 }
 

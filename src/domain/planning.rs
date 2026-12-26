@@ -128,7 +128,7 @@ pub fn recovery_ok(start: Ts, end: Ts, other: &Interval, profile: &Profile) -> b
     days(first, other_last) >= required || days(other_first, last) >= required
 }
 
-pub fn generate_candidates(profile: &Profile, week_start: Date, inputs: &Inputs, now: Ts) -> Result<Vec<Candidate>> {
+fn generate_candidates(profile: &Profile, week_start: Date, inputs: &Inputs, now: Ts) -> Result<Vec<Candidate>> {
     require_monday(week_start)?;
     let tz = profile.tz();
     let mut durations = vec![profile.preferred_workout_minutes, profile.minimum_workout_minutes];

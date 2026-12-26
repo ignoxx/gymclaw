@@ -17,19 +17,13 @@ pub fn tools() -> Vec<ToolDef> {
         def::<NoteAdd>(),
         def::<NoteEdit>(),
         def::<NoteDelete>(),
-        def::<NoteBatch>(),
     ]
 }
 
-/// Tables holding OAuth tokens and the private feed URL stay outside model access and turn-log changesets.
-pub const SECRET_TABLES: [&str; 2] = ["calendar_credential", "personal_calendar_state"];
-/// Columns on otherwise readable tables that `sql_query` returns as NULL and the schema leaves out: the
-/// feed secret, and Google-era columns nothing maintains any more.
-const SECRET_COLUMNS: [(&str, &str); 3] = [
-    ("user_profile", "ics_token"),
-    ("planned_session", "calendar_event_id"),
-    ("runtime_settings", "calendar_writes_enabled"),
-];
+/// Tables holding the private feed URL stay outside model access and turn-log changesets.
+pub const SECRET_TABLES: [&str; 1] = ["personal_calendar_state"];
+/// Columns on otherwise readable tables that `sql_query` returns as NULL and the schema leaves out.
+const SECRET_COLUMNS: [(&str, &str); 1] = [("user_profile", "ics_token")];
 const MAX_ROWS: usize = 200;
 
 /// Read-only pragmas the model may use to inspect the schema.
@@ -55,7 +49,7 @@ fn cell(value: rusqlite::types::ValueRef<'_>) -> Value {
 }
 
 #[derive(Deserialize, JsonSchema)]
-pub struct SqlQuery {
+struct SqlQuery {
     pub sql: String,
 }
 
@@ -157,7 +151,7 @@ fn schema_hint(db: &Connection, sql: &str) -> Result<String> {
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub struct ChatSearch {
+struct ChatSearch {
     /// Keywords or phrase to search in past owner/coach messages (case-insensitive; space-separated words all match).
     pub query: String,
     /// Optional lookback in days (e.g. 30). Omit to search all history.
@@ -224,7 +218,7 @@ fn parse_expires(raw: Option<&str>) -> Result<Option<String>> {
 }
 
 #[derive(Deserialize, JsonSchema)]
-pub struct NoteAdd {
+struct NoteAdd {
     /// `owner`: lasting preferences, constraints or dated exceptions. `learned`: corrections or multi-week behavioral patterns.
     pub kind: NoteKind,
     /// One concise line.
@@ -257,7 +251,7 @@ has a character budget, shown with the notes; when it's full, use `note` action 
 }
 
 #[derive(Deserialize, JsonSchema)]
-pub struct NoteEdit {
+struct NoteEdit {
     pub id: i64,
     pub text: String,
     /// Optional local expiry date `YYYY-MM-DD` (pass `""` to clear expiry; omit to keep current expiry).
@@ -286,7 +280,7 @@ impl Tool for NoteEdit {
 }
 
 #[derive(Deserialize, JsonSchema)]
-pub struct NoteDelete {
+struct NoteDelete {
     pub id: i64,
 }
 
@@ -304,7 +298,7 @@ impl Tool for NoteDelete {
 /// One operation inside an atomic `note` batch.
 #[derive(Deserialize, JsonSchema)]
 #[serde(tag = "op", rename_all = "lowercase", deny_unknown_fields)]
-pub enum NoteOp {
+enum NoteOp {
     Add {
         kind: NoteKind,
         text: String,
@@ -324,7 +318,7 @@ pub enum NoteOp {
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub struct NoteBatch {
+struct NoteBatch {
     /// Atomic list of add/edit/delete operations; the char budget is checked once against the final state.
     pub operations: Vec<NoteOp>,
 }
@@ -418,11 +412,6 @@ pub fn active_notes(db: &Connection, now: crate::time::Ts) -> Result<Vec<AgentNo
     AgentNote::select(db, "WHERE expires_at IS NULL OR expires_at >= ?1 ORDER BY kind, id", [&today])
 }
 
-/// Delete notes whose `expires_at` is strictly before today's local date. Returns count removed.
-pub fn prune_expired(db: &Connection, now: crate::time::Ts) -> Result<usize> {
-    crate::domain::weekly::prune_expired_notes(db, now)
-}
-
 /// Characters each kind of note may use in total. Memory goes into every prompt, so it stays small and
 /// the agent has to choose: a new note past the budget fails until older ones are condensed.
 pub fn budget(kind: NoteKind) -> usize {
@@ -472,7 +461,7 @@ fn label(kind: NoteKind) -> &'static str {
 }
 
 super::action_tool!(
-    pub enum Note,
+    enum Note,
     "note",
     "Add, edit, delete or atomically batch-update remembered notes included in every prompt (kind owner or learned; ids are shown with the notes). Use `expires_at` (YYYY-MM-DD) for temporary exceptions so they auto-expire, and `batch` to condense and add in one call.",
     { Add(NoteAdd), Edit(NoteEdit), Delete(NoteDelete), Batch(NoteBatch) }
@@ -489,11 +478,25 @@ mod tests {
         let dir = std::env::temp_dir();
         let mut cx = Ctx::test(&db, Ts::now(), "r", &dir);
         let query = |cx: &mut Ctx, sql: &str| SqlQuery { sql: sql.into() }.run(cx);
-        assert!(query(&mut cx, "DELETE FROM agent_note RETURNING id").is_err());
-        assert!(query(&mut cx, "PRAGMA query_only=OFF").is_err());
-        assert!(query(&mut cx, "ATTACH DATABASE ':memory:' AS other").is_err());
-        assert!(query(&mut cx, "SELECT * FROM calendar_credential").is_err());
-        assert!(query(&mut cx, "SELECT * FROM calendar_write").is_err());
+        for stmt in [
+            "DELETE FROM agent_note RETURNING id",
+            "INSERT INTO agent_note (kind, text, created_at, updated_at) VALUES ('owner','hi','2026-01-01T00:00:00','2026-01-01T00:00:00')",
+            "UPDATE user_profile SET timezone = 'UTC'",
+            "DELETE FROM user_profile",
+            "DROP TABLE user_profile",
+            "PRAGMA query_only=OFF",
+            "ATTACH DATABASE ':memory:' AS other",
+        ] {
+            let err = query(&mut cx, stmt).unwrap_err();
+            assert!(
+                matches!(err.code(), "NOT_READ_ONLY" | "INVALID_SQL"),
+                "sql_query must reject `{stmt}`, got {}",
+                err.code()
+            );
+        }
+        let notes: i64 = db.query_row("SELECT count(*) FROM agent_note", [], |r| r.get(0)).unwrap();
+        assert_eq!(notes, 0, "sql_query write attempt must not mutate DB");
+        assert!(query(&mut cx, "SELECT * FROM personal_calendar_state").is_err());
         let result =
             query(&mut cx, "WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM n WHERE x<201) SELECT x FROM n")
                 .unwrap();
@@ -508,7 +511,7 @@ mod tests {
             "{guessed}"
         );
         let missing = query(&mut cx, "SELECT * FROM sessions").unwrap_err().to_string();
-        assert!(missing.contains("set_log(") && !missing.contains("calendar_credential"), "{missing}");
+        assert!(missing.contains("set_log(") && !missing.contains("personal_calendar_state"), "{missing}");
     }
 
     #[test]
@@ -546,7 +549,7 @@ mod tests {
             .unwrap();
         let active = active_notes(&db, now).unwrap();
         assert!(!active.iter().any(|n| n.text == "Holiday week"));
-        assert_eq!(prune_expired(&db, now).unwrap(), 1);
+        assert_eq!(crate::domain::weekly::prune_expired_notes(&db, now).unwrap(), 1);
     }
 
     #[test]
@@ -594,14 +597,7 @@ mod tests {
         crate::domain::profile::get_profile(&db).unwrap();
         let token = "secret-ics-token-value";
         db.execute("UPDATE user_profile SET ics_token = ?1 WHERE id = 1", [token]).unwrap();
-        let mut cx = Ctx {
-            db: &db,
-            now: crate::time::Ts::now(),
-            request_id: "r1".into(),
-            data_dir: path.parent().unwrap(),
-            recipient: None,
-            effects: vec![],
-        };
+        let mut cx = Ctx::test(&db, crate::time::Ts::now(), "r1", path.parent().unwrap());
         let direct = SqlQuery { sql: "SELECT ics_token FROM user_profile".into() }.run(&mut cx).unwrap();
         assert_eq!(direct["rows"], json!([[null]]));
         let star = SqlQuery { sql: "SELECT * FROM user_profile".into() }.run(&mut cx).unwrap();

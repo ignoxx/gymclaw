@@ -281,7 +281,7 @@ pub fn similar(guide_id: &str, exclude: &HashSet<String>, prefer: &HashSet<Strin
 
 /// Broader muscles related to `muscle`, closest first, for tiered swap browsing when the exact
 /// primary muscle's machines are occupied.
-pub fn related_muscles(muscle: &str) -> &'static [&'static str] {
+fn related_muscles(muscle: &str) -> &'static [&'static str] {
     match muscle {
         "Chest" => &["Shoulders", "Triceps"],
         "Shoulders" => &["Rear Delts", "Chest", "Triceps", "Upper Back"],
@@ -347,44 +347,6 @@ pub fn related(guide_id: &str, exclude: &HashSet<String>, prefer: &HashSet<Strin
     }
     options.sort_by(|a, b| a.0.cmp(&b.0));
     options.into_iter().take(limit).map(|(_, e)| e).collect()
-}
-
-/// Equipment an entry needs. The catalog files pull-ups, chin-ups and hanging raises under
-/// Bodyweight; they need a bar.
-pub fn needs(item: &Item) -> &str {
-    let name = words(&item.name);
-    if item.equipment == "Bodyweight" && ["pull", "chin", "hanging"].iter().any(|w| name.contains(*w)) {
-        "Pull-up Bar"
-    } else {
-        &item.equipment
-    }
-}
-
-/// Same-muscle replacements for `guide_id` that `fits` allows (a hotel gym's equipment), best first:
-/// shared movement words, then the same kind of exercise (weights for weights), then `prefer` (owner
-/// history). Timed stays timed; no stretches; never the same artwork or an `exclude`d entry.
-pub fn fitting(
-    guide_id: &str,
-    fits: impl Fn(&Item) -> bool,
-    exclude: &HashSet<String>,
-    prefer: &HashSet<String>,
-    limit: usize,
-) -> Vec<Entry> {
-    let Some(original) = catalog().get(guide_id) else { return vec![] };
-    let base: HashSet<String> =
-        words(&original.name).into_iter().filter(|w| !EQUIPMENT_WORDS.contains(&w.as_str())).collect();
-    let picture = artwork(guide_id);
-    let mut options: Vec<&Item> = catalog()
-        .values()
-        .filter(|i| i.primary_muscle == original.primary_muscle && !i.is_stretch && fits(i))
-        .filter(|i| timed(Some(&i.slug)) == timed(Some(guide_id)))
-        .filter(|i| !exclude.contains(&i.slug) && artwork(&i.slug) != picture)
-        .collect();
-    options.sort_by_cached_key(|i| {
-        let shared = base.intersection(&words(&i.name)).count() as isize;
-        (-shared, i.exercise_type != original.exercise_type, !prefer.contains(&i.slug), i.name.clone())
-    });
-    options.into_iter().take(limit).map(entry).collect()
 }
 
 /// An exercise with no picture of its own, for `gymclaw illustrations missing`.
@@ -590,23 +552,6 @@ mod tests {
             missing.iter().map(|m| (m.exercise_id.as_str(), m.in_plan, m.logged_sets)).collect();
         assert_eq!(rows, [("hip-thrust-machine", true, 0), ("old-press", false, 1)]);
         assert_eq!(missing[0].stand_in.as_deref(), Some("smith-machine-hip-thrust"));
-    }
-
-    #[test]
-    fn fitting_swaps_keep_the_muscle_within_the_equipment() {
-        let dumbbells = |i: &Item| ["Dumbbell", "Bodyweight"].contains(&needs(i));
-        let options = fitting("bench-press", dumbbells, &HashSet::new(), &HashSet::new(), 3);
-        assert_eq!(options[0].guide_id, "dumbbell-bench-press");
-        assert!(
-            options
-                .iter()
-                .all(|o| o.primary_muscle == "Chest" && ["Dumbbell", "Bodyweight"].contains(&o.equipment.as_str()))
-        );
-        // A pull-up needs a bar even though the catalog calls it bodyweight.
-        let bodyweight = |i: &Item| needs(i) == "Bodyweight";
-        assert!(
-            !slugs(&fitting("lat-pulldown", bodyweight, &HashSet::new(), &HashSet::new(), 10)).contains(&"pull-up")
-        );
     }
 
     #[test]

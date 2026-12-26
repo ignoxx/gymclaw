@@ -20,13 +20,7 @@ pub fn db() -> Connection {
 /// The runtime row as `runtime_resume` leaves it without extra grants (owner 42). Change fields with
 /// `RuntimeSettings { enabled: false, ..authority() }.insert(&db)`.
 pub fn authority() -> RuntimeSettings {
-    RuntimeSettings {
-        id: 1,
-        recipient: "42".into(),
-        enabled: true,
-        calendar_writes_enabled: false,
-        crowd_polling_enabled: false,
-    }
+    RuntimeSettings { id: 1, recipient: "42".into(), enabled: true, crowd_polling_enabled: false }
 }
 
 /// A fresh DB with the one-exercise "short" template the planning tests schedule.

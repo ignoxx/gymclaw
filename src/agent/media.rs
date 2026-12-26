@@ -14,7 +14,7 @@ use crate::providers::photo;
 use crate::telegram::Media;
 
 /// Image kind from magic bytes.
-pub fn sniff(bytes: &[u8]) -> Option<&'static str> {
+fn sniff(bytes: &[u8]) -> Option<&'static str> {
     match bytes {
         [0xFF, 0xD8, 0xFF, ..] => Some("image/jpeg"),
         [0x89, b'P', b'N', b'G', ..] => Some("image/png"),

@@ -43,6 +43,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migrations/017_session_reminders.sql"),
     include_str!("migrations/018_memory_v2.sql"),
     include_str!("migrations/019_drop_unused_tables.sql"),
+    include_str!("migrations/020_drop_google_calendar.sql"),
 ];
 
 /// Schema `PRAGMA user_version` this binary expects after `migrate()`.
@@ -339,6 +340,51 @@ mod tests {
         assert_eq!((rower.set_seconds(), bike.set_seconds(), bike.working_sets), (None, Some(1500), 1));
         let enforced: bool = db.query_row("PRAGMA foreign_keys", [], |r| r.get(0)).unwrap();
         assert!(enforced, "foreign keys are back on after migrating");
+    }
+
+    /// 020 drops `calendar_credential`, `planned_session.calendar_event_id`, and
+    /// `runtime_settings.calendar_writes_enabled` without losing existing sessions, FKs, or settings.
+    #[test]
+    fn drop_google_calendar_migration_preserves_sessions_and_settings() {
+        let mut db = Connection::open_in_memory().unwrap();
+        db.execute_batch("PRAGMA foreign_keys=OFF").unwrap();
+        db.execute_batch(BASELINE).unwrap();
+        db.execute("INSERT INTO alembic_version (version_num) VALUES (?1)", [BASELINE_MARKER]).unwrap();
+        for sql in &MIGRATIONS[..19] {
+            db.execute_batch(sql).unwrap();
+        }
+        db.execute_batch(
+            r#"PRAGMA user_version = 19;
+            INSERT INTO calendar_credential (id, credentials_json) VALUES (1, '{"token":"legacy"}');
+            INSERT INTO runtime_settings (id, recipient, enabled, calendar_writes_enabled, crowd_polling_enabled)
+                VALUES (1, '42', 1, 1, 1);
+            INSERT INTO planned_session (
+                id, week_id, workout_template_id, status, planned_start_at, planned_end_at,
+                prep_start_at, leave_home_at, calendar_event_id, user_locked, source_revision,
+                created_at, updated_at, workout_plan_json, follows_session_id
+            ) VALUES (
+                's1', '2026-12-14', 'push', 'COMMITTED', '2026-12-15 12:00:00', '2026-12-15 13:00:00',
+                '2026-12-15 11:30:00', '2026-12-15 11:45:00', 'gcal-evt-1', 1, 2,
+                '2026-12-14 08:00:00', '2026-12-14 08:00:00', '{"note":"keep"}', NULL
+            );
+            INSERT INTO notification_job (id, kind, planned_session_id, due_at, status, payload_json)
+                VALUES ('j1', 'GET_READY', 's1', '2026-12-15 11:30:00', 'PENDING', '{}');
+            PRAGMA foreign_keys=ON;"#,
+        )
+        .unwrap();
+        migrate(&mut db).unwrap();
+        let cred_exists: i64 = db
+            .query_row("SELECT count(*) FROM sqlite_master WHERE name = 'calendar_credential'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(cred_exists, 0);
+        let session = models::PlannedSession::get(&db, "s1").unwrap().expect("planned_session preserved");
+        assert_eq!(session.week_id, "2026-12-14");
+        assert!(session.user_locked);
+        assert_eq!(session.workout_plan_json.0["note"], "keep");
+        let settings = models::RuntimeSettings::get(&db, 1).unwrap().expect("runtime_settings preserved");
+        assert_eq!((settings.recipient.as_str(), settings.enabled, settings.crowd_polling_enabled), ("42", true, true));
+        let broken_fks: i64 = db.query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |r| r.get(0)).unwrap();
+        assert_eq!(broken_fks, 0);
     }
 
     /// Every schema object, as `schema.sql` lists them.

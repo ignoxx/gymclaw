@@ -93,7 +93,7 @@ fn daily_mean<'a>(rows: impl Iterator<Item = &'a CrowdObservation>, now: Ts, zon
 }
 
 /// Score for a reported count from the owner's labels → (score, confidence, method).
-pub fn calibrated_count(count: f64, pairs: &[(f64, f64)]) -> (Option<f64>, f64, &'static str) {
+fn calibrated_count(count: f64, pairs: &[(f64, f64)]) -> (Option<f64>, f64, &'static str) {
     if pairs.is_empty() {
         return (None, 0.0, "uncalibrated_reported_count");
     }

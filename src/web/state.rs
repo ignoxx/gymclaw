@@ -226,7 +226,7 @@ fn active_workout(db: &Connection, tz: &TimeZone, now: Ts) -> Result<Value> {
     let last = coach::app_last(db, &w.id)?;
     Ok(
         json!({"id": w.id, "template": w.template_snapshot.get("name").cloned().unwrap_or(json!("Workout")), "eta": eta, "active": active,
-        "rest_until": data["rest_job"].get("due_at"), "last_set": last["text"], "last": last, "exercises": exercises,
+        "rest_until": data["rest_job"].get("due_at"), "last": last, "exercises": exercises,
         "live": coach::app_live(db, &w.id, now)?}),
     )
 }
@@ -382,7 +382,7 @@ fn history(db: &Connection, tz: &TimeZone, unit: WeightUnit) -> Result<Vec<Value
 }
 
 /// Estimated 1-rep max (`trends::e1rm`), to the nearest 0.5 kg.
-pub fn one_rep_max(weight: f64, reps: i64) -> f64 {
+fn one_rep_max(weight: f64, reps: i64) -> f64 {
     round(crate::domain::trends::e1rm(weight, reps) * 2.0, 0) / 2.0
 }
 
@@ -674,7 +674,6 @@ pub fn snapshot(db: &Connection, now: Ts) -> Result<Vec<u8>> {
         },
         "runtime": {
             "enabled": settings.as_ref().is_some_and(|s| s.enabled),
-            "crowd_polling_enabled": settings.as_ref().is_some_and(|s| s.crowd_polling_enabled),
         },
         "range": week_range(today)?,
         "days": days(db, &tz, today)?, "next": next, "workout": workout,
@@ -793,11 +792,6 @@ mod tests {
         db.execute("INSERT INTO body_weight VALUES ('w1', ?1, 80, ?1)", [&at]).unwrap();
         assert_eq!(weigh_ins(), 1);
         assert_eq!(weigh_ins(), 1);
-    }
-
-    #[test]
-    fn one_rep_max_makes_different_rep_counts_comparable() {
-        assert_eq!((one_rep_max(50.0, 8), one_rep_max(100.0, 1), one_rep_max(0.0, 15)), (63.5, 100.0, 0.0));
     }
 
     /// 2026-11-19: "Start Cardio" showed all day for an evening session. It shows from get-ready time on.

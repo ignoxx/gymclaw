@@ -8,7 +8,7 @@ use super::{ChatModel, ModelReply, Usage};
 use crate::error::{Error, Result};
 
 /// Cap output tokens so runaway reasoning loops fail fast instead of burning 13k+ tokens.
-pub const MAX_TOKENS: u32 = 4096;
+const MAX_TOKENS: u32 = 4096;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
 
 pub struct OpenRouter {

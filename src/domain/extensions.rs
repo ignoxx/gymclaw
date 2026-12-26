@@ -18,9 +18,9 @@ use crate::error::Result;
 use crate::time::Ts;
 use crate::{sql_enum, table};
 
-sql_enum!(ExtensionKind { Trigger = "trigger" });
+const TRIGGER_KIND: &str = "trigger";
 sql_enum!(Author { Agent = "agent", Owner = "owner" });
-sql_enum!(GapSource { Agent = "agent", StepCap = "step_cap", Deadline = "deadline", RepeatedCall = "repeated_call" });
+sql_enum!(GapSource { StepCap = "step_cap", Deadline = "deadline", RepeatedCall = "repeated_call" });
 
 /// The wake event a conditional trigger raises.
 pub const TRIGGER_EVENT: &str = "extension.trigger";
@@ -29,29 +29,26 @@ const GRACE: SignedDuration = SignedDuration::from_hours(1);
 /// Direct reminders wait through a live workout (up to 4h) so long sessions never drop a reminder.
 const DIRECT_GRACE: SignedDuration = SignedDuration::from_hours(4);
 /// Trigger fires per local day across all triggers: a runaway trigger can't flood the owner.
-pub const DAILY_FIRES: i64 = 8;
+const DAILY_FIRES: i64 = 8;
 /// Enabled triggers at once.
 pub const LIMIT: usize = 20;
 
-/// Stored JSON spec of a trigger (tagged with `kind: "trigger"` for schema/DB compatibility).
+/// Stored JSON spec of a trigger. Ignores legacy `"kind": "trigger"` tags when reading existing rows.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum Spec {
-    Trigger {
-        when: When,
-        /// What to check and when to message (required unless `message` is set).
-        #[serde(default)]
-        instruction: String,
-        /// Fixed text sent directly via the outbox with 0 LLM tokens (preferred for plain reminders).
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        message: Option<String>,
-        /// For direct `message` triggers: stay silent on days with a planned or finished workout.
-        #[serde(default, skip_serializing_if = "is_false")]
-        skip_on_workout_day: bool,
-        /// Fire even while a workout is running. Default false (waits until the workout finishes).
-        #[serde(default, skip_serializing_if = "is_false")]
-        mid_workout: bool,
-    },
+pub struct Spec {
+    pub when: When,
+    /// What to check and when to message (required unless `message` is set).
+    #[serde(default)]
+    pub instruction: String,
+    /// Fixed text sent directly via the outbox with 0 LLM tokens (preferred for plain reminders).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    /// For direct `message` triggers: stay silent on days with a planned or finished workout.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub skip_on_workout_day: bool,
+    /// Fire even while a workout is running. Default false (waits until the workout finishes).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub mid_workout: bool,
 }
 
 fn is_false(b: &bool) -> bool {
@@ -93,7 +90,7 @@ pub enum Repeat {
 
 /// A validated `When`.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Slot {
+enum Slot {
     Daily(Time),
     Weekly(Weekday, Time),
     Once(DateTime),
@@ -125,7 +122,7 @@ impl When {
     }
 
     /// Refuses a schedule that is missing its time or day.
-    pub fn slot(&self) -> Result<Slot> {
+    fn slot(&self) -> Result<Slot> {
         let at = || match &self.at {
             Some(at) => clock(at),
             None => crate::bail!("INVALID_EXTENSION", "A {:?} trigger needs `at` (local HH:MM)", self.on),
@@ -184,22 +181,17 @@ impl Day {
 }
 
 impl Spec {
-    pub fn kind(&self) -> ExtensionKind {
-        ExtensionKind::Trigger
-    }
-
     /// One line for the prompt and the dashboard.
     pub fn summary(&self) -> String {
-        let Spec::Trigger { when, instruction, message, skip_on_workout_day, mid_workout } = self;
         let mut tags = String::new();
-        if *skip_on_workout_day {
+        if self.skip_on_workout_day {
             tags.push_str(" (rest days)");
         }
-        if *mid_workout {
+        if self.mid_workout {
             tags.push_str(" (mid-workout)");
         }
-        let text = message.as_deref().filter(|m| !m.trim().is_empty()).unwrap_or(instruction);
-        format!("{}{tags}: {}", when.phrase(), short(text, 120))
+        let text = self.message.as_deref().filter(|m| !m.trim().is_empty()).unwrap_or(&self.instruction);
+        format!("{}{tags}: {}", self.when.phrase(), short(text, 120))
     }
 
     fn check(&self) -> Result<()> {
@@ -210,12 +202,11 @@ impl Spec {
             }
             Ok(())
         };
-        let Spec::Trigger { when, instruction, message, .. } = self;
-        match message.as_deref().map(str::trim).filter(|m| !m.is_empty()) {
+        match self.message.as_deref().map(str::trim).filter(|m| !m.is_empty()) {
             Some(msg) => line(msg, 500, "message")?,
-            None => line(instruction, 500, "instruction")?,
+            None => line(&self.instruction, 500, "instruction")?,
         }
-        when.slot().map(drop)
+        self.when.slot().map(drop)
     }
 }
 
@@ -232,7 +223,7 @@ fn short(text: &str, max: usize) -> String {
 
 table!(Extension = "extension" {
     id: Option<i64>,
-    kind: ExtensionKind,
+    kind: String,
     name: String,
     spec_json: Json<Spec>,
     enabled: bool,
@@ -276,27 +267,20 @@ pub fn save(db: &Connection, name: &str, spec: Spec, author: Author, now: Ts) ->
         crate::bail!("INVALID_EXTENSION", "Name must be 1–40 characters");
     }
     spec.check()?;
-    let is_once = {
-        let Spec::Trigger { when, .. } = &spec;
-        match when.slot()? {
-            Slot::Once(at) => {
-                let tz = crate::domain::profile::get_profile(db)?.tz();
-                if Ts(at.to_zoned(tz)?.timestamp()) <= now {
-                    crate::bail!("INVALID_EXTENSION", "{at} has passed (owner-local); pick a later date or time");
-                }
-                true
+    let is_once = match spec.when.slot()? {
+        Slot::Once(at) => {
+            let tz = crate::domain::profile::get_profile(db)?.tz();
+            if Ts(at.to_zoned(tz)?.timestamp()) <= now {
+                crate::bail!("INVALID_EXTENSION", "{at} has passed (owner-local); pick a later date or time");
             }
-            Slot::Event { workout: Some(id), .. } if WorkoutTemplate::get(db, id.as_str())?.is_none() => {
-                crate::bail!(
-                    "INVALID_EXTENSION",
-                    "No workout template {id:?}; pass a template id or leave `workout` out"
-                )
-            }
-            _ => false,
+            true
         }
+        Slot::Event { workout: Some(id), .. } if WorkoutTemplate::get(db, id.as_str())?.is_none() => {
+            crate::bail!("INVALID_EXTENSION", "No workout template {id:?}; pass a template id or leave `workout` out")
+        }
+        _ => false,
     };
-    let kind = spec.kind();
-    let mut ext = match Extension::first(db, "WHERE kind = ?1 AND name = ?2", (kind, name))? {
+    let mut ext = match Extension::first(db, "WHERE kind = ?1 AND name = ?2", (TRIGGER_KIND, name))? {
         Some(ext) if *ext.spec_json == spec => return Ok(ext),
         Some(mut ext) => {
             ext.spec_json = Json(spec);
@@ -322,7 +306,7 @@ pub fn save(db: &Connection, name: &str, spec: Spec, author: Author, now: Ts) ->
             check_room(db)?;
             let ext = Extension {
                 id: None,
-                kind,
+                kind: TRIGGER_KIND.into(),
                 name: name.into(),
                 spec_json: Json(spec),
                 enabled: true,
@@ -447,7 +431,7 @@ pub fn fire_due_with_outbox(db: &Connection, recipient: Option<&str>, now: Ts) -
     )?;
     let mut fired = 0;
     for trigger in Extension::select(db, "WHERE enabled AND kind = 'trigger' ORDER BY id", [])? {
-        let Spec::Trigger { when, instruction, message, skip_on_workout_day, mid_workout } = &*trigger.spec_json;
+        let Spec { when, instruction, message, skip_on_workout_day, mid_workout } = &*trigger.spec_json;
         let direct = message.as_deref().map(str::trim).filter(|m| !m.is_empty());
         let grace = if direct.is_some() { DIRECT_GRACE } else { GRACE };
         let since = trigger.updated_at.max(now - grace);
@@ -568,11 +552,7 @@ pub fn fire_due_with_outbox(db: &Connection, recipient: Option<&str>, now: Ts) -
     Ok(fired)
 }
 
-pub fn fire_due(db: &Connection, now: Ts) -> Result<usize> {
-    fire_due_with_outbox(db, None, now)
-}
-
-pub fn log_gap(
+fn log_gap(
     db: &Connection,
     source: GapSource,
     asked: &str,
@@ -608,7 +588,6 @@ pub fn log_turn_gap(
         GapSource::StepCap => "hit the step cap before finishing",
         GapSource::Deadline => "ran past the turn deadline",
         GapSource::RepeatedCall => "kept repeating the same call",
-        GapSource::Agent => "logged by the agent",
     };
     log_gap(db, source, asked, &format!("{calls} tool calls (turn log run {run_id})"), why, Some(run_id), now)
 }
@@ -621,9 +600,8 @@ pub fn overview(db: &Connection) -> Result<String> {
     }
     let mut lines = vec!["**Triggers**".to_string()];
     for e in &all {
-        let Spec::Trigger { when, .. } = &*e.spec_json;
         let on = if e.enabled { "✅" } else { "⏸" };
-        lines.push(format!("{on} {} {} · {}", e.id(), e.name.replace(['-', '_'], " "), when.phrase()));
+        lines.push(format!("{on} {} {} · {}", e.id(), e.name.replace(['-', '_'], " "), e.spec_json.when.phrase()));
     }
     lines.push(String::new());
     let id = all[0].id();
@@ -657,7 +635,7 @@ mod tests {
     #[test]
     fn direct_reminder_delivers_zero_llm_skips_workout_days_and_survives_long_workout() {
         let db = crate::db::test::with_short_template();
-        let spec = Spec::Trigger {
+        let spec = Spec {
             when: When {
                 on: Repeat::Daily,
                 at: Some("14:00".into()),
@@ -682,7 +660,7 @@ mod tests {
 
         // Day 2: workout is live from 13:30 to 15:30 (2h > 1h GRACE) -> direct reminder waits, then
         // skips because today had a workout! Also test non-skipping direct reminder survives 2h workout.
-        let weigh = Spec::Trigger {
+        let weigh = Spec {
             when: When {
                 on: Repeat::Daily,
                 at: Some("14:00".into()),
@@ -720,7 +698,7 @@ mod tests {
     fn once_trigger_auto_disables_and_version_rollback_restores_prior_spec() {
         let db = crate::db::test::db();
         let t0 = at("2026-12-10T08:00:00+01:00");
-        let spec1 = Spec::Trigger {
+        let spec1 = Spec {
             when: When {
                 on: Repeat::Once,
                 at: Some("09:00".into()),
@@ -736,11 +714,11 @@ mod tests {
         };
         let ext = save(&db, "chalk", spec1.clone(), Author::Agent, t0).unwrap();
         let id = ext.id();
-        assert_eq!(fire_due(&db, at("2026-12-11T09:05:00+01:00")).unwrap(), 1);
+        assert_eq!(fire_due_with_outbox(&db, None, at("2026-12-11T09:05:00+01:00")).unwrap(), 1);
         assert!(!Extension::get(&db, id).unwrap().unwrap().enabled, "one-off disables after firing");
 
         // Saving a new future one-off re-enables an agent-disabled trigger; rolling back restores v1.
-        let spec2 = Spec::Trigger {
+        let spec2 = Spec {
             when: When {
                 on: Repeat::Once,
                 at: Some("10:00".into()),
@@ -758,5 +736,32 @@ mod tests {
         assert!(updated.enabled);
         let rolled = restore(&db, id, 1, Author::Owner, at("2026-12-11T10:05:00+01:00")).unwrap();
         assert_eq!(*rolled.spec_json, spec1);
+    }
+
+    #[test]
+    fn legacy_tagged_spec_json_deserializes_and_round_trips() {
+        let db = crate::db::test::db();
+        let legacy = r#"{"kind":"trigger","when":{"on":"daily","at":"14:00"},"instruction":"","message":"Take creatine","skip_on_workout_day":true}"#;
+        let parsed: Spec = serde_json::from_str(legacy).expect("legacy tagged JSON must deserialize");
+        assert_eq!(parsed.when.on, Repeat::Daily);
+        assert_eq!(parsed.when.at.as_deref(), Some("14:00"));
+        assert_eq!(parsed.message.as_deref(), Some("Take creatine"));
+        assert!(parsed.skip_on_workout_day);
+        assert!(!parsed.mid_workout);
+
+        // Round-trip via flat JSON and via an existing DB row storing the legacy tagged JSON.
+        let flat = serde_json::to_string(&parsed).unwrap();
+        assert!(!flat.contains("\"kind\""), "flattened spec omits redundant kind tag: {flat}");
+        assert_eq!(serde_json::from_str::<Spec>(&flat).unwrap(), parsed);
+
+        db.execute(
+            "INSERT INTO extension (kind, name, spec_json, enabled, version, created_at, updated_at)
+             VALUES ('trigger', 'creatine', ?1, 1, 1, '2026-12-10 08:00:00', '2026-12-10 08:00:00')",
+            [legacy],
+        )
+        .unwrap();
+        let loaded = enabled(&db).unwrap();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(*loaded[0].spec_json, parsed);
     }
 }

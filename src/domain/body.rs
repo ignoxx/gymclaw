@@ -175,7 +175,7 @@ pub fn delete(db: &Connection, entry_id: &str, now: Ts, request_id: &str) -> Res
     })
 }
 
-pub fn entry_data(row: &BodyWeight, zone: &TimeZone) -> Value {
+fn entry_data(row: &BodyWeight, zone: &TimeZone) -> Value {
     json!({"id": row.id, "kg": row.kg, "measured_at": row.measured_at, "local_date": row.measured_at.local(zone).date().to_string()})
 }
 

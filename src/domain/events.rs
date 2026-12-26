@@ -115,6 +115,15 @@ pub fn ack(db: &Connection, event_id: &str, now: Ts) -> Result<Value> {
     Ok(json!({"id": event.id, "handled_at": event.handled_at}))
 }
 
+/// Mark any open `planning.no_show` alert for `session_id` handled (the owner started, skipped, or cancelled it).
+pub(crate) fn ack_no_show(db: &Connection, session_id: &str, now: Ts) -> Result<()> {
+    db.execute(
+        "UPDATE agent_event SET handled_at = ?1 WHERE type = 'planning.no_show' AND handled_at IS NULL AND payload_json ->> 'session_id' = ?2",
+        (now, session_id),
+    )?;
+    Ok(())
+}
+
 /// Whether the latest of a lost/restored event pair is `lost`. Owner alerts dedupe on this, not on
 /// `handled_at`: delivering the alert marks its event handled while the outage is still on.
 pub fn outage_open(db: &Connection, lost: &str, restored: &str) -> Result<bool> {

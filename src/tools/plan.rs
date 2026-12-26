@@ -8,7 +8,7 @@ use super::{Ctx, Listed, Tool, ToolDef, def};
 use crate::db::models::{BlockKind, PlannedSession, SessionStatus};
 use crate::domain::calendar::{get_week, week_of};
 use crate::domain::profile::{get_profile, update_profile};
-use crate::domain::{availability, crowd, personal_calendar, replanning, scheduling};
+use crate::domain::{availability, crowd, personal_calendar, replanning};
 use crate::error::Result;
 use crate::providers::http::Net;
 use crate::time::Ts;
@@ -19,18 +19,14 @@ pub fn tools() -> Vec<ToolDef> {
         def::<SessionCreate>(),
         def::<SessionUpdate>(),
         def::<WeekSet>(),
-        def::<PlanWeek>(),
         def::<ProfileUpdate>(),
         def::<Availability>(),
         def::<Crowd>(),
         def::<PersonalCalendar>(),
-        def::<AvailabilityAdd>(),
-        def::<AvailabilityRemove>(),
         def::<PersonalCalendarConnect>(),
         def::<PersonalCalendarStatus>(),
         def::<PersonalCalendarDisconnect>(),
         def::<CrowdFeedback>(),
-        def::<CrowdStatus>(),
         def::<CrowdForecast>(),
     ]
 }
@@ -59,7 +55,7 @@ fn session_id(cx: &Ctx, id: &str) -> Result<String> {
 }
 
 #[derive(Deserialize, JsonSchema)]
-pub struct GetWeek {
+struct GetWeek {
     /// Any date in the week (YYYY-MM-DD). Default: this week.
     #[serde(default)]
     pub day: Option<String>,
@@ -87,7 +83,7 @@ impl Tool for GetWeek {
 /// Scheduling statuses editable via session tools (`STARTED` and `COMPLETED` belong to `workout` tools).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, JsonSchema)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
-pub enum EditableSessionStatus {
+enum EditableSessionStatus {
     Tentative,
     Committed,
     Cancelled,
@@ -109,7 +105,7 @@ impl From<EditableSessionStatus> for SessionStatus {
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub struct SessionFields {
+struct SessionFields {
     /// Exact start, owner-local unless an offset is supplied.
     pub start: Option<String>,
     /// Exact end. Default: preserve duration.
@@ -133,7 +129,7 @@ impl SessionFields {
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub struct SessionCreate {
+struct SessionCreate {
     /// Exact start, owner-local unless an offset is supplied, e.g. "2026-10-25T09:00".
     pub start: String,
     /// A real workout template id, e.g. "push" (the workout_template table).
@@ -162,7 +158,7 @@ impl Tool for SessionCreate {
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub struct SessionUpdate {
+struct SessionUpdate {
     /// planned_session.id from sql_query or get_week; a unique prefix works.
     pub session_id: String,
     /// Change any combination in one call. Omitted fields stay as saved.
@@ -181,7 +177,7 @@ impl Tool for SessionUpdate {
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub struct WeekSlot {
+struct WeekSlot {
     /// Exact start, owner-local unless an offset is supplied, e.g. "2026-12-15T12:45".
     pub start: String,
     /// A real workout template id, e.g. "push", "pull", "legs", "cardio".
@@ -200,7 +196,7 @@ fn default_true() -> bool {
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub struct WeekSet {
+struct WeekSet {
     /// Any date in the target week (YYYY-MM-DD).
     pub day: String,
     /// The complete desired upcoming sessions for that week.
@@ -270,54 +266,7 @@ impl Tool for WeekSet {
 }
 
 #[derive(Deserialize, JsonSchema)]
-pub struct PlanWeek {
-    /// Any date in the week (YYYY-MM-DD).
-    pub day: String,
-    /// Only when the owner wants this workout in every new slot. Default: the default rotation; then give each slot its workout.
-    pub template_id: Option<String>,
-}
-
-impl Tool for PlanWeek {
-    const LISTED: Listed = Listed::Never;
-    const NAME: &'static str = "plan_week";
-    const DESCRIPTION: &'static str =
-        "Fill a week with sessions around the existing ones (normally automatic on Sundays and in the rolling plan).";
-
-    fn run(self, cx: &mut Ctx) -> Result<Value> {
-        let week = monday_of(cx, &Some(self.day))?;
-        let result = crate::domain::core::mutate(
-            cx.db,
-            "planning.agent_week_planned",
-            &cx.request_id,
-            json!({"week": week.to_string(), "template_id": self.template_id}),
-            cx.now,
-            || {
-                let rotate = self.template_id.is_none();
-                let template = match self.template_id {
-                    Some(id) => Some(id),
-                    None => crate::runtime::outbox::runtime_authority(cx.db)?.template_id,
-                };
-                let draft = scheduling::draft_week(cx.db, week, cx.now, None, None, template.as_deref(), rotate, &[])?;
-                // The agent placed these, like a session it creates: lock them.
-                for id in &draft.created {
-                    if let Some(mut session) = PlannedSession::get(cx.db, id)? {
-                        session.user_locked = true;
-                        session.save(cx.db)?;
-                    }
-                }
-                let mut data = get_week(cx.db, week)?;
-                data["created_count"] = json!(draft.created.len());
-                data["minimum_met"] = json!(draft.minimum_met);
-                data["shortfall"] = json!(draft.shortfall);
-                Ok(data)
-            },
-        )?;
-        Ok(result["data"].clone())
-    }
-}
-
-#[derive(Deserialize, JsonSchema)]
-pub struct ProfileUpdate {
+struct ProfileUpdate {
     /// Profile fields to change, e.g. {"weekly_target_sessions": 4, "latest_workout_finish": "21:00"}.
     pub changes: Map<String, Value>,
 }
@@ -336,7 +285,7 @@ impl Tool for ProfileUpdate {
 }
 
 #[derive(Deserialize, JsonSchema)]
-pub struct AvailabilityAdd {
+struct AvailabilityAdd {
     pub kind: BlockKind,
     /// Local start (default now). Or `from_date` (YYYY-MM-DD).
     #[serde(default)]
@@ -379,7 +328,7 @@ impl Tool for AvailabilityAdd {
 }
 
 #[derive(Deserialize, JsonSchema)]
-pub struct AvailabilityRemove {
+struct AvailabilityRemove {
     pub block_id: String,
 }
 
@@ -394,7 +343,7 @@ impl Tool for AvailabilityRemove {
 }
 
 #[derive(Deserialize, JsonSchema)]
-pub struct CrowdFeedback {
+struct CrowdFeedback {
     pub workout_id: String,
     /// EMPTY, FINE ("a few"), BUSY or PACKED.
     pub rating: String,
@@ -412,7 +361,7 @@ impl Tool for CrowdFeedback {
 }
 
 #[derive(Deserialize, JsonSchema)]
-pub struct CrowdStatus {}
+struct CrowdStatus {}
 
 impl Tool for CrowdStatus {
     const LISTED: Listed = Listed::Never;
@@ -427,7 +376,7 @@ impl Tool for CrowdStatus {
 }
 
 #[derive(Deserialize, JsonSchema)]
-pub struct CrowdForecast {
+struct CrowdForecast {
     /// When (owner-local unless offset). Default: now.
     #[serde(default)]
     pub at: Option<String>,
@@ -446,7 +395,7 @@ impl Tool for CrowdForecast {
 }
 
 #[derive(Deserialize, JsonSchema)]
-pub struct PersonalCalendarConnect {
+struct PersonalCalendarConnect {
     /// The owner's published calendar link (webcal:// or https://, e.g. iCloud "Public Calendar").
     pub url: String,
 }
@@ -462,7 +411,7 @@ impl Tool for PersonalCalendarConnect {
 }
 
 #[derive(Deserialize, JsonSchema)]
-pub struct PersonalCalendarStatus {}
+struct PersonalCalendarStatus {}
 
 impl Tool for PersonalCalendarStatus {
     const LISTED: Listed = Listed::Never;
@@ -476,7 +425,7 @@ impl Tool for PersonalCalendarStatus {
 }
 
 #[derive(Deserialize, JsonSchema)]
-pub struct PersonalCalendarDisconnect {}
+struct PersonalCalendarDisconnect {}
 
 impl Tool for PersonalCalendarDisconnect {
     const LISTED: Listed = Listed::Never;
@@ -490,21 +439,21 @@ impl Tool for PersonalCalendarDisconnect {
 }
 
 super::action_tool!(
-    pub enum Availability,
+    enum Availability,
     "availability",
     "Pause for travel/sick/holidays (cancels open sessions & reminders; starting a workout auto-resumes) or remove a pause.",
     { Add(AvailabilityAdd), Remove(AvailabilityRemove) }
 );
 
 super::action_tool!(
-    pub enum Crowd,
+    enum Crowd,
     "crowd",
     "Record felt crowd feedback, check gym check-in polling health, or forecast expected crowd at a time.",
     { Feedback(CrowdFeedback), Status(CrowdStatus), Forecast(CrowdForecast) }
 );
 
 super::action_tool!(
-    pub enum PersonalCalendar,
+    enum PersonalCalendar,
     "personal_calendar",
     "Connect, inspect or disconnect the owner's read-only personal ICS calendar feed (busy time only; never repeat the URL back).",
     { Connect(PersonalCalendarConnect), Status(PersonalCalendarStatus), Disconnect(PersonalCalendarDisconnect) }

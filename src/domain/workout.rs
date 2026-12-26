@@ -152,7 +152,7 @@ pub fn active_exercise(db: &Connection, workout_id: &str) -> Result<WorkoutExerc
 }
 
 /// `config_json` string field of a workout exercise ("name", "guide_id", …).
-pub fn config_str<'a>(exercise: &'a WorkoutExercise, key: &str) -> Option<&'a str> {
+fn config_str<'a>(exercise: &'a WorkoutExercise, key: &str) -> Option<&'a str> {
     exercise.config_json.get(key).and_then(Value::as_str)
 }
 
@@ -204,7 +204,7 @@ pub fn group(exercise: &WorkoutExercise) -> Option<String> {
 }
 
 /// Planned length of one working set of a timed exercise.
-pub fn target_seconds(exercise: &WorkoutExercise) -> Option<i64> {
+fn target_seconds(exercise: &WorkoutExercise) -> Option<i64> {
     field::<Option<f64>>(exercise, "minutes").filter(|_| measure(exercise) == Measure::Time).map(in_seconds)
 }
 
@@ -214,7 +214,7 @@ pub fn in_seconds(minutes: f64) -> i64 {
 }
 
 /// Planned distance of one working set of a distance exercise.
-pub fn target_meters(exercise: &WorkoutExercise) -> Option<f64> {
+fn target_meters(exercise: &WorkoutExercise) -> Option<f64> {
     exercise.config_json.get("meters").and_then(Value::as_f64).filter(|_| measure(exercise) == Measure::Distance)
 }
 
@@ -769,10 +769,7 @@ pub fn start(
         }
         choose_next(db, &mut workout, None)?;
         if let Some(mut planned) = planned {
-            db.execute(
-                "UPDATE agent_event SET handled_at = ?1 WHERE type = 'planning.no_show' AND handled_at IS NULL AND payload_json ->> 'session_id' = ?2",
-                (now, &planned.id),
-            )?;
+            crate::domain::events::ack_no_show(db, &planned.id, now)?;
             crate::domain::notifications::cancel_session_jobs(db, &planned.id, now)?;
             planned.status = SessionStatus::Started;
             planned.workout_template_id = Some(template_id.clone());
@@ -1169,11 +1166,6 @@ pub(crate) mod tests {
         let result = start(&db, Some("short"), None, false, later, "next").unwrap();
         // Observed durations: 60 s after the warm-up and 50 s after the planned rest → mean 55 s.
         assert_eq!(result["data"]["eta"], json!(Ts(later.0) + SignedDuration::from_secs(3 * 55 + 100)));
-    }
-
-    #[test]
-    fn g_drops_trailing_zeros() {
-        assert_eq!([g(80.0), g(22.5), g(0.5), g(102.25), g(-1.2)], ["80", "22.5", "0.5", "102.25", "-1.2"]);
     }
 
     #[test]

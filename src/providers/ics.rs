@@ -15,7 +15,7 @@ use crate::domain::planning::Interval;
 use crate::error::{Error, Result};
 use crate::time::Ts;
 
-pub const MAX_BYTES: usize = 5_000_000;
+const MAX_BYTES: usize = 5_000_000;
 
 /// Apple shares feeds as webcal://; fetch them over https. Parsed with `reqwest::Url` (the same
 /// WHATWG parser reqwest connects with) so obfuscated loopback/private/CGNAT literal hosts cannot

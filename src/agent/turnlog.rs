@@ -326,7 +326,7 @@ mod tests {
         tx.execute("UPDATE agent_note SET text = 'changed'", []).unwrap();
         tx.execute("INSERT INTO agent_note (kind, text, created_at, updated_at) VALUES ('owner', 'new', '2026-01-02', '2026-01-02')", [])
             .unwrap();
-        tx.execute("INSERT INTO calendar_credential (id, credentials_json) VALUES (1, '{\"token\": \"t\"}')", [])
+        tx.execute("INSERT INTO personal_calendar_state (id, url) VALUES (1, 'https://example.test/secret.ics')", [])
             .unwrap();
         let changed = changes(&mut session).unwrap().unwrap();
         drop(session);
