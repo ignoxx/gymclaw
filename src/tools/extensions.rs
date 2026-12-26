@@ -24,7 +24,7 @@ fn shown(e: &ext::Extension) -> Value {
 }
 
 #[derive(Deserialize, JsonSchema)]
-pub struct TriggerSave {
+struct TriggerSave {
     /// Short stable name, e.g. "vitamins" or "weigh-in". Saving the same name creates a new version.
     pub name: String,
     pub when: When,
@@ -48,7 +48,7 @@ impl Tool for TriggerSave {
     const DESCRIPTION: &'static str = "Save a scheduled reminder trigger.";
 
     fn run(self, cx: &mut Ctx) -> Result<Value> {
-        let spec = Spec::Trigger {
+        let spec = Spec {
             when: self.when,
             instruction: self.instruction,
             message: self.message,
@@ -61,7 +61,7 @@ impl Tool for TriggerSave {
 }
 
 #[derive(Deserialize, JsonSchema)]
-pub struct ExtensionEdit {
+struct ExtensionEdit {
     pub id: i64,
     /// Turn it off, or back on (only when the owner asks).
     pub enabled: Option<bool>,
@@ -94,7 +94,7 @@ impl Tool for ExtensionEdit {
 }
 
 super::action_tool!(
-    pub enum ExtensionTool,
+    enum ExtensionTool,
     "extension",
     "Save or toggle a scheduled reminder trigger (daily/weekly/once/session/workout_finished). Set `message` (+ optional `skip_on_workout_day`) for instant zero-LLM reminders; use `instruction` only when a check/decision is needed.",
     { Save(TriggerSave), Edit(ExtensionEdit) }

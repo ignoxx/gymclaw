@@ -45,7 +45,7 @@ fn median(values: &[i64]) -> Option<Value> {
 }
 
 /// What happened in a week: completed workouts vs target, each workout's outcome, sets, durations.
-pub fn audit_week(db: &Connection, week_start: Date, now: Ts) -> Result<Value> {
+fn audit_week(db: &Connection, week_start: Date, now: Ts) -> Result<Value> {
     crate::domain::planning::require_monday(week_start)?;
     let profile = get_profile(db)?;
     let tz = profile.tz();
@@ -120,10 +120,7 @@ pub fn no_show_nudges(db: &Connection, now: Ts) -> Result<Vec<(String, String, S
         }
         // A workout started from chat without the session still means the owner showed up.
         if WorkoutSession::first(db, "WHERE started_at >= ?1", [session.prep_start_at])?.is_some() {
-            db.execute(
-                "UPDATE agent_event SET handled_at = ?1 WHERE type = 'planning.no_show' AND handled_at IS NULL AND payload_json ->> 'session_id' = ?2",
-                (now, &session.id),
-            )?;
+            crate::domain::events::ack_no_show(db, &session.id, now)?;
             continue;
         }
         let name = session.plan("template").and_then(|t| t.get("name")).and_then(Value::as_str).unwrap_or("Workout");
@@ -185,7 +182,7 @@ fn workout_outcomes(plans: &[PlannedSession], completed: &[&WorkoutSession], rot
 
 /// Flag an idle workout once; the agent decides whether the owner paused or finished. Logged
 /// sets and unfinished movements stay intact until that decision.
-pub fn detect_stale_workouts(db: &Connection, now: Ts) -> Result<Vec<String>> {
+fn detect_stale_workouts(db: &Connection, now: Ts) -> Result<Vec<String>> {
     let mut ids = Vec::new();
     for workout in WorkoutSession::select(
         db,
@@ -206,7 +203,7 @@ pub fn detect_stale_workouts(db: &Connection, now: Ts) -> Result<Vec<String>> {
 /// Close STARTED slots whose window is over and that no unfinished workout keeps open. A workout
 /// that ran without the slot (started from chat while the slot was set STARTED by hand) is linked and
 /// the slot completed, so it counts once; with no workout of its template that day, the slot was missed.
-pub fn close_started_slots(db: &Connection, now: Ts) -> Result<Vec<String>> {
+fn close_started_slots(db: &Connection, now: Ts) -> Result<Vec<String>> {
     let tz = get_profile(db)?.tz();
     let mut closed = Vec::new();
     for mut plan in
@@ -263,7 +260,7 @@ fn significant(old: Option<&Value>, new: Option<&Value>) -> bool {
 /// Keep each session's crowd forecast current without churn: fill unknown forecasts, then re-check
 /// sessions in the next 24 h every 30 min and update only on a significant change. Nothing within 1 h of
 /// start, so imminent reminders aren't rescheduled.
-pub fn refresh_crowd(db: &Connection, now: Ts) -> Result<Vec<Value>> {
+fn refresh_crowd(db: &Connection, now: Ts) -> Result<Vec<Value>> {
     let model = CrowdModel::new(db, now)?;
     let mut changed = Vec::new();
     for mut session in PlannedSession::select(
@@ -797,7 +794,7 @@ pub fn recap(db: &Connection, week_start: Date, now: Ts) -> Result<(String, Opti
 }
 
 /// Remove stale `agent_button` lookup rows older than 14 days (never touches Telegram messages).
-pub fn prune_agent_buttons(db: &Connection, now: Ts) -> Result<usize> {
+fn prune_agent_buttons(db: &Connection, now: Ts) -> Result<usize> {
     let cutoff = now - SignedDuration::from_hours(24 * 14);
     Ok(db.execute("DELETE FROM agent_button WHERE created_at < ?1", [cutoff])?)
 }

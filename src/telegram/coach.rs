@@ -18,7 +18,7 @@ use crate::domain::view::{Card, CardKind, CoachView};
 use crate::error::Result;
 use crate::time::Ts;
 
-pub const TICK: Duration = Duration::from_secs(5);
+const TICK: Duration = Duration::from_secs(5);
 
 pub type Clock = Arc<dyn Fn() -> Ts + Send + Sync>;
 /// Called when a countdown reaches zero: `coach::handle_rest_over`, None on failure.
@@ -27,7 +27,7 @@ pub type RestOver = Arc<dyn Fn() -> Pin<Box<dyn Future<Output = Option<CoachView
 pub type Record = Arc<dyn Fn(&Card, &str, i64) + Send + Sync>;
 
 /// "⏱ 1:25 until Bench set 2/2" for rest cards; other cards as they are.
-pub fn with_rest(card: &Card, now: Ts) -> String {
+fn with_rest(card: &Card, now: Ts) -> String {
     let Some(until) = card.rest_until else { return card.text.clone() };
     let ms = (until - now).as_millis().max(0);
     let left = (ms + 999) / 1000;

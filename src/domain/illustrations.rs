@@ -281,7 +281,7 @@ pub fn similar(guide_id: &str, exclude: &HashSet<String>, prefer: &HashSet<Strin
 
 /// Broader muscles related to `muscle`, closest first, for tiered swap browsing when the exact
 /// primary muscle's machines are occupied.
-pub fn related_muscles(muscle: &str) -> &'static [&'static str] {
+fn related_muscles(muscle: &str) -> &'static [&'static str] {
     match muscle {
         "Chest" => &["Shoulders", "Triceps"],
         "Shoulders" => &["Rear Delts", "Chest", "Triceps", "Upper Back"],

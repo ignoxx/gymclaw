@@ -16,7 +16,7 @@ pub fn tools() -> Vec<ToolDef> {
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub struct HistoryImport {
+struct HistoryImport {
     /// Path of a Strong/Hevy CSV the owner sent.
     pub file: Option<String>,
     /// Or workouts read from screenshots or text.

@@ -90,7 +90,7 @@ struct Inbound {
     background: bool,
     /// Ephemeral event prompt passed directly to the model without polluting `chat_message`.
     prompt: Option<String>,
-    /// Lightweight scheduled trigger turn (no full chat history or 28-tool catalog).
+    /// Lightweight scheduled trigger turn (no full chat history or full tool catalog).
     scoped_trigger: bool,
     /// Raw owner message text (for deciding whether to invoke the post-turn Memory Curator).
     owner_text: Option<String>,

@@ -382,7 +382,7 @@ fn history(db: &Connection, tz: &TimeZone, unit: WeightUnit) -> Result<Vec<Value
 }
 
 /// Estimated 1-rep max (`trends::e1rm`), to the nearest 0.5 kg.
-pub fn one_rep_max(weight: f64, reps: i64) -> f64 {
+fn one_rep_max(weight: f64, reps: i64) -> f64 {
     round(crate::domain::trends::e1rm(weight, reps) * 2.0, 0) / 2.0
 }
 

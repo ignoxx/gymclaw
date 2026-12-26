@@ -1,4 +1,4 @@
--- Generated from baseline.sql plus every migration (user_version 19); don't edit. When a
+-- Generated from baseline.sql plus every migration (user_version 20); don't edit. When a
 -- migration changes the schema, `cargo test schema_snapshot` rewrites this file: review and
 -- commit it. Fresh databases are created from this file.
 
@@ -58,13 +58,6 @@ CREATE TABLE body_weight (
 	PRIMARY KEY (id), 
 	CHECK (kg >= 20 AND kg <= 400), 
 	UNIQUE (measured_at)
-);
-
-CREATE TABLE calendar_credential (
-	id INTEGER NOT NULL, 
-	credentials_json JSON NOT NULL, 
-	PRIMARY KEY (id), 
-	CHECK (id = 1)
 );
 
 CREATE TABLE capability_gap (
@@ -247,23 +240,23 @@ CREATE TABLE personal_calendar_state (
 	CHECK (id = 1)
 );
 
-CREATE TABLE planned_session (
-	id VARCHAR NOT NULL, 
-	week_id VARCHAR NOT NULL, 
-	workout_template_id VARCHAR, 
-	status VARCHAR NOT NULL, 
-	planned_start_at DATETIME NOT NULL, 
-	planned_end_at DATETIME NOT NULL, 
-	prep_start_at DATETIME NOT NULL, 
-	leave_home_at DATETIME NOT NULL, 
-	calendar_event_id VARCHAR, 
-	user_locked BOOLEAN NOT NULL, 
-	source_revision INTEGER NOT NULL, 
-	created_at DATETIME NOT NULL, 
-	updated_at DATETIME NOT NULL, workout_plan_json JSON DEFAULT '{}' NOT NULL, follows_session_id VARCHAR REFERENCES planned_session (id), 
-	PRIMARY KEY (id), 
-	CHECK (status IN ('TENTATIVE','COMMITTED','STARTED','COMPLETED','CANCELLED','SKIPPED','MISSED')), 
-	UNIQUE (calendar_event_id)
+CREATE TABLE "planned_session" (
+	id VARCHAR NOT NULL,
+	week_id VARCHAR NOT NULL,
+	workout_template_id VARCHAR,
+	status VARCHAR NOT NULL,
+	planned_start_at DATETIME NOT NULL,
+	planned_end_at DATETIME NOT NULL,
+	prep_start_at DATETIME NOT NULL,
+	leave_home_at DATETIME NOT NULL,
+	user_locked BOOLEAN NOT NULL,
+	source_revision INTEGER NOT NULL,
+	created_at DATETIME NOT NULL,
+	updated_at DATETIME NOT NULL,
+	workout_plan_json JSON DEFAULT '{}' NOT NULL,
+	follows_session_id VARCHAR REFERENCES planned_session (id),
+	PRIMARY KEY (id),
+	CHECK (status IN ('TENTATIVE','COMMITTED','STARTED','COMPLETED','CANCELLED','SKIPPED','MISSED'))
 );
 
 CREATE INDEX ix_planned_session_week_id ON planned_session (week_id);
@@ -272,7 +265,6 @@ CREATE TABLE "runtime_settings" (
 	id INTEGER NOT NULL,
 	recipient VARCHAR NOT NULL,
 	enabled BOOLEAN NOT NULL,
-	calendar_writes_enabled BOOLEAN NOT NULL,
 	crowd_polling_enabled BOOLEAN NOT NULL,
 	PRIMARY KEY (id),
 	CHECK (id = 1)

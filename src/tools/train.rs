@@ -37,7 +37,7 @@ pub fn tools() -> Vec<ToolDef> {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
-pub enum WorkoutAction {
+enum WorkoutAction {
     Status,
     Preview,
     Start,
@@ -55,7 +55,7 @@ pub enum WorkoutAction {
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub struct Workout {
+struct Workout {
     /// status | preview (next/given session image) | start (today's or template_id/planned_session_id) | log (text like "10x40"/"25 min", optional which/workout_id/warmup) | card | swap (3 alternatives) | switch (exercise) | relabel (exercise, optional which/workout_id) | rest (seconds, optional remember) | later | next | end | discard (empty workout).
     pub action: WorkoutAction,
     pub template_id: Option<String>,
@@ -206,7 +206,7 @@ impl Tool for Workout {
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub struct WorkoutLogPast {
+struct WorkoutLogPast {
     /// When the workout started (owner-local unless it has an offset), e.g. "2026-10-12T18:30".
     pub at: String,
     /// Sets in the order done, e.g. [{"exercise":"bench-press","reps":8,"weight":80}].
@@ -228,7 +228,7 @@ impl Tool for WorkoutLogPast {
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub struct SetEdit {
+struct SetEdit {
     /// set_log.id (optional if `which` + `set` are given).
     pub set_id: Option<String>,
     /// Exercise name or guide_id, when naming the set by number instead of `set_id`.
@@ -332,7 +332,7 @@ fn refresh_finish_card(cx: &mut Ctx, workout_id: &str, mut result: Value) -> Res
 }
 
 #[derive(Deserialize, JsonSchema)]
-pub struct TemplateGet {
+struct TemplateGet {
     pub template_id: String,
 }
 
@@ -347,7 +347,7 @@ impl Tool for TemplateGet {
 }
 
 #[derive(Deserialize, JsonSchema)]
-pub struct TemplateImport {
+struct TemplateImport {
     /// Whole template JSON: `{id, name, exercises: [{id, name, role, guide_id, working_sets, rep_min, rep_max, target_weight, ...}], alternatives?: [...]}`. Every exercise needs a catalog `guide_id` (or exact English catalog name).
     pub template: Value,
 }
@@ -403,7 +403,7 @@ fn warn_orphans(cx: &Ctx, before: Option<Template>, template_id: &str, mut resul
 }
 
 #[derive(Deserialize, JsonSchema)]
-pub struct TemplateEditExercise {
+struct TemplateEditExercise {
     pub template_id: String,
     /// The exercise: ID, guide_id or name.
     pub exercise: String,
@@ -438,7 +438,7 @@ impl Tool for TemplateEditExercise {
 }
 
 #[derive(Deserialize, JsonSchema)]
-pub struct TemplateAddExercise {
+struct TemplateAddExercise {
     pub template_id: String,
     /// Catalog guide_id or exact catalog name (see catalog_search). Every exercise needs a catalog picture;
     /// for a custom name or machine variant, pass the closest catalog guide_id here and set fields.id and fields.name.
@@ -466,7 +466,7 @@ impl Tool for TemplateAddExercise {
 }
 
 #[derive(Deserialize, JsonSchema)]
-pub struct TemplateRemoveExercise {
+struct TemplateRemoveExercise {
     pub template_id: String,
     /// The exercise: ID, guide_id or name.
     pub exercise: String,
@@ -484,7 +484,7 @@ impl Tool for TemplateRemoveExercise {
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub struct CatalogSearch {
+struct CatalogSearch {
     /// English exercise-name words, e.g. "incline db press". Translate the owner's description or
     /// language first; leave it empty to browse by muscle and equipment.
     #[serde(default)]
@@ -509,7 +509,7 @@ impl Tool for CatalogSearch {
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub struct OnboardingStatus {}
+struct OnboardingStatus {}
 
 impl Tool for OnboardingStatus {
     const NAME: &'static str = "onboarding_status";
@@ -523,7 +523,7 @@ impl Tool for OnboardingStatus {
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub struct OnboardingAnswer {
+struct OnboardingAnswer {
     /// Question key → the owner's words, e.g. {"goal": "Lose fat and build muscle"}. Keys: goal, routine, locale.
     pub answers: Map<String, Value>,
     /// Profile fields backing those answers: routine needs weekly_target_sessions and weekdays_allowed
@@ -550,7 +550,7 @@ impl Tool for OnboardingAnswer {
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub struct PlanSet {
+struct PlanSet {
     /// Every template in the plan, e.g. ["push", "pull", "legs", "cardio"]. Also the default
     /// rotation order for sessions you haven't given a workout.
     pub templates: Vec<String>,
@@ -618,7 +618,7 @@ impl Tool for PlanSet {
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub struct OnboardingFinish {
+struct OnboardingFinish {
     /// review_fingerprint from onboarding_status.
     pub fingerprint: String,
 }
@@ -643,7 +643,7 @@ impl Tool for OnboardingFinish {
 }
 
 #[derive(Deserialize, JsonSchema)]
-pub struct BodyLog {
+struct BodyLog {
     /// One weigh-in, or a whole backfill batch.
     pub entries: Vec<WeighIn>,
 }
@@ -665,7 +665,7 @@ impl Tool for BodyLog {
 }
 
 #[derive(Deserialize, JsonSchema)]
-pub struct BodyDelete {
+struct BodyDelete {
     pub entry_id: String,
 }
 
@@ -680,7 +680,7 @@ impl Tool for BodyDelete {
 }
 
 super::action_tool!(
-    pub enum TemplateTool,
+    enum TemplateTool,
     "template",
     "Read, import, or edit saved workout templates (get, import, edit_exercise, add_exercise, remove_exercise). History follows the exercise id.",
     {
@@ -693,7 +693,7 @@ super::action_tool!(
 );
 
 super::action_tool!(
-    pub enum Body,
+    enum Body,
     "body",
     "Log weigh-ins (from scale photos or typed) or delete a misread weigh-in.",
     { Log(BodyLog), Delete(BodyDelete) }

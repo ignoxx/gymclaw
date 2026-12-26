@@ -240,7 +240,6 @@ pub fn edit_session(
             let original = session.id.clone();
             session = PlannedSession {
                 id: crate::db::new_id(),
-                calendar_event_id: None,
                 source_revision: 0,
                 created_at: now,
                 follows_session_id: Some(original),
@@ -325,10 +324,7 @@ pub fn edit_session(
 /// the owner: it is locked and marked
 /// deleted, so the planner never puts a session back there.
 pub fn retire_session(db: &Connection, session: &mut PlannedSession, status: SessionStatus, now: Ts) -> Result<()> {
-    db.execute(
-        "UPDATE agent_event SET handled_at = ?1 WHERE type = 'planning.no_show' AND handled_at IS NULL AND payload_json ->> 'session_id' = ?2",
-        (now, &session.id),
-    )?;
+    crate::domain::events::ack_no_show(db, &session.id, now)?;
     if status == SessionStatus::Cancelled {
         session.user_locked = true;
         session.merge_plan(json!({"deleted_by_user": true}));

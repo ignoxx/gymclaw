@@ -308,7 +308,7 @@ fn fire_at(job: &NotificationJob) -> Ts {
 /// Run `ticks::weekly` once per week, on Sunday from 23:00 profile-local (late, so a Sunday evening
 /// workout makes the recap; a restart before midnight still catches up), then wake the agent for its weekly review (`weekly::announce`); the recap follows it (`weekly::release_recap`).
 /// True when it ran.
-pub fn weekly_if_due(db: &crate::db::Connection, now: Ts) -> Result<bool> {
+fn weekly_if_due(db: &crate::db::Connection, now: Ts) -> Result<bool> {
     let tz = profile::get_profile(db)?.tz();
     let local = now.local(&tz);
     if local.weekday() != jiff::civil::Weekday::Sunday || local.hour() < 23 {

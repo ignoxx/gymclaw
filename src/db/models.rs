@@ -137,8 +137,6 @@ table!(PlannedSession = "planned_session" {
     planned_end_at: Ts,
     prep_start_at: Ts,
     leave_home_at: Ts,
-    /// Ignored since Google Calendar sync was removed; older rows may still hold a Google event id.
-    calendar_event_id: Option<String>,
     user_locked: bool,
     source_revision: i64,
     created_at: Ts,
@@ -262,8 +260,6 @@ table!(
     id: i64,
     recipient: String,
     enabled: bool,
-    /// Ignored since Google Calendar sync was removed; new rows write false.
-    calendar_writes_enabled: bool,
     crowd_polling_enabled: bool,
 });
 
@@ -365,7 +361,6 @@ impl PlannedSession {
             planned_end_at: now,
             prep_start_at: now,
             leave_home_at: now,
-            calendar_event_id: None,
             user_locked,
             source_revision: 1,
             created_at: now,

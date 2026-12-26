@@ -321,7 +321,7 @@ impl Series {
     }
 
     /// Whether `ids` (recurrence ids) hit an EXDATE.
-    pub fn excludes(&self, ids: &[DateTime]) -> bool {
+    pub(crate) fn excludes(&self, ids: &[DateTime]) -> bool {
         ids.iter().any(|id| self.exdate_ids.contains(id))
     }
 

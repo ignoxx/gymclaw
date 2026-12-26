@@ -124,7 +124,7 @@ fn stale_reason(
 }
 
 /// Why a queued proactive message (briefing, nudge, alert) no longer applies.
-pub fn event_stale_reason(db: &Connection, row: &NotificationDelivery, now: Ts) -> Result<Option<&'static str>> {
+fn event_stale_reason(db: &Connection, row: &NotificationDelivery, now: Ts) -> Result<Option<&'static str>> {
     if now > row.created_at + SignedDuration::from_hours(24) {
         return Ok(Some("event_message_expired"));
     }

@@ -347,14 +347,8 @@ fn enable_runtime_once(db: &Connection, recipient: Option<&str>) -> Result<()> {
         return Ok(());
     }
     if let Some(recipient) = recipient {
-        RuntimeSettings {
-            id: 1,
-            recipient: recipient.to_string(),
-            enabled: true,
-            calendar_writes_enabled: false,
-            crowd_polling_enabled: false,
-        }
-        .insert(db)?;
+        RuntimeSettings { id: 1, recipient: recipient.to_string(), enabled: true, crowd_polling_enabled: false }
+            .insert(db)?;
     }
     Ok(())
 }

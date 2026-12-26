@@ -35,9 +35,9 @@ use turnlog::{TurnLog, clean, redact, scrub, sha};
 /// Model round trips with tool calls per turn before the model must answer. Counted per round trip,
 /// not per call: 7 parallel catalog searches and 3 template imports are 2 steps (2026-11-21: counted
 /// per call, that plan import hit the cap and the owner got "I got stuck").
-pub const STEP_CAP: usize = 12;
+const STEP_CAP: usize = 12;
 /// Tool calls per turn, however they are batched, before the model must answer.
-pub const MAX_TOOL_CALLS: usize = 40;
+const MAX_TOOL_CALLS: usize = 40;
 /// Wall time for a whole turn.
 pub const DEADLINE: Duration = Duration::from_secs(300);
 /// Longest tool result the model gets back (chars); more is cut with a marker.
@@ -227,31 +227,34 @@ pub struct Agent {
     pub clock: Arc<dyn Fn() -> Ts + Send + Sync>,
 }
 
-/// Tool definitions in OpenAI format, `reply` last: the tools the model is offered (see `tools::Listed`).
-pub fn tool_specs(setup_done: bool) -> Vec<Value> {
+fn openai_specs(filter: impl Fn(&tools::ToolDef) -> bool, include_reply: bool) -> Vec<Value> {
     let mut specs: Vec<Value> = tools::all()
         .iter()
-        .filter(|t| match t.listed {
+        .filter(|t| filter(t))
+        .map(|t| json!({"type": "function", "function": {"name": t.name, "description": t.description, "parameters": (t.schema)()}}))
+        .collect();
+    if include_reply {
+        specs.push(json!({"type": "function", "function": {"name": REPLY, "description": "Finish the turn: what the owner gets. Call it once, last. With no fields the owner gets nothing.", "parameters": tools::schema::<Reply>()}}));
+    }
+    specs
+}
+
+/// Tool definitions in OpenAI format, `reply` last: the tools the model is offered (see `tools::Listed`).
+pub fn tool_specs(setup_done: bool) -> Vec<Value> {
+    openai_specs(
+        |t| match t.listed {
             tools::Listed::Always => true,
             tools::Listed::Never => false,
             tools::Listed::InSetup => !setup_done,
-        })
-        .map(|t| json!({"type": "function", "function": {"name": t.name, "description": t.description, "parameters": (t.schema)()}}))
-        .collect();
-    specs.push(json!({"type": "function", "function": {"name": REPLY, "description": "Finish the turn: what the owner gets. Call it once, last. With no fields the owner gets nothing.", "parameters": tools::schema::<Reply>()}}));
-    specs
+        },
+        true,
+    )
 }
 
 /// Minimal tool set for scoped `extension.trigger` turns.
 fn trigger_tool_specs() -> Vec<Value> {
     const ALLOWED: [&str; 2] = ["get_week", "workout"];
-    let mut specs: Vec<Value> = tools::all()
-        .iter()
-        .filter(|t| ALLOWED.contains(&t.name))
-        .map(|t| json!({"type": "function", "function": {"name": t.name, "description": t.description, "parameters": (t.schema)()}}))
-        .collect();
-    specs.push(json!({"type": "function", "function": {"name": REPLY, "description": "Finish the turn: what the owner gets. Call it once, last. With no fields the owner gets nothing.", "parameters": tools::schema::<Reply>()}}));
-    specs
+    openai_specs(|t| ALLOWED.contains(&t.name), true)
 }
 
 /// Strictly memory-only tool whitelist for the silent post-turn Memory Curator (Hermes/Muse pattern).
@@ -259,12 +262,8 @@ fn trigger_tool_specs() -> Vec<Value> {
 const CURATOR_TOOLS: [&str; 3] = ["note", "plan_set", "profile_update"];
 const CURATOR_STEP_CAP: usize = 3;
 
-pub fn curator_tool_specs() -> Vec<Value> {
-    tools::all()
-        .iter()
-        .filter(|t| CURATOR_TOOLS.contains(&t.name))
-        .map(|t| json!({"type": "function", "function": {"name": t.name, "description": t.description, "parameters": (t.schema)()}}))
-        .collect()
+fn curator_tool_specs() -> Vec<Value> {
+    openai_specs(|t| CURATOR_TOOLS.contains(&t.name), false)
 }
 
 /// Decide whether a completed owner turn should trigger the silent post-turn Memory Curator.

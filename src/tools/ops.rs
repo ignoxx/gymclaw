@@ -28,7 +28,7 @@ fn settings(cx: &Ctx) -> Result<RuntimeSettings> {
 }
 
 #[derive(Deserialize, JsonSchema)]
-pub struct Deliveries {
+struct Deliveries {
     /// Only this status; default all.
     pub status: Option<crate::db::models::DeliveryStatus>,
 }
@@ -59,7 +59,7 @@ impl Tool for Deliveries {
 }
 
 #[derive(Deserialize, JsonSchema)]
-pub struct DeliveryResolve {
+struct DeliveryResolve {
     pub delivery_id: String,
     /// What the owner saw in Telegram: `sent` (it arrived) or `not-sent` (it didn't; it is queued again).
     #[schemars(regex(pattern = r"^(sent|not-sent)$"))]
@@ -82,7 +82,7 @@ impl Tool for DeliveryResolve {
 }
 
 #[derive(Deserialize, JsonSchema)]
-pub struct RuntimeStatus {}
+struct RuntimeStatus {}
 
 impl Tool for RuntimeStatus {
     const NAME: &'static str = "runtime_status";
@@ -107,7 +107,7 @@ impl Tool for RuntimeStatus {
 }
 
 #[derive(Deserialize, JsonSchema)]
-pub struct RuntimePause {}
+struct RuntimePause {}
 
 impl Tool for RuntimePause {
     const LISTED: Listed = Listed::Never;
@@ -124,7 +124,7 @@ impl Tool for RuntimePause {
 }
 
 #[derive(Deserialize, JsonSchema)]
-pub struct RuntimeResume {
+struct RuntimeResume {
     /// True only when the owner asked for this in their own words in this conversation.
     pub owner_asked: bool,
     /// Turn polling the gym's live check-in count on (true) or off (false); omit to leave unchanged.
@@ -151,7 +151,6 @@ impl Tool for RuntimeResume {
                     id: 1,
                     recipient: recipient.to_string(),
                     enabled: true,
-                    calendar_writes_enabled: false,
                     crowd_polling_enabled: false,
                 };
                 row.insert(cx.db)?;
@@ -168,14 +167,14 @@ impl Tool for RuntimeResume {
 }
 
 super::action_tool!(
-    pub enum Delivery,
+    enum Delivery,
     "delivery",
     "Inspect proactive Telegram sends or settle an UNKNOWN delivery after the owner checked Telegram.",
     { List(Deliveries), Resolve(DeliveryResolve) }
 );
 
 super::action_tool!(
-    pub enum Runtime,
+    enum Runtime,
     "runtime",
     "Pause reminders/planning ticks, or resume them (and toggle crowd polling with owner_asked: true).",
     { Pause(RuntimePause), Resume(RuntimeResume) }

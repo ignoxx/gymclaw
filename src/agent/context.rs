@@ -15,7 +15,7 @@ use crate::time::Ts;
 use crate::tools::meta;
 
 /// The whole standing instruction. Tool descriptions carry the how-to; this carries who and why.
-pub const SYSTEM_PROMPT: &str = "\
+const SYSTEM_PROMPT: &str = "\
 You are gymclaw, the private gym coach of one owner, in a Telegram DM. The database is the truth; your tools read and change it.
 
 Voice: a sharp training partner texting at 6am — natural, direct, dry wit, never robotic or preachy. \
@@ -90,7 +90,7 @@ pub fn system(db: &Connection, now: Ts) -> Result<(String, String, Vec<String>)>
     Ok((out, format!("\n\n## Now\n{now_state}"), shown))
 }
 
-/// Minimal system prompt for scheduled `extension.trigger` turns: no 28-tool catalog, no DB schema,
+/// Minimal system prompt for scheduled `extension.trigger` turns: no full tool catalog, no DB schema,
 /// and no unrelated conversation history. Keeps reminder turns tiny (~2k tokens), prevents chat bleed,
 /// and returns empty `shown` so a scoped trigger turn never settles unrelated open issues.
 pub fn trigger_system(db: &Connection, now: Ts) -> Result<(String, String, Vec<String>)> {

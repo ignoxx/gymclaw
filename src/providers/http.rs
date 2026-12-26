@@ -24,7 +24,7 @@ pub enum Body {
 }
 
 /// Default upper bound on response body bytes read into memory (16 MiB).
-pub const DEFAULT_MAX_BYTES: usize = 16 * 1024 * 1024;
+const DEFAULT_MAX_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Clone, Debug)]
 pub struct Request {
