@@ -2,10 +2,8 @@
    Exercises tab (plan targets), which edit through gymclaw's own tools. Made first for Telegram: the bot's
    menu button opens it as a Mini App (see "Telegram" below); a browser gets the same page. */
 const SVG = 'http://www.w3.org/2000/svg';
-const WEEKDAYS = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
 let restTimer = null;
 let state = null;
-let selectedExercise = null;
 const now = () => Date.now();
 // CSS class from a data value, always prefixed: ('crowd', 'A few') → 'crowd-a-few'. A bare value can
 // collide with a layout class (crowd "Empty" picked up the `.empty` placeholder margin).
@@ -100,7 +98,7 @@ function syncMain() {
   else tgTry(() => tg.MainButton.hide());
   if (tgHas('6.2')) tgTry(() => (dirtyForm ? tg.enableClosingConfirmation() : tg.disableClosingConfirmation()));
 }
-function markDirty(form, label) { form.dataset.label = label; dirtyForm = form; syncMain(); }
+window.markDirty = (form, label) => { form.dataset.label = label; dirtyForm = form; syncMain(); };
 function clearDirty() { dirtyForm = null; tg?.MainButton.hideProgress(); syncMain(); }
 
 let active = true;
@@ -177,34 +175,6 @@ function holdToRepeat(button, bump, delay = 450, interval = 110) {
   return stop;
 }
 
-function openSheet(extraClass = '') {
-  const dialog = document.getElementById('ex-detail');
-  const sheet = el('div', extraClass ? `ex-sheet ${extraClass}` : 'ex-sheet');
-  dialog.replaceChildren(sheet);
-  sheet.append(btn('ex-close', '×', closeSheet, { 'aria-label': 'Close' }));
-  return { dialog, sheet };
-}
-
-function showSheet(dialog, clear = true) {
-  if (!dialog.open) dialog.showModal();
-  syncBack();
-  if (clear) clearDirty();
-}
-
-async function runTool(name, payload, okMsg, onDone) {
-  try {
-    await toolCall(name, payload);
-    haptic.done();
-    if (onDone) onDone();
-    if (okMsg) toast(okMsg);
-    return true;
-  } catch (e) {
-    haptic.done(false);
-    toast(e.message, true);
-    return false;
-  }
-}
-
 function svgEl(tag, attributes) {
   const node = document.createElementNS(SVG, tag);
   Object.entries(attributes).forEach(([key, value]) => node.setAttribute(key, String(value)));
@@ -229,8 +199,6 @@ const KG_PER_LB = 0.45359237;
 const isLb = () => state?.unit === 'lb';
 const weightUnit = () => isLb() ? 'lb' : 'kg';
 const toDisplay = kg => kg === null || kg === undefined ? kg : isLb() ? Math.round((kg / KG_PER_LB) * 2) / 2 : kg;
-const toDisplayBody = kg => kg === null || kg === undefined ? kg : isLb() ? Math.round((kg / KG_PER_LB) * 10) / 10 : kg;
-const bodyWeightText = kg => `${Number(toDisplayBody(kg))} ${weightUnit()}`;
 const toKg = v => v === null || v === undefined ? v : isLb() ? Math.round(v * KG_PER_LB * 100) / 100 : v;
 const tonnes = kg => {
   if (isLb()) { const lb = kg / KG_PER_LB; return lb >= 1000 ? `${(lb / 1000).toFixed(1)}k lb` : `${Math.round(lb)} lb`; }
@@ -1017,11 +985,8 @@ function renderWorkout(focus, workout, prevQueueScroll = null) {
     const matches = live.swap?.ref === pendingSwapRef;
     pendingSwapRef = null;
     history.replaceState(null, '', `${location.pathname}${location.hash}`);
-    if (matches) openSwapPicker(live.swap);
-    else {
-      closeAfterSwap = false;
-      toast('That exercise has moved on.');
-    }
+    if (matches) openSwapPicker(live.swap, true);
+    else toast('That exercise has moved on.');
   }
   const queue = el('div', 'queue');
   for (const exercise of workout.exercises) {
@@ -1058,14 +1023,12 @@ function renderWorkout(focus, workout, prevQueueScroll = null) {
 
 /* Machine taken: open the tiered swap picker sheet, or defer / skip right from the live card. */
 let pendingSwapRef = new URLSearchParams(location.search).get('swap');
-let closeAfterSwap = Boolean(pendingSwapRef);
 
 function renderSwap(focus, swap, waitingOnly) {
   const row = el('div', 'live-actions swap-bar');
   row.append(btn('chip swap-open', waitingOnly ? 'Swap for another exercise' : 'Swap exercise', () => {
     haptic.select();
-    closeAfterSwap = false;
-    openSwapPicker(swap);
+    openSwapPicker(swap, false);
   }));
   if (!waitingOnly) {
     if (swap.later) row.append(actionButton({ text: 'Do it later', data: swap.later }));
@@ -1203,19 +1166,6 @@ function renderToday(data) {
 const duration = seconds => [[Math.floor(seconds / 3600), 'h'], [Math.floor(seconds % 3600 / 60), 'min'], [seconds % 60, 's']]
   .filter(([n]) => n).map(([n, unit]) => `${n} ${unit}`).join(' ') || '0 s';
 
-/* Runs one gymclaw tool (the server allows a few), then reloads the state; true if that reload
-   worked. A refused call throws with the domain's message, e.g. why a plan edit is invalid. */
-async function toolCall(tool, args) {
-  const response = await fetch(`/api/${tool}`, { method: 'POST', headers: apiHeaders({ 'Content-Type': 'application/json' }), body: JSON.stringify(args) });
-  if (!response.ok) {
-    const body = await response.json().catch(() => null);
-    // The first line is the reason; the rest is retry advice for the agent.
-    throw new Error(body?.error?.message?.split('\n')[0] || `${tool} failed`);
-  }
-  return refresh();
-}
-
-
 /* Lazy loader for secondary tabs and detail/swap sheets (web/extra.js). */
 let extraPromise = null;
 function loadExtra() {
@@ -1232,7 +1182,7 @@ function loadExtra() {
   return extraPromise;
 }
 const openExercise = of => loadExtra().then(x => x.openExercise(of));
-const openSwapPicker = swap => loadExtra().then(x => x.openSwapPicker(swap));
+const openSwapPicker = (swap, closeAfter = false) => loadExtra().then(x => x.openSwapPicker(swap, closeAfter));
 
 /* ---------- Shell ---------- */
 
@@ -1370,11 +1320,8 @@ async function refresh() {
       const matches = swap?.ref === pendingSwapRef;
       pendingSwapRef = null;
       history.replaceState(null, '', `${location.pathname}${location.hash}`);
-      if (matches) openSwapPicker(swap);
-      else {
-        closeAfterSwap = false;
-        toast(data.workout ? 'That exercise has moved on.' : 'That workout has ended.');
-      }
+      if (matches) openSwapPicker(swap, true);
+      else toast(data.workout ? 'That exercise has moved on.' : 'That workout has ended.');
     }
     failures = 0;
     document.getElementById('load-error').hidden = true;

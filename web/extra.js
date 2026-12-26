@@ -1,9 +1,53 @@
 /* Secondary tabs (Progress, History, Exercises, Settings/Memory) and detail/swap sheets.
    Loaded asynchronously after Today paints so initial Mini App load only parses Today's code. */
 (() => {
+const WEEKDAYS = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
+let selectedExercise = null;
+const toDisplayBody = kg => kg === null || kg === undefined ? kg : isLb() ? Math.round((kg / KG_PER_LB) * 10) / 10 : kg;
+const bodyWeightText = kg => `${Number(toDisplayBody(kg))} ${weightUnit()}`;
+
+/* Runs one gymclaw tool (the server allows a few), then reloads the state; true if that reload
+   worked. A refused call throws with the domain's message, e.g. why a plan edit is invalid. */
+async function toolCall(tool, args) {
+  const response = await fetch(`/api/${tool}`, { method: 'POST', headers: apiHeaders({ 'Content-Type': 'application/json' }), body: JSON.stringify(args) });
+  if (!response.ok) {
+    const body = await response.json().catch(() => null);
+    // The first line is the reason; the rest is retry advice for the agent.
+    throw new Error(body?.error?.message?.split('\n')[0] || `${tool} failed`);
+  }
+  return refresh();
+}
+
+function openSheet(extraClass = '') {
+  const dialog = document.getElementById('ex-detail');
+  const sheet = el('div', extraClass ? `ex-sheet ${extraClass}` : 'ex-sheet');
+  dialog.replaceChildren(sheet);
+  sheet.append(btn('ex-close', '×', closeSheet, { 'aria-label': 'Close' }));
+  return { dialog, sheet };
+}
+
+function showSheet(dialog, clear = true) {
+  if (!dialog.open) dialog.showModal();
+  syncBack();
+  if (clear) clearDirty();
+}
+
+async function runTool(name, payload, okMsg, onDone) {
+  try {
+    await toolCall(name, payload);
+    haptic.done();
+    if (onDone) onDone();
+    if (okMsg) toast(okMsg);
+    return true;
+  } catch (e) {
+    haptic.done(false);
+    toast(e.message, true);
+    return false;
+  }
+}
 
 /* Tiered swap picker sheet: top picks → same primary muscle → broader/related → full catalog search. */
-function openSwapPicker(swap) {
+function openSwapPicker(swap, closeAfter = false) {
   const { dialog, sheet } = openSheet('swap-sheet');
   const head = el('div', 'swap-head');
   const title = el('h2', 'title', `Swap ${swap.exercise || 'exercise'}`);
@@ -16,8 +60,7 @@ function openSwapPicker(swap) {
   const pick = async data => {
     haptic.select();
     dialog.close();
-    const shouldClose = closeAfterSwap && Boolean(tg);
-    closeAfterSwap = false;
+    const shouldClose = closeAfter && Boolean(tg);
     const ok = await coachTap(data);
     if (shouldClose && ok) tgTry(() => tg.close());
   };
