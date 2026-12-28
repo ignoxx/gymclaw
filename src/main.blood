@@ -368,7 +368,7 @@ priv fn cmd_doctor() -> std.json.Value needs {
 }
 
 priv fn cmd_serve() needs {
-    std.tasks.Tasks, http.Client, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs,
+    http.Client, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs,
     std.sys.Random, std.sys.Stdio, gymclaw.db.sqlite.Sqlite3, gymclaw.agent.turnlog.SqliteSession, std.Unsafe,
 } fails { gymclaw.error.Error } {
     let cfg = gymclaw.config.from_env()?
@@ -413,7 +413,7 @@ priv fn cmd_serve() needs {
 }
 
 priv fn dispatch(args: [str]) -> u8 needs {
-    std.tasks.Tasks, http.Client, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs,
+    http.Client, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs,
     std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio,
     gymclaw.db.sqlite.Sqlite3, gymclaw.agent.turnlog.SqliteSession, std.Unsafe,
 } {
@@ -702,10 +702,9 @@ priv fn dispatch(args: [str]) -> u8 needs {
 pub fn main() -> u8 {
     provide {
         std.sys.Host,
-        std.tasks.PoolTasks,
         http.DnsLookup,
         http.tls.Live,
-        http.Client.Live,
+        http.ClientFetch(http.ClientFetchConfig.default()),
         gymclaw.db.sqlite.Sqlite3,
         gymclaw.agent.turnlog.SqliteSession,
         std.Unsafe,

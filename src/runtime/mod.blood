@@ -52,7 +52,7 @@ pub fn open(opts: OpenOptions, started_at: gymclaw.time.Ts) -> Runtime {
 pub fn run_until_stopped(
     move rt: Runtime,
     stop: std.sync.Atomic<bool>,
-) needs { std.tasks.Tasks, http.Client, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, gymclaw.telegram.Telegram, gymclaw.runtime.bot.TurnRunner, std.Unsafe } {
+) needs { http.Client, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, gymclaw.telegram.Telegram, gymclaw.runtime.bot.TurnRunner, std.Unsafe } {
     let offset: i64 = 0
     let last_tick_at: Option<gymclaw.time.Ts> = .None
     let next_job_at: gymclaw.time.Ts = rt.started_at
@@ -97,7 +97,7 @@ pub fn run_until_stopped(
                 }
             }
             .Err(_) => {
-                try { std.tasks.sleep(std.time.Duration { ns: 2_000_000_000i64 })? } catch { _ => break }
+                std.time.sleep(std.time.Duration { ns: 2_000_000_000i64 })
             }
         }
         let step_now = gymclaw.time.Ts.now()
@@ -110,11 +110,7 @@ pub fn run_until_stopped(
         try { rt.bot.event_turn(step_now)? } catch { _ => {} }
 
         if !stop.load(std.sync.Ordering.Acquire) {
-            try {
-                std.tasks.sleep(std.time.Duration { ns: gymclaw.runtime.bot.APP_POLL_MS * 1_000_000 })?
-            } catch {
-                _ => break
-            }
+            std.time.sleep(std.time.Duration { ns: gymclaw.runtime.bot.APP_POLL_MS * 1_000_000 })
         }
     }
 }

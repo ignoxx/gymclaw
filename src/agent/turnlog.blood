@@ -23,7 +23,7 @@ priv const SQLITE_BLOB: i32 = 4
 priv const SQLITE_NULL: i32 = 5
 priv const SQLITE_CHANGESET_ABORT: i32 = 2
 
-pub extern service SqliteSession {
+pub shareable extern service SqliteSession {
     fn total_changes(db: u64) -> i32 = "sqlite3_total_changes"
     fn free_ptr(ptr: u64) = "sqlite3_free"
     fn session_create(db: u64, z_db: std.ffi.CStr, mut out_session: u64) -> i32 = "sqlite3session_create"

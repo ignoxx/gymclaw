@@ -35,7 +35,7 @@ pub struct RawStmt {
     priv raw: u64
 }
 
-extern service Sqlite3 {
+pub shareable extern service Sqlite3 {
     fn open_v2(filename: std.ffi.CStr, mut out_db: u64, flags: i32, vfs: Option<std.ffi.CStr>) -> i32 = "sqlite3_open_v2"
     fn close_v2(db: u64) -> i32 = "sqlite3_close_v2"
     fn busy_timeout(db: u64, ms: i32) -> i32 = "sqlite3_busy_timeout"
