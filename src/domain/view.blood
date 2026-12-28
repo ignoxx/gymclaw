@@ -1,0 +1,246 @@
+/// What the coach shows in Telegram. Produced by the training domain, rendered by `telegram.coach`.
+namespace gymclaw.domain.view
+
+/// Inline button whose callback data is `gc:<action>:<ref>` (<= 64 bytes), handled without the model.
+@derive(Eq, Show)
+pub struct Button {
+    pub text: str
+    pub data: str
+}
+
+pub fn Button.to_json(b: Button) -> std.json.Value {
+    gymclaw.json_util.obj_val([
+        ("text", gymclaw.json_util.str_val(b.text)),
+        ("data", gymclaw.json_util.str_val(b.data)),
+    ])
+}
+
+pub fn Button.from_json(v: std.json.Value) -> Button fails { gymclaw.error.Error } {
+    let text = gymclaw.json_util.get_str(v, "text") ?? ""
+    let data = gymclaw.json_util.get_str(v, "data") ?? ""
+    Button { text, data }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum CardKind {
+    Set
+    /// Countdown; deleted when the next set card arrives.
+    Rest
+    /// Swap option; deleted once the owner picks or the workout moves on.
+    Option
+    /// Session overview image. The photo goes out alone; `text` is for chat history and the agent.
+    Preview
+    /// A finished workout's summary; edited in place when its sets change afterwards.
+    Finish
+    Other
+}
+
+pub fn CardKind.default() -> CardKind {
+    CardKind.Set
+}
+
+pub fn CardKind.as_str(k: CardKind) -> str {
+    match k {
+        .Set => "set"
+        .Rest => "rest"
+        .Option => "option"
+        .Preview => "preview"
+        .Finish => "finish"
+        .Other => "other"
+    }
+}
+
+pub fn CardKind.parse(s: str) -> CardKind {
+    match s {
+        "set" => .Set
+        "rest" => .Rest
+        "option" => .Option
+        "preview" => .Preview
+        "finish" => .Finish
+        _ => .Other
+    }
+}
+
+@derive(Eq, Show)
+pub struct Card {
+    pub text: str
+    /// Local PNG path sent as a photo with `text` as its caption (no caption for previews).
+    pub photo: Option<str>
+    pub buttons: Vec<Vec<Button>>
+    /// Rest cards count down to this.
+    pub rest_until: Option<gymclaw.time.Ts>
+    pub kind: CardKind
+    /// Animated Telegram effect played when the card arrives (`EFFECT_*`).
+    pub effect: Option<str>
+    /// The workout this card is about (set, rest and finish cards).
+    pub workout_id: Option<str>
+    /// The `workout_exercise` this card is about (set and rest cards).
+    pub exercise_id: Option<str>
+}
+
+pub fn Card.default() -> Card {
+    Card {
+        text: "",
+        photo: .None,
+        buttons: [],
+        rest_until: .None,
+        kind: CardKind.Set,
+        effect: .None,
+        workout_id: .None,
+        exercise_id: .None,
+    }
+}
+
+/// `chat_message.meta_json` once the card is sent: its kind and the workout/exercise it is about,
+/// so a reply to it or a later correction finds the rows behind the Telegram message.
+pub fn Card.meta(c: Card) -> std.json.Value {
+    let pairs: Vec<(str, std.json.Value)> = [
+        ("kind", gymclaw.json_util.str_val("coach")),
+        ("card", gymclaw.json_util.str_val(c.kind.as_str())),
+    ]
+    if c.workout_id is .Some(id) {
+        pairs.push(("workout_id", gymclaw.json_util.str_val(id)))
+    }
+    if c.exercise_id is .Some(id) {
+        pairs.push(("exercise_id", gymclaw.json_util.str_val(id)))
+    }
+    gymclaw.json_util.obj_val(move pairs)
+}
+
+priv fn buttons_to_json(rows: Vec<Vec<Button>>) -> std.json.Value {
+    let out: Vec<std.json.Value> = []
+    for i in 0..rows.len() {
+        let row_vals: Vec<std.json.Value> = []
+        for j in 0..rows[i].len() {
+            row_vals.push(rows[i][j].to_json())
+        }
+        out.push(gymclaw.json_util.list_val(move row_vals))
+    }
+    gymclaw.json_util.list_val(move out)
+}
+
+pub fn Card.to_json(c: Card) -> std.json.Value {
+    let rest_val = match c.rest_until {
+        .Some(ts) => gymclaw.json_util.str_val(ts.iso())
+        .None => gymclaw.json_util.null_val()
+    }
+    gymclaw.json_util.obj_val([
+        ("text", gymclaw.json_util.str_val(c.text)),
+        ("photo", gymclaw.json_util.opt_str_val(c.photo)),
+        ("buttons", buttons_to_json(c.buttons)),
+        ("rest_until", rest_val),
+        ("kind", gymclaw.json_util.str_val(c.kind.as_str())),
+        ("effect", gymclaw.json_util.opt_str_val(c.effect)),
+        ("workout_id", gymclaw.json_util.opt_str_val(c.workout_id)),
+        ("exercise_id", gymclaw.json_util.opt_str_val(c.exercise_id)),
+    ])
+}
+
+/// An already-sent card shown anew in place (its workout's sets changed). Old messages can be gone;
+/// a failed edit is logged and skipped.
+@derive(Eq, Show)
+pub struct Edit {
+    pub message_id: i64
+    pub card: Card
+}
+
+pub fn Edit.to_json(e: Edit) -> std.json.Value {
+    gymclaw.json_util.obj_val([
+        ("message_id", gymclaw.json_util.i64_val(e.message_id)),
+        ("card", e.card.to_json()),
+    ])
+}
+
+/// One coach step (see `telegram.coach` for how each flag renders).
+@derive(Eq, Show)
+pub struct CoachView {
+    /// False: not a coach message (e.g. typed text that isn't a set); the agent gets it.
+    pub handled: bool
+    /// Reaction on the owner's typed set.
+    pub react: Option<str>
+    /// Appended to the retired card ("✅ 10 × 40 kg").
+    pub ack: Option<str>
+    pub cards: Vec<Card>
+    /// Delete the live card and extras instead of retiring them with the ack.
+    pub delete: bool
+    /// Same message, new content (e.g. rest shortened).
+    pub refresh: bool
+    /// Leave the current cards as they are.
+    pub keep: bool
+    /// Drop swap options and restore the live card's buttons.
+    pub restore: bool
+    /// Cards are their own messages (previews); the live card stays.
+    pub standalone: bool
+    /// Swap menu: the live card's buttons become these, `cards` are the options below it.
+    pub live_buttons: Option<Vec<Vec<Button>>>
+    /// Earlier messages to re-render, before anything else; the live card is left as it is.
+    pub edits: Vec<Edit>
+}
+
+pub fn CoachView.default() -> CoachView {
+    CoachView {
+        handled: false,
+        react: .None,
+        ack: .None,
+        cards: [],
+        delete: false,
+        refresh: false,
+        keep: false,
+        restore: false,
+        standalone: false,
+        live_buttons: .None,
+        edits: [],
+    }
+}
+
+pub fn CoachView.to_json(v: CoachView) -> std.json.Value {
+    let cards_out: Vec<std.json.Value> = []
+    for i in 0..v.cards.len() {
+        cards_out.push(v.cards[i].to_json())
+    }
+    let live_val = match v.live_buttons {
+        .Some(rows) => buttons_to_json(rows)
+        .None => gymclaw.json_util.null_val()
+    }
+    let edits_out: Vec<std.json.Value> = []
+    for i in 0..v.edits.len() {
+        edits_out.push(v.edits[i].to_json())
+    }
+    gymclaw.json_util.obj_val([
+        ("handled", gymclaw.json_util.bool_val(v.handled)),
+        ("react", gymclaw.json_util.opt_str_val(v.react)),
+        ("ack", gymclaw.json_util.opt_str_val(v.ack)),
+        ("cards", gymclaw.json_util.list_val(move cards_out)),
+        ("delete", gymclaw.json_util.bool_val(v.delete)),
+        ("refresh", gymclaw.json_util.bool_val(v.refresh)),
+        ("keep", gymclaw.json_util.bool_val(v.keep)),
+        ("restore", gymclaw.json_util.bool_val(v.restore)),
+        ("standalone", gymclaw.json_util.bool_val(v.standalone)),
+        ("live_buttons", live_val),
+        ("edits", gymclaw.json_util.list_val(move edits_out)),
+    ])
+}
+
+test "card kind and meta json" {
+    assert CardKind.default() == CardKind.Set
+    assert CardKind.parse("finish") == CardKind.Finish
+    assert CardKind.parse("unknown_future_kind") == CardKind.Other
+    let c = Card {
+        text: "Bench",
+        photo: .None,
+        buttons: [[Button { text: "OK", data: "gc:log:12345678:80:8" }]],
+        rest_until: .None,
+        kind: CardKind.Set,
+        effect: .None,
+        workout_id: .Some("w1"),
+        exercise_id: .Some("e1"),
+    }
+    let m = c.meta()
+    assert gymclaw.json_util.get_str(m, "kind") == .Some("coach")
+    assert gymclaw.json_util.get_str(m, "card") == .Some("set")
+    assert gymclaw.json_util.get_str(m, "workout_id") == .Some("w1")
+    assert gymclaw.json_util.get_str(m, "exercise_id") == .Some("e1")
+    let v = CoachView.default()
+    assert !v.handled
+    assert gymclaw.json_util.get_bool(v.to_json(), "handled") == .Some(false)
+}

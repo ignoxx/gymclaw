@@ -1,0 +1,240 @@
+/// Durable session reminders. The runtime scheduler fires them.
+namespace gymclaw.domain.notifications
+
+priv struct JobSpec {
+    reminder: gymclaw.db.models.SessionReminder
+    kind: gymclaw.db.models.JobKind
+    due_at: gymclaw.time.Ts
+    message: str
+}
+
+priv fn job_from_row(row: gymclaw.db.sqlite.Row) -> gymclaw.db.models.NotificationJob fails { gymclaw.error.Error } {
+    gymclaw.db.models.NotificationJob {
+        id: row.get_str(0)?,
+        kind: gymclaw.db.models.JobKind.parse(row.get_str(1)?)?,
+        workout_session_id: row.get_opt_str(2)?,
+        planned_session_id: row.get_opt_str(3)?,
+        set_log_id: row.get_opt_str(4)?,
+        due_at: row.get_ts(5)?,
+        status: gymclaw.db.models.JobStatus.parse(row.get_str(6)?)?,
+        payload_json: row.get_json(7)?,
+        handled_at: row.get_opt_ts(8)?,
+    }
+}
+
+priv const JOB_COLS: str = "id, kind, workout_session_id, planned_session_id, set_log_id, due_at, status, payload_json, handled_at"
+
+/// Cancel a planned session's pending reminders.
+pub fn cancel_session_jobs(
+    db: gymclaw.db.sqlite.Connection,
+    session_id: str,
+    now: gymclaw.time.Ts,
+) needs { gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
+    let _ = db.execute(
+        "UPDATE notification_job SET status = 'CANCELLED', handled_at = ?1 WHERE planned_session_id = ?2 AND status = 'PENDING'",
+        [gymclaw.db.sqlite.val_ts(now), gymclaw.db.sqlite.val_text(session_id)],
+    )?
+}
+
+priv fn contains_reminder(list: [gymclaw.db.models.SessionReminder], target: gymclaw.db.models.SessionReminder) -> bool {
+    for i in 0..list.len() {
+        if list[i] == target {
+            return true
+        }
+    }
+    false
+}
+
+/// Enabled session reminders (from `profile.session_reminders`) for a committed session, once per revision.
+pub fn schedule_session_jobs(
+    db: gymclaw.db.sqlite.Connection,
+    session: gymclaw.db.models.PlannedSession,
+    now: gymclaw.time.Ts,
+) needs { std.sys.Env, std.sys.Clock, std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+    if session.status != gymclaw.db.models.SessionStatus.Committed {
+        return
+    }
+    if gymclaw.domain.availability.session_blocked(db, session)? {
+        cancel_session_jobs(db, session.id, now)?
+        return
+    }
+    let reminders = gymclaw.domain.profile.get_profile(db)?.session_reminders
+    let all: Vec<JobSpec> = [
+        JobSpec {
+            reminder: gymclaw.db.models.SessionReminder.GetReady,
+            kind: gymclaw.db.models.JobKind.GetReady,
+            due_at: session.prep_start_at,
+            message: "Gym soon. Start getting ready now.",
+        },
+        JobSpec {
+            reminder: gymclaw.db.models.SessionReminder.Leave,
+            kind: gymclaw.db.models.JobKind.Leave,
+            due_at: session.leave_home_at,
+            message: "Leave now. Gym session starts soon.",
+        },
+        JobSpec {
+            reminder: gymclaw.db.models.SessionReminder.Start,
+            kind: gymclaw.db.models.JobKind.SessionStart,
+            due_at: session.planned_start_at,
+            message: "Gym session begins. Tap Start when you're there.",
+        },
+    ]
+    let desired: Vec<JobSpec> = []
+    for i in 0..all.len() {
+        if contains_reminder(reminders.view_of(), all[i].reminder) {
+            desired.push(all[i].clone())
+        }
+    }
+
+    // Cancel pending jobs from an older revision or for a reminder kind the owner turned off.
+    let old_rows = db.query(
+        "SELECT $JOB_COLS FROM notification_job WHERE planned_session_id = ?1 AND status = 'PENDING' ORDER BY rowid",
+        [gymclaw.db.sqlite.val_text(session.id)],
+    )?
+    for i in 0..old_rows.len() {
+        let old = job_from_row(old_rows[i])?
+        let rev_match = gymclaw.json_util.get_i64(old.payload_json, "revision") == .Some(session.source_revision)
+        let matches_desired = false
+        if rev_match {
+            for j in 0..desired.len() {
+                if old.kind == desired[j].kind && old.due_at == desired[j].due_at {
+                    matches_desired = true
+                    break
+                }
+            }
+        }
+        if !matches_desired {
+            let _ = db.execute(
+                "UPDATE notification_job SET status = 'CANCELLED', handled_at = ?1 WHERE id = ?2",
+                [gymclaw.db.sqlite.val_ts(now), gymclaw.db.sqlite.val_text(old.id)],
+            )?
+        }
+    }
+
+    let existing_rows = db.query(
+        "SELECT $JOB_COLS FROM notification_job WHERE planned_session_id = ?1",
+        [gymclaw.db.sqlite.val_text(session.id)],
+    )?
+    let existing: Vec<gymclaw.db.models.NotificationJob> = []
+    for i in 0..existing_rows.len() {
+        existing.push(job_from_row(existing_rows[i])?)
+    }
+
+    for i in 0..desired.len() {
+        let spec = desired[i]
+        if spec.due_at <= now {
+            continue
+        }
+        let already = false
+        for j in 0..existing.len() {
+            let ex = existing[j]
+            if ex.kind == spec.kind
+                && ex.due_at == spec.due_at
+                && ex.status != gymclaw.db.models.JobStatus.Cancelled
+                && gymclaw.json_util.get_i64(ex.payload_json, "revision") == .Some(session.source_revision)
+            {
+                already = true
+                break
+            }
+        }
+        if already {
+            continue
+        }
+        let payload = gymclaw.json_util.obj_val([
+            ("session_id", gymclaw.json_util.str_val(session.id)),
+            ("revision", gymclaw.json_util.i64_val(session.source_revision)),
+            ("instruction", gymclaw.json_util.str_val(spec.message)),
+        ])
+        let _ = db.execute(
+            "INSERT INTO notification_job (id, kind, workout_session_id, planned_session_id, set_log_id, due_at, status, payload_json, handled_at) VALUES (?1, ?2, NULL, ?3, NULL, ?4, 'PENDING', ?5, NULL)",
+            [
+                gymclaw.db.sqlite.val_text(gymclaw.db.new_id()),
+                gymclaw.db.sqlite.val_text(spec.kind.as_str()),
+                gymclaw.db.sqlite.val_text(session.id),
+                gymclaw.db.sqlite.val_ts(spec.due_at),
+                gymclaw.db.sqlite.val_text(payload.encode()),
+            ],
+        )?
+    }
+}
+
+test "schedule_session_jobs reconciles revisions, reminders, and blocks" {
+    provide { std.sys.Host, gymclaw.db.sqlite.Sqlite3, std.Unsafe } {
+        let db = gymclaw.db.test_db()?
+        defer db.close()
+        let now = gymclaw.time.Ts.parse("2026-10-12T08:00:00Z", .None)?
+        let start = now.hours(4)
+        let session = gymclaw.db.models.PlannedSession {
+            id: "sess-1",
+            week_id: "2026-10-12",
+            workout_template_id: .None,
+            workout_plan_json: gymclaw.json_util.empty_obj(),
+            status: gymclaw.db.models.SessionStatus.Committed,
+            planned_start_at: start,
+            planned_end_at: start.mins(60),
+            prep_start_at: start.mins(-35),
+            leave_home_at: start.mins(-20),
+            user_locked: false,
+            source_revision: 1,
+            created_at: now,
+            updated_at: now,
+            follows_session_id: .None,
+        }
+        // Insert planned_session for FK integrity.
+        let _ = db.execute(
+            "INSERT INTO planned_session (id, week_id, workout_template_id, workout_plan_json, status, planned_start_at, planned_end_at, prep_start_at, leave_home_at, user_locked, source_revision, created_at, updated_at, follows_session_id) VALUES (?1, ?2, NULL, '{}', 'COMMITTED', ?3, ?4, ?5, ?6, 0, 1, ?7, ?7, NULL)",
+            [
+                gymclaw.db.sqlite.val_text(session.id),
+                gymclaw.db.sqlite.val_text(session.week_id),
+                gymclaw.db.sqlite.val_ts(session.planned_start_at),
+                gymclaw.db.sqlite.val_ts(session.planned_end_at),
+                gymclaw.db.sqlite.val_ts(session.prep_start_at),
+                gymclaw.db.sqlite.val_ts(session.leave_home_at),
+                gymclaw.db.sqlite.val_ts(now),
+            ],
+        )?
+
+        // Default profile has ["leave", "no_show"] -> only LEAVE job is created.
+        schedule_session_jobs(db, session, now)?
+        let count1 = db.query_i64("SELECT count(*) FROM notification_job WHERE planned_session_id = 'sess-1' AND status = 'PENDING'", [])?
+        assert count1 == 1
+        // Re-running is idempotent.
+        schedule_session_jobs(db, session, now)?
+        let count2 = db.query_i64("SELECT count(*) FROM notification_job WHERE planned_session_id = 'sess-1' AND status = 'PENDING'", [])?
+        assert count2 == 1
+
+        // Enable all 3 reminders -> creates GET_READY and SESSION_START alongside LEAVE.
+        let _ = gymclaw.domain.profile.update_profile(
+            db,
+            gymclaw.json_util.obj_val([(
+                "session_reminders",
+                gymclaw.json_util.list_val([
+                    gymclaw.json_util.str_val("get_ready"),
+                    gymclaw.json_util.str_val("leave"),
+                    gymclaw.json_util.str_val("start"),
+                ]),
+            )]),
+        )?
+        schedule_session_jobs(db, session, now)?
+        assert db.query_i64("SELECT count(*) FROM notification_job WHERE planned_session_id = 'sess-1' AND status = 'PENDING'", [])? == 3
+
+        // Bumping revision cancels old jobs and creates 3 fresh ones.
+        session.source_revision = 2
+        schedule_session_jobs(db, session, now)?
+        assert db.query_i64("SELECT count(*) FROM notification_job WHERE planned_session_id = 'sess-1' AND status = 'PENDING'", [])? == 3
+        assert db.query_i64("SELECT count(*) FROM notification_job WHERE planned_session_id = 'sess-1' AND status = 'CANCELLED'", [])? == 3
+
+        // Availability block covering the session cancels all pending jobs.
+        let _ = gymclaw.domain.availability.add(
+            db,
+            start.hours(-1),
+            start.hours(2),
+            gymclaw.db.models.BlockKind.Travel,
+            false,
+            now,
+            "blk-notif",
+        )?
+        schedule_session_jobs(db, session, now)?
+        assert db.query_i64("SELECT count(*) FROM notification_job WHERE planned_session_id = 'sess-1' AND status = 'PENDING'", [])? == 0
+    }
+}

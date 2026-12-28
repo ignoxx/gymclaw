@@ -1,0 +1,1235 @@
+/// Gym crowd: deterministic collection, conservative label calibration and slot signals.
+/// No gym capacity assumption or count->occupancy conversion: the owner's ratings define the
+/// personal score; confidence is heuristic evidence strength, not forecast accuracy.
+namespace gymclaw.domain.crowd
+
+pub const SOURCE: str = "GYM_API"
+pub const METRIC: str = "reported_active_count"
+
+priv const MAX_PAIR_AGE_SECS: i64 = 30 * 60
+priv const HISTORY_HOURS: i64 = 24 * 90
+/// Exponential decay half-life for historical crowd days.
+priv const RECENCY_HALF_LIFE_DAYS: f64 = 21.0
+priv const STALE_AFTER_SECS: i64 = 45 * 60
+/// The owner hears about an outage only after this long without a reading (~4 missed 15-min polls).
+priv const ALERT_AFTER_SECS: i64 = 60 * 60
+
+@derive(Copy, Eq, Show)
+pub struct CrowdReading {
+    pub raw_value: u64
+    pub freshness_seconds: Option<u64>
+}
+
+pub fn CrowdReading.count(raw_value: u64) -> CrowdReading {
+    CrowdReading { raw_value, freshness_seconds: .None }
+}
+
+priv fn rating_score(rating: str) -> Option<f64> {
+    match rating {
+        "EMPTY" => .Some(0.0)
+        "FINE" => .Some(1.0 / 3.0)
+        "BUSY" => .Some(2.0 / 3.0)
+        "PACKED" => .Some(1.0)
+        _ => .None
+    }
+}
+
+priv fn to_upper_ascii(s: str) -> str {
+    let out = ""
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 'a' && b <= 'z' {
+            out.push(std.text.from_scalar((b - 32u8).to_u32()))
+        } else {
+            out.push(s[i..(i + 1)])
+        }
+    }
+    out
+}
+
+priv fn weekday_abbr(w: std.time.Weekday) -> str {
+    match w {
+        .Mon => "Mon"
+        .Tue => "Tue"
+        .Wed => "Wed"
+        .Thu => "Thu"
+        .Fri => "Fri"
+        .Sat => "Sat"
+        .Sun => "Sun"
+    }
+}
+
+priv fn pad2(n: i64) -> str {
+    if n < 10 { "0$n" } else { "$n" }
+}
+
+priv fn round_ties_even(v: f64) -> i64 {
+    let f = std.f64.floor(v)
+    let diff = v - f
+    if diff < 0.5 {
+        f.to_i64()
+    } else if diff > 0.5 {
+        (f + 1.0).to_i64()
+    } else {
+        let fi = f.to_i64()
+        if fi % 2 == 0 { fi } else { fi + 1 }
+    }
+}
+
+/// Whether post-workout cards should ask "How busy was the gym?".
+pub fn should_ask_feedback(
+    db: gymclaw.db.sqlite.Connection,
+) -> bool needs { gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+    if db.query_opt("SELECT crowd_polling_enabled FROM runtime_settings WHERE id = 1", [])? is .Some(r) {
+        if r.get_bool(0)? {
+            return true
+        }
+    }
+    let Some(row) = db.query_opt("SELECT commute_to_gym_minutes, gym_address FROM user_profile WHERE id = 1", [])? else {
+        return true
+    }
+    row.get_i64(0)? > 0 || row.get_opt_str(1)? is .Some(_)
+}
+
+/// Owner-facing word for a 0–1 crowd score.
+pub fn feel(score: Option<f64>) -> Option<str> {
+    let Some(s) = score else { return .None }
+    if s < 1.0 / 6.0 {
+        .Some("Empty")
+    } else if s < 0.5 {
+        .Some("A few")
+    } else if s < 5.0 / 6.0 {
+        .Some("Busy")
+    } else {
+        .Some("Packed")
+    }
+}
+
+pub fn mean(values: [f64]) -> f64 {
+    let sum: f64 = 0.0
+    for i in 0..values.len() {
+        sum += values[i]
+    }
+    sum / values.len().to_f64()
+}
+
+/// Recency-weighted mean of per-day means (`RECENCY_HALF_LIFE_DAYS`).
+pub fn weighted_daily_mean(
+    days: [(std.time.Date, Vec<f64>)],
+    today: std.time.Date,
+) -> Option<(f64, u64)> {
+    let weighted_sum: f64 = 0.0
+    let weight_total: f64 = 0.0
+    let count: u64 = 0
+    let today_num = std.time.days_from_civil(today)
+    for i in 0..days.len() {
+        let (day, values) = days[i]
+        if values.is_empty() {
+            continue
+        }
+        let age_days = std.num.max(today_num - std.time.days_from_civil(day), 0).to_f64()
+        let weight = std.f64.pow(0.5, age_days / RECENCY_HALF_LIFE_DAYS)
+        weighted_sum += mean(values.view_of()) * weight
+        weight_total += weight
+        count += 1
+    }
+    if count > 0 { .Some((weighted_sum / weight_total, count)) } else { .None }
+}
+
+priv fn daily_mean(
+    rows: [gymclaw.db.models.CrowdObservation],
+    now: gymclaw.time.Ts,
+    tz: time.TimeZone,
+) -> Option<(f64, u64)> {
+    let days: Vec<(std.time.Date, Vec<f64>)> = []
+    for i in 0..rows.len() {
+        let day = gymclaw.time.local_datetime(rows[i].observed_at, tz).date
+        let found = false
+        for j in 0..days.len() {
+            if days[j].0 == day {
+                days[j].1.push(rows[i].raw_value)
+                found = true
+                break
+            }
+        }
+        if !found {
+            days.push((day, [rows[i].raw_value]))
+        }
+    }
+    weighted_daily_mean(days.view_of(), gymclaw.time.local_datetime(now, tz).date)
+}
+
+priv struct IsoBlock {
+    lo: f64
+    hi: f64
+    total: f64
+    size: f64
+}
+
+/// Score for a reported count from the owner's labels -> (score, confidence, method).
+pub fn calibrated_count(count: f64, pairs: [(f64, f64)]) -> (Option<f64>, f64, str) {
+    if pairs.is_empty() {
+        return (.None, 0.0, "uncalibrated_reported_count")
+    }
+    if pairs.len() < 10 {
+        let neighbors: Vec<(f64, f64)> = []
+        for i in 0..pairs.len() {
+            neighbors.push(pairs[i])
+        }
+        neighbors.sort_by { a, b =>
+            let da = std.f64.abs(a.0 - count)
+            let db = std.f64.abs(b.0 - count)
+            if da < db { Ordering.Less } else if da > db { Ordering.Greater } else { Ordering.Equal }
+        }
+        let k = std.num.min(neighbors.len(), 3u64)
+        let num: f64 = 0.0
+        let den: f64 = 0.0
+        for i in 0..k {
+            let w = 1.0 / (1.0 + std.f64.abs(neighbors[i].0 - count))
+            num += neighbors[i].1 * w
+            den += w
+        }
+        let distance = std.f64.abs(neighbors[0].0 - count)
+        let conf = std.f64.min(pairs.len().to_f64() / 20.0, 0.35) / (1.0 + distance / 20.0)
+        return (.Some(num / den), conf, "label_neighbor_heuristic")
+    }
+
+    // Pool-adjacent-violators: small monotonic, label-calibrated regression.
+    let grouped: Vec<(f64, Vec<f64>)> = []
+    for i in 0..pairs.len() {
+        let (x, y) = pairs[i]
+        let found = false
+        for j in 0..grouped.len() {
+            if grouped[j].0 == x {
+                grouped[j].1.push(y)
+                found = true
+                break
+            }
+        }
+        if !found {
+            grouped.push((x, [y]))
+        }
+    }
+    grouped.sort_by { a, b =>
+        if a.0 < b.0 { Ordering.Less } else if a.0 > b.0 { Ordering.Greater } else { Ordering.Equal }
+    }
+
+    let blocks: Vec<IsoBlock> = []
+    for i in 0..grouped.len() {
+        let (x, vals) = grouped[i]
+        let sum: f64 = 0.0
+        for j in 0..vals.len() {
+            sum += vals[j]
+        }
+        blocks.push(IsoBlock { lo: x, hi: x, total: sum, size: vals.len().to_f64() })
+        while blocks.len() >= 2 {
+            let l = blocks[blocks.len() - 2]
+            let r = blocks[blocks.len() - 1]
+            if l.total / l.size > r.total / r.size {
+                let _ = try { blocks.pop()? } catch { _ => r }
+                let _ = try { blocks.pop()? } catch { _ => l }
+                blocks.push(IsoBlock { lo: l.lo, hi: r.hi, total: l.total + r.total, size: l.size + r.size })
+            } else {
+                break
+            }
+        }
+    }
+
+    let points: Vec<(f64, f64)> = []
+    for i in 0..blocks.len() {
+        let b = blocks[i]
+        points.push(((b.lo + b.hi) / 2.0, b.total / b.size))
+    }
+    let score = if count <= points[0].0 { points[0].1 } else { points[points.len() - 1].1 }
+    let wi: u64 = 1
+    while wi < points.len() {
+        let (x0, y0) = points[wi - 1]
+        let (x1, y1) = points[wi]
+        if x0 <= count && count <= x1 {
+            score = y0 + (y1 - y0) * (count - x0) / (x1 - x0)
+            break
+        }
+        wi += 1
+    }
+
+    let low = pairs[0].0
+    let high = pairs[0].0
+    for i in 1..pairs.len() {
+        low = std.f64.min(low, pairs[i].0)
+        high = std.f64.max(high, pairs[i].0)
+    }
+    let penalty = if count < low || count > high { 0.5 } else { 1.0 }
+    let n = pairs.len().to_f64()
+    (.Some(score), std.f64.min(n / (n + 10.0), 0.8) * penalty, "personalized_isotonic")
+}
+
+priv fn obs_from_row(row: gymclaw.db.sqlite.Row) -> gymclaw.db.models.CrowdObservation fails { gymclaw.error.Error } {
+    gymclaw.db.models.CrowdObservation {
+        id: row.get_str(0)?,
+        observed_at: row.get_ts(1)?,
+        source: row.get_str(2)?,
+        raw_value: row.get_f64(3)?,
+        freshness_seconds: row.get_opt_i64(4)?,
+        metadata_json: row.get_json(5)?,
+    }
+}
+
+priv fn state_from_row(row: gymclaw.db.sqlite.Row) -> gymclaw.db.models.CrowdSourceState fails { gymclaw.error.Error } {
+    gymclaw.db.models.CrowdSourceState {
+        source: row.get_str(0)?,
+        provider_id: row.get_str(1)?,
+        last_success_at: row.get_opt_ts(2)?,
+        last_failure_at: row.get_opt_ts(3)?,
+        last_error_code: row.get_opt_str(4)?,
+        last_change_at: row.get_opt_ts(5)?,
+        last_raw_value: row.get_opt_f64(6)?,
+        consecutive_failures: row.get_i64(7)?,
+        reliability: row.get_f64(8)?,
+        evidence_count: row.get_i64(9)?,
+    }
+}
+
+priv fn feedback_from_row(row: gymclaw.db.sqlite.Row) -> gymclaw.db.models.CrowdFeedback fails { gymclaw.error.Error } {
+    gymclaw.db.models.CrowdFeedback {
+        id: row.get_str(0)?,
+        workout_session_id: row.get_str(1)?,
+        observed_at: row.get_ts(2)?,
+        rating: row.get_str(3)?,
+        normalized_score: row.get_f64(4)?,
+        features_json: row.get_json(5)?,
+    }
+}
+
+priv const OBS_COLS: str = "id, observed_at, source, raw_value, freshness_seconds, metadata_json"
+priv const STATE_COLS: str = "source, provider_id, last_success_at, last_failure_at, last_error_code, last_change_at, last_raw_value, consecutive_failures, reliability, evidence_count"
+priv const FB_COLS: str = "id, workout_session_id, observed_at, rating, normalized_score, features_json"
+
+/// Evidence loaded once per planning pass; no per-candidate DB queries.
+pub struct CrowdModel {
+    pub now: gymclaw.time.Ts
+    pub zone: time.TimeZone
+    pub observations: Vec<gymclaw.db.models.CrowdObservation>
+    pub labels: Vec<gymclaw.db.models.CrowdFeedback>
+    states: Map<str, gymclaw.db.models.CrowdSourceState>
+    count_pairs: Vec<(f64, f64)>
+}
+
+pub struct Prediction {
+    pub score: Option<f64>
+    pub confidence: f64
+    pub json: std.json.Value
+}
+
+pub fn CrowdModel.new(
+    db: gymclaw.db.sqlite.Connection,
+    now: gymclaw.time.Ts,
+) -> CrowdModel needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+    let tz = gymclaw.domain.profile.get_profile(db)?.tz()
+    let since = now.hours(0 - HISTORY_HOURS)
+    let obs_rows = db.query(
+        "SELECT $OBS_COLS FROM crowd_observation WHERE observed_at <= ?1 AND observed_at >= ?2 ORDER BY observed_at, id",
+        [gymclaw.db.sqlite.val_ts(now), gymclaw.db.sqlite.val_ts(since)],
+    )?
+    let observations: Vec<gymclaw.db.models.CrowdObservation> = []
+    for i in 0..obs_rows.len() {
+        observations.push(obs_from_row(obs_rows[i])?)
+    }
+
+    let fb_rows = db.query(
+        "SELECT $FB_COLS FROM crowd_feedback WHERE observed_at <= ?1 AND observed_at >= ?2 ORDER BY observed_at, id",
+        [gymclaw.db.sqlite.val_ts(now), gymclaw.db.sqlite.val_ts(since)],
+    )?
+    let labels: Vec<gymclaw.db.models.CrowdFeedback> = []
+    for i in 0..fb_rows.len() {
+        let fb = feedback_from_row(fb_rows[i])?
+        let rec = match gymclaw.json_util.get_str(fb.features_json, "recorded_at") {
+            .Some(s) => try { gymclaw.time.Ts.parse(s, .None)? } catch { _ => fb.observed_at }
+            .None => fb.observed_at
+        }
+        if rec <= now {
+            labels.push(fb)
+        }
+    }
+
+    let st_rows = db.query("SELECT $STATE_COLS FROM crowd_source_state", [])?
+    let states: Map<str, gymclaw.db.models.CrowdSourceState> = Map.new()
+    for i in 0..st_rows.len() {
+        let st = state_from_row(st_rows[i])?
+        states.insert(st.source.clone(), st)
+    }
+
+    let count_pairs: Vec<(f64, f64)> = []
+    for i in 0..labels.len() {
+        let fb = labels[i]
+        if fb.features_json.get_view(SOURCE) is .Some(g) {
+            if gymclaw.json_util.get_f64(g.to_owned(), "raw_value") is .Some(raw) {
+                count_pairs.push((raw, fb.normalized_score))
+            }
+        }
+    }
+
+    CrowdModel { now, zone: tz, observations, labels, states, count_pairs }
+}
+
+pub fn CrowdModel.has_data(m: CrowdModel) -> bool {
+    !m.observations.is_empty() || !m.labels.is_empty()
+}
+
+priv fn CrowdModel.same_slot(m: CrowdModel, left: gymclaw.time.Ts, right: gymclaw.time.Ts) -> bool {
+    let l = gymclaw.time.local_datetime(left, m.zone)
+    let r = gymclaw.time.local_datetime(right, m.zone)
+    std.time.weekday(l.date) == std.time.weekday(r.date) && l.time.hour == r.time.hour
+}
+
+/// Typical reported check-ins: same weekday and hour, else the same hour on other days.
+pub fn CrowdModel.expected_count(m: CrowdModel, at: gymclaw.time.Ts) -> Option<std.json.Value> {
+    let hour = gymclaw.time.local_datetime(at, m.zone).time.hour
+    let same: Vec<gymclaw.db.models.CrowdObservation> = []
+    let by_hour: Vec<gymclaw.db.models.CrowdObservation> = []
+    for i in 0..m.observations.len() {
+        let r = m.observations[i]
+        if r.source != SOURCE {
+            continue
+        }
+        if m.same_slot(r.observed_at, at) {
+            same.push(r.clone())
+        }
+        if gymclaw.time.local_datetime(r.observed_at, m.zone).time.hour == hour {
+            by_hour.push(r.clone())
+        }
+    }
+    let (selected, basis) = if same.is_empty() { (by_hour, "hour") } else { (same, "weekday_hour") }
+    let Some((value, days)) = daily_mean(selected.view_of(), m.now, m.zone) else {
+        return .None
+    }
+    .Some(gymclaw.json_util.obj_val([
+        ("count", gymclaw.json_util.i64_val(round_ties_even(value))),
+        ("basis", gymclaw.json_util.str_val(basis)),
+        ("days", gymclaw.json_util.i64_val(days.to_i64())),
+    ]))
+}
+
+pub fn CrowdModel.forecast(m: CrowdModel, at: gymclaw.time.Ts) -> Option<std.json.Value> {
+    let expected = m.expected_count(at)
+    let pred = m.predict(at)
+    if expected is .None && pred.score is .None {
+        return .None
+    }
+    let base = expected ?? gymclaw.json_util.empty_obj()
+    let extra = gymclaw.json_util.obj_val([
+        ("feel", gymclaw.json_util.opt_str_val(feel(pred.score))),
+        ("score", gymclaw.json_util.opt_f64_val(pred.score)),
+        ("confidence", gymclaw.json_util.f64_val(pred.confidence)),
+    ])
+    .Some(gymclaw.json_util.merge_objects(base, extra))
+}
+
+priv fn CrowdModel.signal_feature(m: CrowdModel, source: str, at: gymclaw.time.Ts) -> Option<std.json.Value> {
+    let rows: Vec<gymclaw.db.models.CrowdObservation> = []
+    for i in 0..m.observations.len() {
+        let r = m.observations[i]
+        if r.source == source && r.observed_at <= at {
+            rows.push(r.clone())
+        }
+    }
+    if rows.is_empty() {
+        return .None
+    }
+    let latest = rows[rows.len() - 1]
+    let recent = m.now <= at
+        && at.diff_secs(m.now) <= MAX_PAIR_AGE_SECS
+        && at.diff_secs(latest.observed_at) <= MAX_PAIR_AGE_SECS
+    let selected: Vec<gymclaw.db.models.CrowdObservation> = []
+    let kind = if recent {
+        selected.push(latest.clone())
+        "recent_reported_signal"
+    } else {
+        for i in 0..rows.len() {
+            if m.same_slot(rows[i].observed_at, at) {
+                selected.push(rows[i].clone())
+            }
+        }
+        "locally_collected_slot_history"
+    }
+    let Some((raw, days)) = daily_mean(selected.view_of(), m.now, m.zone) else {
+        return .None
+    }
+    let any_unknown_fresh = false
+    for i in 0..selected.len() {
+        if selected[i].freshness_seconds is .None {
+            any_unknown_fresh = true
+            break
+        }
+    }
+    let freshness_penalty = if any_unknown_fresh { 0.5 } else { 1.0 }
+    let history_confidence = if recent {
+        0.5 * freshness_penalty
+    } else {
+        std.f64.min(days.to_f64() / (days.to_f64() + 5.0), 0.6) * freshness_penalty
+    }
+    let reliability = match m.states.lookup(source) {
+        .Some(st) => {
+            if st.consecutive_failures > 0 {
+                history_confidence = history_confidence * 0.5
+            }
+            st.reliability
+        }
+        .None => 0.5
+    }
+    let (score, cal_conf, method) = calibrated_count(raw, m.count_pairs.view_of())
+    let obs_id: Option<str> = if selected.is_empty() { .None } else { .Some(selected[selected.len() - 1].id.clone()) }
+    .Some(gymclaw.json_util.obj_val([
+        ("raw_value", gymclaw.json_util.f64_val(raw)),
+        ("score", gymclaw.json_util.opt_f64_val(score)),
+        ("confidence", gymclaw.json_util.f64_val(std.f64.min(history_confidence, cal_conf))),
+        ("reliability", gymclaw.json_util.f64_val(reliability)),
+        ("method", gymclaw.json_util.str_val(method)),
+        ("evidence_days", gymclaw.json_util.i64_val(days.to_i64())),
+        ("signal_kind", gymclaw.json_util.str_val(kind)),
+        ("observation_id", gymclaw.json_util.opt_str_val(obs_id)),
+    ]))
+}
+
+pub fn CrowdModel.predict(m: CrowdModel, at: gymclaw.time.Ts) -> Prediction {
+    let feat_pairs: Vec<(str, std.json.Value)> = []
+    let components: Vec<(f64, f64)> = []
+    if m.signal_feature(SOURCE, at) is .Some(feature) {
+        if gymclaw.json_util.get_f64(feature, "score") is .Some(sc) {
+            if gymclaw.json_util.get_f64(feature, "confidence") is .Some(cf) {
+                if cf > 0.0 {
+                    let rel = gymclaw.json_util.get_f64(feature, "reliability") ?? 0.0
+                    components.push((sc, cf * rel))
+                }
+            }
+        }
+        feat_pairs.push((SOURCE, feature))
+    }
+
+    let slot_scores: Vec<f64> = []
+    for i in 0..m.labels.len() {
+        let f = m.labels[i]
+        if f.observed_at <= at && m.same_slot(f.observed_at, at) {
+            slot_scores.push(f.normalized_score)
+        }
+    }
+    if !slot_scores.is_empty() {
+        let cnt = slot_scores.len().to_f64()
+        components.push((mean(slot_scores.view_of()), std.f64.min(cnt / (cnt + 5.0), 0.8)))
+    }
+
+    let weight: f64 = 0.0
+    let wsum: f64 = 0.0
+    for i in 0..components.len() {
+        let (v, w) = components[i]
+        weight += w
+        wsum += v * w
+    }
+    let score: Option<f64> = if weight != 0.0 { .Some(wsum / weight) } else { .None }
+    let confidence = if weight != 0.0 { std.f64.min(weight / (weight + 0.5), 0.85) } else { 0.0 }
+    let instruction = if score is .None {
+        "Crowd unknown; reported count needs arrival labels."
+    } else {
+        "Crowd estimate uses available signals and user labels; confidence is heuristic."
+    }
+    let json = gymclaw.json_util.obj_val([
+        ("at", gymclaw.json_util.str_val(at.iso())),
+        ("score", gymclaw.json_util.opt_f64_val(score)),
+        ("confidence", gymclaw.json_util.f64_val(confidence)),
+        ("score_kind", gymclaw.json_util.str_val("personal_perceived_crowd_proxy")),
+        ("label_evidence", gymclaw.json_util.i64_val(m.labels.len().to_i64())),
+        ("slot_label_evidence", gymclaw.json_util.i64_val(slot_scores.len().to_i64())),
+        ("features", gymclaw.json_util.obj_val(move feat_pairs)),
+        ("instruction", gymclaw.json_util.str_val(instruction)),
+    ])
+    Prediction { score, confidence, json }
+}
+
+/// Clear the bound gym crowd source, its observations and felt-crowd ratings.
+pub fn reset_source(
+    db: gymclaw.db.sqlite.Connection,
+) -> bool needs { gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
+    let s1 = db.execute("DELETE FROM crowd_source_state WHERE source = ?1", [gymclaw.db.sqlite.val_text(SOURCE)])?
+    let s2 = db.execute("DELETE FROM crowd_observation WHERE source = ?1", [gymclaw.db.sqlite.val_text(SOURCE)])?
+    let s3 = db.execute("DELETE FROM crowd_feedback", [])?
+    s1 + s2 + s3 > 0
+}
+
+priv fn get_source_state(
+    db: gymclaw.db.sqlite.Connection,
+    source: str,
+) -> Option<gymclaw.db.models.CrowdSourceState> needs { gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+    let row = db.query_opt(
+        "SELECT $STATE_COLS FROM crowd_source_state WHERE source = ?1",
+        [gymclaw.db.sqlite.val_text(source)],
+    )?
+    match row {
+        .Some(r) => .Some(state_from_row(r)?)
+        .None => .None
+    }
+}
+
+priv fn save_source_state(
+    db: gymclaw.db.sqlite.Connection,
+    st: gymclaw.db.models.CrowdSourceState,
+) needs { gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
+    let _ = db.execute(
+        "UPDATE crowd_source_state SET provider_id = ?2, last_success_at = ?3, last_failure_at = ?4, last_error_code = ?5, last_change_at = ?6, last_raw_value = ?7, consecutive_failures = ?8, reliability = ?9, evidence_count = ?10 WHERE source = ?1",
+        [
+            gymclaw.db.sqlite.val_text(st.source),
+            gymclaw.db.sqlite.val_text(st.provider_id),
+            gymclaw.db.sqlite.val_opt_ts(st.last_success_at),
+            gymclaw.db.sqlite.val_opt_ts(st.last_failure_at),
+            gymclaw.db.sqlite.val_opt_text(st.last_error_code),
+            gymclaw.db.sqlite.val_opt_ts(st.last_change_at),
+            gymclaw.db.sqlite.val_opt_real(st.last_raw_value),
+            gymclaw.db.sqlite.val_int(st.consecutive_failures),
+            gymclaw.db.sqlite.val_real(st.reliability),
+            gymclaw.db.sqlite.val_int(st.evidence_count),
+        ],
+    )?
+}
+
+priv fn bind_source(
+    db: gymclaw.db.sqlite.Connection,
+    source: str,
+    provider_id: str,
+) -> gymclaw.db.models.CrowdSourceState needs { gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+    match get_source_state(db, source)? {
+        .Some(st) => {
+            if st.provider_id != provider_id {
+                fail gymclaw.error.domain("CROWD_SOURCE_MISMATCH", "DB is bound to another crowd studio/provider; use separate DB")
+            }
+            st
+        }
+        .None => {
+            let st = gymclaw.db.models.CrowdSourceState {
+                source: source.clone(),
+                provider_id: provider_id.clone(),
+                last_success_at: .None,
+                last_failure_at: .None,
+                last_error_code: .None,
+                last_change_at: .None,
+                last_raw_value: .None,
+                consecutive_failures: 0,
+                reliability: 0.5,
+                evidence_count: 0,
+            }
+            let _ = db.execute(
+                "INSERT INTO crowd_source_state (source, provider_id, last_success_at, last_failure_at, last_error_code, last_change_at, last_raw_value, consecutive_failures, reliability, evidence_count) VALUES (?1, ?2, NULL, NULL, NULL, NULL, NULL, 0, 0.5, 0)",
+                [gymclaw.db.sqlite.val_text(st.source), gymclaw.db.sqlite.val_text(st.provider_id)],
+            )?
+            st
+        }
+    }
+}
+
+/// Take one reading and store it as an observation. A failed read (Domain error) is recorded and
+/// returned as unavailable. `now` is taken after the fetch when None.
+pub fn poll(
+    db: gymclaw.db.sqlite.Connection,
+    source: str,
+    provider_id: str,
+    fetch: () -> Result<CrowdReading, gymclaw.error.Error>,
+    now_opt: Option<gymclaw.time.Ts>,
+) -> std.json.Value needs { std.sys.Clock, std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+    if get_source_state(db, source)? is .Some(existing) {
+        if existing.provider_id != provider_id {
+            fail gymclaw.error.domain("CROWD_SOURCE_MISMATCH", "DB is bound to another crowd studio/provider; use separate DB")
+        }
+    }
+    let reading_res = fetch()
+    let now = now_opt ?? gymclaw.time.Ts.now()
+    let state = bind_source(db, source, provider_id)?
+    if state.last_success_at is .Some(last) {
+        if now < last {
+            fail gymclaw.error.domain("TIME_REVERSED", "Poll precedes last successful retrieval")
+        }
+    }
+    let reading = match reading_res {
+        .Ok(r) => r
+        .Err(err) => {
+            match err {
+                .Domain { code, .. } => {
+                    state.last_failure_at = .Some(now)
+                    state.last_error_code = .Some(code.clone())
+                    state.consecutive_failures += 1
+                    save_source_state(db, state)?
+                    let ev = gymclaw.domain.events.emit(
+                        db,
+                        "crowd.source_unavailable",
+                        now,
+                        gymclaw.json_util.obj_val([
+                            ("source", gymclaw.json_util.str_val(source)),
+                            ("code", gymclaw.json_util.str_val(code)),
+                        ]),
+                    )?
+                    return gymclaw.json_util.obj_val([
+                        ("data", gymclaw.json_util.obj_val([
+                            ("available", gymclaw.json_util.bool_val(false)),
+                            ("source", gymclaw.json_util.str_val(source)),
+                            ("error_code", gymclaw.json_util.str_val(code)),
+                            ("count_stored", gymclaw.json_util.bool_val(false)),
+                        ])),
+                        ("events", gymclaw.json_util.list_val([
+                            gymclaw.json_util.obj_val([
+                                ("id", gymclaw.json_util.str_val(ev.id)),
+                                ("type", gymclaw.json_util.str_val(ev.kind)),
+                            ]),
+                        ])),
+                        ("user_message_hint", gymclaw.json_util.null_val()),
+                    ])
+                }
+                other => fail other
+            }
+        }
+    }
+
+    let raw_value = reading.raw_value.to_f64()
+    let previous_at = state.last_success_at
+    let changed = match state.last_raw_value {
+        .Some(last) => last != raw_value
+        .None => false
+    }
+    if state.last_raw_value is .None || changed {
+        state.last_change_at = .Some(now)
+    }
+    let unchanged_for = match state.last_change_at {
+        .Some(at) => now.diff_secs(at)
+        .None => 0
+    }
+    let window = match previous_at {
+        .Some(after) => {
+            if changed {
+                gymclaw.json_util.obj_val([
+                    ("after", gymclaw.json_util.str_val(after.iso())),
+                    ("by", gymclaw.json_util.str_val(now.iso())),
+                ])
+            } else {
+                gymclaw.json_util.null_val()
+            }
+        }
+        .None => gymclaw.json_util.null_val()
+    }
+    let changed_val = if previous_at is .Some(_) { gymclaw.json_util.bool_val(changed) } else { gymclaw.json_util.null_val() }
+    let fresh_i64: Option<i64> = match reading.freshness_seconds {
+        .Some(s) => .Some(s.to_i64())
+        .None => .None
+    }
+    let metadata = gymclaw.json_util.obj_val([
+        ("provider_id", gymclaw.json_util.str_val(provider_id)),
+        ("metric", gymclaw.json_util.str_val(METRIC)),
+        ("retrieved_at", gymclaw.json_util.str_val(now.iso())),
+        ("freshness_known", gymclaw.json_util.bool_val(reading.freshness_seconds is .Some(_))),
+        ("changed_since_previous", changed_val),
+        ("unchanged_for_seconds", gymclaw.json_util.i64_val(unchanged_for)),
+        ("possible_change_window", window),
+    ])
+    let obs_id = gymclaw.db.new_id()
+    let _ = db.execute(
+        "INSERT INTO crowd_observation (id, observed_at, source, raw_value, freshness_seconds, metadata_json) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        [
+            gymclaw.db.sqlite.val_text(obs_id),
+            gymclaw.db.sqlite.val_ts(now),
+            gymclaw.db.sqlite.val_text(source),
+            gymclaw.db.sqlite.val_real(raw_value),
+            gymclaw.db.sqlite.val_opt_int(fresh_i64),
+            gymclaw.db.sqlite.val_text(metadata.encode()),
+        ],
+    )?
+    state.last_success_at = .Some(now)
+    state.last_raw_value = .Some(raw_value)
+    state.last_error_code = .None
+    state.consecutive_failures = 0
+    save_source_state(db, state)?
+
+    gymclaw.json_util.obj_val([
+        ("data", gymclaw.json_util.obj_val([
+            ("available", gymclaw.json_util.bool_val(true)),
+            ("observation_id", gymclaw.json_util.str_val(obs_id)),
+            ("source", gymclaw.json_util.str_val(source)),
+            ("metric", gymclaw.json_util.str_val(METRIC)),
+            ("raw_value", gymclaw.json_util.i64_val(reading.raw_value.to_i64())),
+            ("retrieved_at", gymclaw.json_util.str_val(now.iso())),
+            ("provider_freshness_seconds", gymclaw.json_util.opt_i64_val(fresh_i64)),
+            ("metadata", metadata),
+        ])),
+        ("events", gymclaw.json_util.list_val([])),
+        ("user_message_hint", gymclaw.json_util.null_val()),
+    ])
+}
+
+/// Crowd source health per source, for `crowd status`.
+pub fn source_health(
+    db: gymclaw.db.sqlite.Connection,
+    now: gymclaw.time.Ts,
+) -> std.json.Value needs { gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+    let rows = db.query("SELECT $STATE_COLS FROM crowd_source_state ORDER BY source", [])?
+    let sources: Vec<std.json.Value> = []
+    for i in 0..rows.len() {
+        let st = state_from_row(rows[i])?
+        let latest = db.query_opt(
+            "SELECT freshness_seconds FROM crowd_observation WHERE source = ?1 ORDER BY observed_at DESC, id DESC LIMIT 1",
+            [gymclaw.db.sqlite.val_text(st.source)],
+        )?
+        let latest_fresh: Option<i64> = match latest {
+            .Some(r) => r.get_opt_i64(0)?
+            .None => .None
+        }
+        let age: Option<i64> = match st.last_success_at {
+            .Some(t) => .Some(std.num.max(now.diff_secs(t), 0))
+            .None => .None
+        }
+        let last_succ_str: Option<str> = match st.last_success_at { .Some(t) => .Some(t.iso()), .None => .None }
+        let last_fail_str: Option<str> = match st.last_failure_at { .Some(t) => .Some(t.iso()), .None => .None }
+        let last_chg_str: Option<str> = match st.last_change_at { .Some(t) => .Some(t.iso()), .None => .None }
+        sources.push(gymclaw.json_util.obj_val([
+            ("source", gymclaw.json_util.str_val(st.source)),
+            ("provider_id", gymclaw.json_util.str_val(st.provider_id)),
+            ("last_success_at", gymclaw.json_util.opt_str_val(last_succ_str)),
+            ("last_failure_at", gymclaw.json_util.opt_str_val(last_fail_str)),
+            ("retrieval_age_seconds", gymclaw.json_util.opt_i64_val(age)),
+            ("provider_freshness_known", gymclaw.json_util.bool_val(latest_fresh is .Some(_))),
+            ("provider_freshness_seconds_at_retrieval", gymclaw.json_util.opt_i64_val(latest_fresh)),
+            ("consecutive_failures", gymclaw.json_util.i64_val(st.consecutive_failures)),
+            ("last_error_code", gymclaw.json_util.opt_str_val(st.last_error_code)),
+            ("last_raw_value", gymclaw.json_util.opt_f64_val(st.last_raw_value)),
+            ("last_change_at", gymclaw.json_util.opt_str_val(last_chg_str)),
+            ("reliability", gymclaw.json_util.f64_val(st.reliability)),
+            ("reliability_evidence_count", gymclaw.json_util.i64_val(st.evidence_count)),
+        ]))
+    }
+    gymclaw.json_util.obj_val([("sources", gymclaw.json_util.list_val(move sources))])
+}
+
+/// How busy it felt after a workout. Mutation result envelope.
+pub fn record_feedback(
+    db: gymclaw.db.sqlite.Connection,
+    workout_id: str,
+    rating_raw: str,
+    now: gymclaw.time.Ts,
+    request_id: str,
+) -> std.json.Value needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+    let rating = to_upper_ascii(rating_raw)
+    let Some(normalized) = rating_score(rating) else {
+        fail gymclaw.error.domain("INVALID_ARGUMENTS", "Use EMPTY/FINE/BUSY/PACKED")
+    }
+    let intent = gymclaw.json_util.obj_val([
+        ("workout_id", gymclaw.json_util.str_val(workout_id)),
+        ("rating", gymclaw.json_util.str_val(rating)),
+    ])
+    if gymclaw.domain.events.check_idempotent(db, "crowd.feedback_received", request_id, intent)? is .Some(prev) {
+        return prev
+    }
+
+    let w_row = db.query_opt(
+        "SELECT started_at, completed_at, template_snapshot FROM workout_session WHERE id = ?1",
+        [gymclaw.db.sqlite.val_text(workout_id)],
+    )?
+    let Some(wr) = w_row else {
+        fail gymclaw.error.domain("WORKOUT_NOT_FOUND", "Unknown workout: $workout_id")
+    }
+    let snap = wr.get_json(2)?
+    let snap_ok = match snap {
+        .Object { keys, .. } => keys.len() > 0
+        _ => false
+    }
+    if !snap_ok {
+        fail gymclaw.error.domain("LEGACY_WORKOUT", "Workout has no execution snapshot; historical records are preserved read-only")
+    }
+    let Some(at) = wr.get_opt_ts(0)? else {
+        fail gymclaw.error.domain("INVALID_FEEDBACK_TIME", "Feedback must describe this visit between arrival and completion/current time")
+    }
+    let comp = wr.get_opt_ts(1)? ?? now
+    if now < at || at > comp {
+        fail gymclaw.error.domain("INVALID_FEEDBACK_TIME", "Feedback must describe this visit between arrival and completion/current time")
+    }
+
+    let existing_fb = db.query_opt(
+        "SELECT $FB_COLS FROM crowd_feedback WHERE workout_session_id = ?1 LIMIT 1",
+        [gymclaw.db.sqlite.val_text(workout_id)],
+    )?
+    if existing_fb is .Some(er) {
+        let existing = feedback_from_row(er)?
+        let _ = db.execute(
+            "UPDATE crowd_feedback SET rating = ?1, normalized_score = ?2 WHERE id = ?3",
+            [
+                gymclaw.db.sqlite.val_text(rating),
+                gymclaw.db.sqlite.val_real(normalized),
+                gymclaw.db.sqlite.val_text(existing.id),
+            ],
+        )?
+        let _ = db.execute(
+            "UPDATE workout_session SET crowd_feedback = ?1 WHERE id = ?2",
+            [gymclaw.db.sqlite.val_text(rating), gymclaw.db.sqlite.val_text(workout_id)],
+        )?
+        let data = gymclaw.json_util.obj_val([
+            ("feedback_id", gymclaw.json_util.str_val(existing.id)),
+            ("workout_id", gymclaw.json_util.str_val(workout_id)),
+            ("rating", gymclaw.json_util.str_val(rating)),
+            ("normalized_score", gymclaw.json_util.f64_val(normalized)),
+            ("observed_at", gymclaw.json_util.str_val(existing.observed_at.iso())),
+            ("updated", gymclaw.json_util.bool_val(true)),
+            ("instruction", gymclaw.json_util.str_val("Crowd feedback updated.")),
+        ])
+        return gymclaw.domain.events.record_idempotent(db, "crowd.feedback_received", request_id, intent, data, now)?
+    }
+
+    let model = CrowdModel.new(db, at)?
+    let prediction = model.predict(at)
+    let paired_obs: Option<gymclaw.db.models.CrowdObservation> = .None
+    for i in 0..model.observations.len() {
+        let r = model.observations[i]
+        if r.source == SOURCE {
+            let age_s = at.diff_secs(r.observed_at) + (r.freshness_seconds ?? 0)
+            if age_s <= MAX_PAIR_AGE_SECS {
+                paired_obs = .Some(r.clone())
+            }
+        }
+    }
+
+    let stored_pairs: Vec<(str, std.json.Value)> = []
+    let paired_sources: Vec<std.json.Value> = []
+    if paired_obs is .Some(row) {
+        let (sc, conf, method) = calibrated_count(row.raw_value, model.count_pairs.view_of())
+        let feat = gymclaw.json_util.obj_val([
+            ("raw_value", gymclaw.json_util.f64_val(row.raw_value)),
+            ("observation_id", gymclaw.json_util.str_val(row.id)),
+            ("age_seconds", gymclaw.json_util.i64_val(at.diff_secs(row.observed_at))),
+            ("prediction_before_label", gymclaw.json_util.opt_f64_val(sc)),
+            ("prediction_confidence", gymclaw.json_util.f64_val(conf)),
+            ("method", gymclaw.json_util.str_val(method)),
+            ("provider_freshness_seconds", gymclaw.json_util.opt_i64_val(row.freshness_seconds)),
+        ])
+        stored_pairs.push((SOURCE, feat))
+        paired_sources.push(gymclaw.json_util.str_val(SOURCE))
+        if sc is .Some(score_val) {
+            if get_source_state(db, SOURCE)? is .Some(st) {
+                let quality = std.f64.max(1.0 - std.f64.abs(score_val - normalized), 0.1)
+                st.reliability = 0.8 * st.reliability + 0.2 * quality
+                st.evidence_count += 1
+                save_source_state(db, st)?
+            }
+        }
+    }
+    stored_pairs.push(("prediction_before_label", gymclaw.json_util.opt_f64_val(prediction.score)))
+    stored_pairs.push(("recorded_at", gymclaw.json_util.str_val(now.iso())))
+    let stored = gymclaw.json_util.obj_val(move stored_pairs)
+
+    let fb_id = gymclaw.db.new_id()
+    let _ = db.execute(
+        "INSERT INTO crowd_feedback (id, workout_session_id, observed_at, rating, normalized_score, features_json) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        [
+            gymclaw.db.sqlite.val_text(fb_id),
+            gymclaw.db.sqlite.val_text(workout_id),
+            gymclaw.db.sqlite.val_ts(at),
+            gymclaw.db.sqlite.val_text(rating),
+            gymclaw.db.sqlite.val_real(normalized),
+            gymclaw.db.sqlite.val_text(stored.encode()),
+        ],
+    )?
+    let _ = db.execute(
+        "UPDATE workout_session SET crowd_feedback = ?1 WHERE id = ?2",
+        [gymclaw.db.sqlite.val_text(rating), gymclaw.db.sqlite.val_text(workout_id)],
+    )?
+
+    let data = gymclaw.json_util.obj_val([
+        ("feedback_id", gymclaw.json_util.str_val(fb_id)),
+        ("workout_id", gymclaw.json_util.str_val(workout_id)),
+        ("rating", gymclaw.json_util.str_val(rating)),
+        ("normalized_score", gymclaw.json_util.f64_val(normalized)),
+        ("observed_at", gymclaw.json_util.str_val(at.iso())),
+        ("paired_sources", gymclaw.json_util.list_val(move paired_sources)),
+        ("instruction", gymclaw.json_util.str_val("Crowd feedback saved. Future slot estimates now use this visit.")),
+    ])
+    gymclaw.domain.events.record_idempotent(db, "crowd.feedback_received", request_id, intent, data, now)?
+}
+
+/// Crowd polling health: ok = a reading in the last 45 min; failing = the gym API errors; stale = no reading, no error.
+pub fn polling_health(
+    db: gymclaw.db.sqlite.Connection,
+    now: gymclaw.time.Ts,
+) -> std.json.Value needs { gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+    let Some(st) = get_source_state(db, SOURCE)? else {
+        return gymclaw.json_util.obj_val([
+            ("status", gymclaw.json_util.str_val("unknown")),
+            ("last_success_at", gymclaw.json_util.null_val()),
+            ("consecutive_failures", gymclaw.json_util.i64_val(0)),
+            ("error", gymclaw.json_util.null_val()),
+        ])
+    }
+    let Some(last) = st.last_success_at else {
+        return gymclaw.json_util.obj_val([
+            ("status", gymclaw.json_util.str_val("unknown")),
+            ("last_success_at", gymclaw.json_util.null_val()),
+            ("consecutive_failures", gymclaw.json_util.i64_val(0)),
+            ("error", gymclaw.json_util.null_val()),
+        ])
+    }
+    let status = if now.diff_secs(last) <= STALE_AFTER_SECS {
+        "ok"
+    } else if st.consecutive_failures > 0 {
+        "failing"
+    } else {
+        "stale"
+    }
+    let err_val = if status == "failing" {
+        gymclaw.json_util.opt_str_val(st.last_error_code)
+    } else {
+        gymclaw.json_util.null_val()
+    }
+    gymclaw.json_util.obj_val([
+        ("status", gymclaw.json_util.str_val(status)),
+        ("last_success_at", gymclaw.json_util.str_val(last.iso())),
+        ("consecutive_failures", gymclaw.json_util.i64_val(st.consecutive_failures)),
+        ("error", err_val),
+    ])
+}
+
+/// One owner message when check-ins stop arriving for `ALERT_AFTER`, one when they're back.
+pub fn polling_alert(
+    db: gymclaw.db.sqlite.Connection,
+    now: gymclaw.time.Ts,
+) -> Option<(str, str)> needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+    let health = polling_health(db, now)?
+    let stale = gymclaw.domain.events.outage_open(db, "crowd.polling_stale", "crowd.polling_recovered")?
+    let status = gymclaw.json_util.get_str(health, "status") ?? "unknown"
+    if gymclaw.json_util.get_str(health, "last_success_at") is .Some(last_str) {
+        let last = gymclaw.time.Ts.parse(last_str, .None)?
+        if now.diff_secs(last) > ALERT_AFTER_SECS && (status == "stale" || status == "failing") && !stale {
+            let tz = gymclaw.domain.profile.get_profile(db)?.tz()
+            let since = gymclaw.time.local_datetime(last, tz)
+            let ev = gymclaw.domain.events.emit(db, "crowd.polling_stale", now, health.clone())?
+            let reason = match gymclaw.json_util.get_str(health, "error") {
+                .Some(e) => " (gym API: $e)"
+                .None => ""
+            }
+            let wd = weekday_abbr(std.time.weekday(since.date))
+            let hm = "${pad2(since.time.hour.to_i64())}:${pad2(since.time.minute.to_i64())}"
+            return .Some((ev.id, "⚠️ No gym check-in data since $wd $hm$reason. Crowd forecasts are going stale."))
+        }
+    }
+    if status == "ok" && stale {
+        let ev = gymclaw.domain.events.emit(db, "crowd.polling_recovered", now, health)?
+        return .Some((ev.id, "✅ Gym check-in data is flowing again."))
+    }
+    .None
+}
+
+priv fn resolve_dt(d: std.time.Date, t: std.time.TimeOfDay, tz: time.TimeZone) -> gymclaw.time.Ts fails { gymclaw.error.Error } {
+    match gymclaw.time.resolve_local(
+        d.year,
+        d.month,
+        d.day,
+        t.hour,
+        t.minute,
+        t.second,
+        t.nano.to_i64(),
+        tz,
+    ) {
+        .Some(ts) => ts
+        .None => fail gymclaw.error.time_err("Failed to resolve local datetime")
+    }
+}
+
+/// Per-slot crowd forecast plus learned time-of-day habit. Empty without either.
+pub fn planning_signals(
+    db: gymclaw.db.sqlite.Connection,
+    week_start: std.time.Date,
+    now: gymclaw.time.Ts,
+) -> Vec<gymclaw.domain.planning.SlotSignal> needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+    let model = CrowdModel.new(db, now)?
+    let has_crowd = model.has_data()
+    let habits = gymclaw.domain.habits.evidence(db, now, model.zone)?
+    if !has_crowd && habits.is_empty() {
+        return []
+    }
+    let profile = gymclaw.domain.profile.get_profile(db)?
+    let result: Vec<gymclaw.domain.planning.SlotSignal> = []
+    for offset in 0..7i64 {
+        let day = std.time.add_days(week_start, offset)
+        let start = resolve_dt(day, profile.earliest_workout_start, model.zone)?
+        let end = resolve_dt(day, profile.latest_workout_finish, model.zone)?
+        while start < end {
+            let (score, confidence): (Option<f64>, f64) = if has_crowd {
+                let p = model.predict(start)
+                (p.score, p.confidence)
+            } else {
+                (.None, 0.0)
+            }
+            let local = gymclaw.time.local_datetime(start, model.zone)
+            let preferred = if habits.is_empty() {
+                0.0
+            } else {
+                let min_f = (local.time.hour.to_i64() * 60 + local.time.minute.to_i64()).to_f64()
+                gymclaw.domain.habits.affinity(habits.view_of(), min_f)
+            }
+            if score is .Some(_) || !habits.is_empty() {
+                result.push(gymclaw.domain.planning.SlotSignal {
+                    start,
+                    crowd: score,
+                    confidence: if score is .Some(_) { confidence } else { 0.0 },
+                    preferred_time: preferred,
+                })
+            }
+            start = start.mins(gymclaw.domain.planning.STEP_MINUTES)
+        }
+    }
+    result
+}
+
+priv fn test_now(minutes: i64) -> gymclaw.time.Ts fails { gymclaw.error.Error } {
+    gymclaw.time.Ts.parse("2026-10-14T18:00:00+00:00", .None)?.mins(minutes)
+}
+
+priv fn test_visit(db: gymclaw.db.sqlite.Connection, at: gymclaw.time.Ts) -> str needs { std.sys.Random, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
+    let id = gymclaw.db.new_id()
+    let _ = db.execute(
+        "INSERT INTO workout_session (id, status, started_at, completed_at, waited_for_equipment_count, template_snapshot) VALUES (?1, 'PLAN_UPDATED', ?2, ?3, 0, '{\"id\": \"visit\"}')",
+        [gymclaw.db.sqlite.val_text(id), gymclaw.db.sqlite.val_ts(at), gymclaw.db.sqlite.val_ts(at.mins(60))],
+    )?
+    id
+}
+
+test "observations and prearrival feedback drive recency weighted forecast" {
+    provide { std.sys.Host, gymclaw.db.sqlite.Sqlite3, std.Unsafe } {
+        let db = gymclaw.db.test_db()?
+        defer db.close()
+        let old = test_now(-42 * 24 * 60)?
+        let offsets = [0i64, 15, 30, 45]
+        for i in 0..offsets.len() {
+            let _ = poll(db, SOURCE, "fixture:GYM_API", { => Result<CrowdReading, gymclaw.error.Error>.Ok(CrowdReading.count(4u64)) }, .Some(old.mins(offsets[i])))?
+        }
+        let _ = poll(db, SOURCE, "fixture:GYM_API", { => Result<CrowdReading, gymclaw.error.Error>.Ok(CrowdReading.count(14u64)) }, .Some(test_now(0)?))?
+
+        let before = CrowdModel.new(db, test_now(2)?)?
+        let .Some(expected) = before.expected_count(test_now(7 * 24 * 60)?) else {
+            assert false
+            return
+        }
+        assert gymclaw.json_util.get_i64(expected, "count") == .Some(12)
+        assert gymclaw.json_util.get_i64(expected, "days") == .Some(2)
+        assert before.predict(test_now(7 * 24 * 60)?).score is .None
+
+        let workout = test_visit(db, test_now(5)?)?
+        let _ = poll(db, SOURCE, "fixture:GYM_API", { => Result<CrowdReading, gymclaw.error.Error>.Ok(CrowdReading.count(100u64)) }, .Some(test_now(35)?))?
+        let first = record_feedback(db, workout, "BUSY", test_now(65)?, "arrival")?
+        let replay = record_feedback(db, workout, "BUSY", test_now(90)?, "arrival")?
+        assert replay.encode() == first.encode()
+        let conflict = try {
+            let _ = record_feedback(db, workout, "EMPTY", test_now(90)?, "arrival")?
+            ""
+        } catch {
+            e => e.code()
+        }
+        assert conflict == "IDEMPOTENCY_CONFLICT"
+
+        let fb_row = db.query_opt("SELECT features_json FROM crowd_feedback LIMIT 1", [])?
+        let .Some(fbr) = fb_row else { assert false; return }
+        let fj = fbr.get_json(0)?
+        let .Some(api_f) = fj.get_view("GYM_API") else { assert false; return }
+        assert gymclaw.json_util.get_f64(api_f.to_owned(), "raw_value") == .Some(14.0)
+
+        assert CrowdModel.new(db, test_now(5)?)?.predict(test_now(5)?).score is .None
+        let .Some(forecast) = CrowdModel.new(db, test_now(65)?)?.forecast(test_now(7 * 24 * 60)?) else {
+            assert false
+            return
+        }
+        let sc = gymclaw.json_util.get_f64(forecast, "score") ?? -1.0
+        assert std.f64.abs(sc - 2.0 / 3.0) < 1.0e-9
+        assert gymclaw.json_util.get_str(forecast, "feel") == .Some("Busy")
+        let conf = gymclaw.json_util.get_f64(forecast, "confidence") ?? -1.0
+        assert conf > 0.0 && conf < 0.5
+    }
+}
+
+test "calibration and feel thresholds stay conservative and monotonic" {
+    let (s0, c0, m0) = calibrated_count(50.0, [])
+    assert s0 is .None && c0 == 0.0 && m0 == "uncalibrated_reported_count"
+
+    let (_, small_conf, method) = calibrated_count(20.0, [(15.0, 0.0), (25.0, 1.0 / 3.0)])
+    assert method == "label_neighbor_heuristic"
+    assert small_conf > 0.0 && small_conf <= 0.35
+
+    let pairs: Vec<(f64, f64)> = [
+        (0.0, 0.0),
+        (10.0, 0.0),
+        (20.0, 0.3),
+        (30.0, 0.2),
+        (40.0, 0.6),
+        (50.0, 0.7),
+        (60.0, 0.5),
+        (70.0, 0.8),
+        (80.0, 1.0),
+        (90.0, 1.0),
+    ]
+    let prev: f64 = -1.0
+    for x in 0..100i64 {
+        let (sc_opt, _, _) = calibrated_count(x.to_f64(), pairs.view_of())
+        let sc = sc_opt ?? -2.0
+        assert sc >= prev
+        prev = sc
+    }
+    let (_, _, iso_m) = calibrated_count(30.0, pairs.view_of())
+    assert iso_m == "personalized_isotonic"
+    let (_, c_far, _) = calibrated_count(500.0, pairs.view_of())
+    let (_, c_in, _) = calibrated_count(50.0, pairs.view_of())
+    assert c_far < c_in
+
+    assert feel(.None) is .None
+    assert feel(.Some(0.0)) == .Some("Empty")
+    assert feel(.Some(0.16)) == .Some("Empty")
+    assert feel(.Some(0.17)) == .Some("A few")
+    assert feel(.Some(0.49)) == .Some("A few")
+    assert feel(.Some(0.50)) == .Some("Busy")
+    assert feel(.Some(0.83)) == .Some("Busy")
+    assert feel(.Some(0.84)) == .Some("Packed")
+    assert feel(.Some(1.0)) == .Some("Packed")
+}
+
+test "polling outage and recovery alerts deduplicate and preserve history" {
+    provide { std.sys.Host, gymclaw.db.sqlite.Sqlite3, std.Unsafe } {
+        let db = gymclaw.db.test_db()?
+        defer db.close()
+        let _ = poll(db, SOURCE, "fixture:GYM_API", { => Result<CrowdReading, gymclaw.error.Error>.Ok(CrowdReading.count(7u64)) }, .Some(test_now(0)?))?
+        assert gymclaw.json_util.get_str(polling_health(db, test_now(30)?)?, "status") == .Some("ok")
+        assert polling_alert(db, test_now(30)?)? is .None
+
+        // Different provider cannot mix into an existing gym DB.
+        let mismatch = try {
+            let _ = poll(db, SOURCE, "mysports:fixture-tenant:1234567890", { => Result<CrowdReading, gymclaw.error.Error>.Ok(CrowdReading.count(7u64)) }, .Some(test_now(0)?))?
+            ""
+        } catch {
+            e => e.code()
+        }
+        assert mismatch == "CROWD_SOURCE_MISMATCH"
+
+        let broken = poll(
+            db,
+            SOURCE,
+            "fixture:GYM_API",
+            { => Result<CrowdReading, gymclaw.error.Error>.Err(gymclaw.error.domain("GYM_API_UNAVAILABLE", "No source")) },
+            .Some(test_now(50)?),
+        )?
+        let .Some(bdata) = broken.get_view("data") else { assert false; return }
+        assert gymclaw.json_util.get_bool(bdata.to_owned(), "available") == .Some(false)
+        assert db.query_i64("SELECT count(*) FROM crowd_observation", [])? == 1
+        assert gymclaw.json_util.get_str(polling_health(db, test_now(50)?)?, "status") == .Some("failing")
+        assert polling_alert(db, test_now(50)?)? is .None
+
+        let .Some((ev_id, msg)) = polling_alert(db, test_now(61)?)? else {
+            assert false
+            return
+        }
+        assert msg.starts_with("⚠️ No gym check-in data since") && msg.contains("GYM_API_UNAVAILABLE")
+        let _ = gymclaw.domain.events.ack(db, ev_id, test_now(61)?)?
+        assert polling_alert(db, test_now(120)?)? is .None
+
+        let _ = poll(db, SOURCE, "fixture:GYM_API", { => Result<CrowdReading, gymclaw.error.Error>.Ok(CrowdReading.count(9u64)) }, .Some(test_now(180)?))?
+        let .Some((_, rec_msg)) = polling_alert(db, test_now(181)?)? else {
+            assert false
+            return
+        }
+        assert rec_msg.starts_with("✅")
+        assert polling_alert(db, test_now(182)?)? is .None
+    }
+}

@@ -1,0 +1,550 @@
+/// Personal calendar as read-only blockers. Fetched by the watcher, never written.
+/// Connect stores the feed URL locally; each refresh replaces the expanded busy intervals and
+/// reports conflicts in weeks whose blockers changed. A failed fetch keeps the last known blockers
+/// so an outage never frees up time that is actually busy.
+namespace gymclaw.domain.personal_calendar
+
+priv const REFRESH_EVERY_NS: i64 = 5 * 60 * 1_000_000_000
+priv const HORIZON_HOURS: i64 = 35 * 24
+priv const LOOKBACK_HOURS: i64 = 24
+
+pub fn blocks(
+    db: gymclaw.db.sqlite.Connection,
+    start: gymclaw.time.Ts,
+    end: gymclaw.time.Ts,
+) -> Vec<gymclaw.providers.ics.Interval> needs { gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+    let rows = db.query(
+        "SELECT start_at, end_at FROM personal_busy_interval WHERE start_at < ?1 AND end_at > ?2 ORDER BY rowid",
+        [gymclaw.db.sqlite.val_ts(end), gymclaw.db.sqlite.val_ts(start)],
+    )?
+    let out: Vec<gymclaw.providers.ics.Interval> = []
+    for i in 0..rows.len() {
+        out.push(gymclaw.providers.ics.Interval {
+            start: rows[i].get_ts(0)?,
+            end: rows[i].get_ts(1)?,
+        })
+    }
+    out
+}
+
+/// Hostname of an https URL, without userinfo and port.
+priv fn url_host(url: str) -> str {
+    let rest = try {
+        let idx = url.find("://")?
+        url[idx + 3..url.len()].clone()
+    } catch {
+        _ => url.clone()
+    }
+    let end = rest.len()
+    for i in 0..rest.len() {
+        let b = rest.byte(i)
+        if b == '/' || b == '?' || b == '#' {
+            end = i
+            break
+        }
+    }
+    let authority = rest[0..end]
+    let at_idx: Option<u64> = .None
+    for i in 0..authority.len() {
+        if authority.byte(i) == '@' {
+            at_idx = .Some(i)
+        }
+    }
+    let hostport = match at_idx {
+        .Some(idx) => authority[idx + 1..authority.len()].clone()
+        .None => authority.clone()
+    }
+    let colon_idx: Option<u64> = .None
+    for i in 0..hostport.len() {
+        if hostport.byte(i) == ':' {
+            colon_idx = .Some(i)
+            break
+        }
+    }
+    let host_part = match colon_idx {
+        .Some(idx) => hostport[0..idx].clone()
+        .None => hostport.clone()
+    }
+    std.text.ascii_lower_str(host_part)
+}
+
+priv fn load_state(
+    db: gymclaw.db.sqlite.Connection,
+) -> Option<gymclaw.db.models.PersonalCalendarState> needs { gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+    let Some(row) = db.query_opt(
+        "SELECT id, url, fetched_at, last_success_at, last_error_code FROM personal_calendar_state WHERE id = 1",
+        [],
+    )? else {
+        return .None
+    }
+    .Some(gymclaw.db.models.PersonalCalendarState {
+        id: row.get_i64(0)?,
+        url: row.get_str(1)?,
+        fetched_at: row.get_opt_ts(2)?,
+        last_success_at: row.get_opt_ts(3)?,
+        last_error_code: row.get_opt_str(4)?,
+    })
+}
+
+priv fn update_state(
+    db: gymclaw.db.sqlite.Connection,
+    st: gymclaw.db.models.PersonalCalendarState,
+) needs { gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
+    let _ = db.execute(
+        "UPDATE personal_calendar_state SET url = ?1, fetched_at = ?2, last_success_at = ?3, last_error_code = ?4 WHERE id = 1",
+        [
+            gymclaw.db.sqlite.val_text(st.url),
+            gymclaw.db.sqlite.val_opt_ts(st.fetched_at),
+            gymclaw.db.sqlite.val_opt_ts(st.last_success_at),
+            gymclaw.db.sqlite.val_opt_text(st.last_error_code),
+        ],
+    )?
+}
+
+priv fn insert_state(
+    db: gymclaw.db.sqlite.Connection,
+    st: gymclaw.db.models.PersonalCalendarState,
+) needs { gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
+    let _ = db.execute(
+        "INSERT INTO personal_calendar_state (id, url, fetched_at, last_success_at, last_error_code) VALUES (1, ?1, ?2, ?3, ?4)",
+        [
+            gymclaw.db.sqlite.val_text(st.url),
+            gymclaw.db.sqlite.val_opt_ts(st.fetched_at),
+            gymclaw.db.sqlite.val_opt_ts(st.last_success_at),
+            gymclaw.db.sqlite.val_opt_text(st.last_error_code),
+        ],
+    )?
+}
+
+priv fn stored(
+    db: gymclaw.db.sqlite.Connection,
+) -> Vec<gymclaw.providers.ics.Interval> needs { gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+    let rows = db.query("SELECT start_at, end_at FROM personal_busy_interval ORDER BY start_at, end_at", [])?
+    let out: Vec<gymclaw.providers.ics.Interval> = []
+    for i in 0..rows.len() {
+        let iv = gymclaw.providers.ics.Interval {
+            start: rows[i].get_ts(0)?,
+            end: rows[i].get_ts(1)?,
+        }
+        if !out.contains(iv) {
+            out.push(iv)
+        }
+    }
+    out
+}
+
+priv fn opt_ts_json(o: Option<gymclaw.time.Ts>) -> std.json.Value {
+    match o {
+        .Some(ts) => gymclaw.json_util.str_val(ts.iso())
+        .None => gymclaw.json_util.null_val()
+    }
+}
+
+/// Connection status without the URL (a capability secret): only its host.
+pub fn status(
+    db: gymclaw.db.sqlite.Connection,
+) -> std.json.Value needs { gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+    let Some(st) = load_state(db)? else {
+        return gymclaw.json_util.obj_val([("connected", gymclaw.json_util.bool_val(false))])
+    }
+    let count = stored(db)?.len().to_i64()
+    gymclaw.json_util.obj_val([
+        ("connected", gymclaw.json_util.bool_val(true)),
+        ("host", gymclaw.json_util.str_val(url_host(st.url))),
+        ("last_success_at", opt_ts_json(st.last_success_at)),
+        ("last_error_code", gymclaw.json_util.opt_str_val(st.last_error_code)),
+        ("blockers", gymclaw.json_util.i64_val(count)),
+    ])
+}
+
+/// Store the feed and fetch it now; a bad URL or failing feed is an error, nothing half-connected.
+pub fn connect(
+    db: gymclaw.db.sqlite.Connection,
+    url: str,
+    now: gymclaw.time.Ts,
+    send: (gymclaw.providers.ics.FetchRequest) -> Result<gymclaw.providers.ics.FetchResponse, gymclaw.error.Error>,
+) -> std.json.Value needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+    let normalized = gymclaw.providers.ics.normalize_url(url)?
+    let prev = load_state(db)?
+    match prev {
+        .Some(old) => {
+            let st = gymclaw.db.models.PersonalCalendarState {
+                id: 1,
+                url: normalized,
+                fetched_at: .None,
+                last_success_at: old.last_success_at,
+                last_error_code: .None,
+            }
+            update_state(db, st)?
+        }
+        .None => {
+            let st = gymclaw.db.models.PersonalCalendarState {
+                id: 1,
+                url: normalized,
+                fetched_at: .None,
+                last_success_at: .None,
+                last_error_code: .None,
+            }
+            insert_state(db, st)?
+        }
+    }
+    refresh(db, now, true, send, true)?
+}
+
+pub fn disconnect(
+    db: gymclaw.db.sqlite.Connection,
+    now: gymclaw.time.Ts,
+) -> std.json.Value needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+    let old = stored(db)?
+    let _ = db.execute("DELETE FROM personal_busy_interval", [])?
+    let _ = db.execute("DELETE FROM personal_calendar_state WHERE id = 1", [])?
+    let empty: Vec<gymclaw.providers.ics.Interval> = []
+    let result = inspect_changes(db, old.view_of(), empty.view_of(), now)?
+    gymclaw.json_util.merge_objects(
+        result,
+        gymclaw.json_util.obj_val([("connected", gymclaw.json_util.bool_val(false))]),
+    )
+}
+
+priv fn quiet_result(extra: std.json.Value) -> std.json.Value {
+    let base = gymclaw.json_util.obj_val([
+        ("refreshed", gymclaw.json_util.bool_val(false)),
+        ("warnings", gymclaw.json_util.list_val([])),
+        ("events", gymclaw.json_util.list_val([])),
+        ("user_message_hint", gymclaw.json_util.null_val()),
+    ])
+    gymclaw.json_util.merge_objects(base, extra)
+}
+
+priv fn intervals_equal(a: [gymclaw.providers.ics.Interval], b: [gymclaw.providers.ics.Interval]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+/// Throttled; a no-op when not connected or fetched recently. Errors are recorded, not raised, unless `strict`.
+pub fn refresh(
+    db: gymclaw.db.sqlite.Connection,
+    now: gymclaw.time.Ts,
+    force: bool,
+    send: (gymclaw.providers.ics.FetchRequest) -> Result<gymclaw.providers.ics.FetchResponse, gymclaw.error.Error>,
+    strict: bool,
+) -> std.json.Value needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+    let Some(st) = load_state(db)? else {
+        return quiet_result(gymclaw.json_util.empty_obj())
+    }
+    if !force {
+        if st.fetched_at is .Some(at) {
+            if now.ns - at.ns < REFRESH_EVERY_NS {
+                return quiet_result(gymclaw.json_util.empty_obj())
+            }
+        }
+    }
+    st.fetched_at = .Some(now)
+    let tz = gymclaw.domain.profile.get_profile(db)?.tz()
+    let fetched_res = try {
+        let data = gymclaw.providers.ics.fetch(st.url, send)?
+        let ivs = gymclaw.providers.ics.busy_intervals(
+            data.view_of(),
+            now.hours(-LOOKBACK_HOURS),
+            now.hours(HORIZON_HOURS),
+            tz,
+        )?
+        Result<Vec<gymclaw.providers.ics.Interval>, gymclaw.error.Error>.Ok(move ivs)
+    } catch {
+        e => Result<Vec<gymclaw.providers.ics.Interval>, gymclaw.error.Error>.Err(e)
+    }
+    let fresh = match fetched_res {
+        .Ok(ivs) => ivs
+        .Err(err) => {
+            st.last_error_code = .Some(err.code())
+            update_state(db, st)?
+            if strict {
+                fail err
+            }
+            return quiet_result(gymclaw.json_util.obj_val([
+                ("error_code", gymclaw.json_util.str_val(err.code())),
+            ]))
+        }
+    }
+    st.last_success_at = .Some(now)
+    st.last_error_code = .None
+    update_state(db, st)?
+
+    // Deduplicate & keep sorted order (busy_intervals already sorts and deduplicates).
+    let dedup: Vec<gymclaw.providers.ics.Interval> = []
+    for i in 0..fresh.len() {
+        if !dedup.contains(fresh[i]) {
+            dedup.push(fresh[i])
+        }
+    }
+    let old = stored(db)?
+    if !intervals_equal(dedup.view_of(), old.view_of()) {
+        let _ = db.execute("DELETE FROM personal_busy_interval", [])?
+        for i in 0..dedup.len() {
+            let _ = db.execute(
+                "INSERT INTO personal_busy_interval (start_at, end_at) VALUES (?1, ?2)",
+                [
+                    gymclaw.db.sqlite.val_ts(dedup[i].start),
+                    gymclaw.db.sqlite.val_ts(dedup[i].end),
+                ],
+            )?
+        }
+    }
+    let result = inspect_changes(db, old.view_of(), dedup.view_of(), now)?
+    gymclaw.json_util.merge_objects(
+        result,
+        gymclaw.json_util.obj_val([
+            ("refreshed", gymclaw.json_util.bool_val(true)),
+            ("blockers", gymclaw.json_util.i64_val(dedup.len().to_i64())),
+        ]),
+    )
+}
+
+priv fn emit_event(
+    db: gymclaw.db.sqlite.Connection,
+    kind: str,
+    now: gymclaw.time.Ts,
+    payload: std.json.Value,
+) -> str needs { std.sys.Random, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
+    let id = gymclaw.db.new_id()
+    let _ = db.execute(
+        "INSERT INTO agent_event (id, type, created_at, payload_json, handled_at, correlation_id) VALUES (?1, ?2, ?3, ?4, NULL, NULL)",
+        [
+            gymclaw.db.sqlite.val_text(id),
+            gymclaw.db.sqlite.val_text(kind),
+            gymclaw.db.sqlite.val_ts(now),
+            gymclaw.db.sqlite.val_text(payload.encode()),
+        ],
+    )?
+    id
+}
+
+priv fn format_date(d: std.time.Date) -> str {
+    let y = d.year.to_i64()
+    let m = d.month.to_i64()
+    let day = d.day.to_i64()
+    let ms = if m < 10 { "0$m" } else { "$m" }
+    let ds = if day < 10 { "0$day" } else { "$day" }
+    "$y-$ms-$ds"
+}
+
+priv fn inspect_changes(
+    db: gymclaw.db.sqlite.Connection,
+    old: [gymclaw.providers.ics.Interval],
+    new_ivs: [gymclaw.providers.ics.Interval],
+    now: gymclaw.time.Ts,
+) -> std.json.Value needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+    let profile = gymclaw.domain.profile.get_profile(db)?
+    let tz = profile.tz()
+
+    // Symmetric difference filtered to end > now.
+    let changed: Vec<gymclaw.providers.ics.Interval> = []
+    let added: i64 = 0
+    let removed: i64 = 0
+    for i in 0..new_ivs.len() {
+        let iv = new_ivs[i]
+        let in_old = false
+        for j in 0..old.len() {
+            if old[j] == iv {
+                in_old = true
+                break
+            }
+        }
+        if !in_old {
+            added += 1
+            if iv.end.ns > now.ns {
+                changed.push(iv)
+            }
+        }
+    }
+    for i in 0..old.len() {
+        let iv = old[i]
+        let in_new = false
+        for j in 0..new_ivs.len() {
+            if new_ivs[j] == iv {
+                in_new = true
+                break
+            }
+        }
+        if !in_new {
+            removed += 1
+            if iv.end.ns > now.ns {
+                changed.push(iv)
+            }
+        }
+    }
+    if changed.is_empty() {
+        return gymclaw.json_util.obj_val([
+            ("warnings", gymclaw.json_util.list_val([])),
+            ("events", gymclaw.json_util.list_val([])),
+            ("user_message_hint", gymclaw.json_util.null_val()),
+        ])
+    }
+
+    let weeks: Vec<str> = []
+    let horizon_end = now.hours(HORIZON_HOURS)
+    for i in 0..changed.len() {
+        let iv = changed[i]
+        let s = if iv.start.ns > now.ns { iv.start } else { now }
+        let e = if iv.end.ns < horizon_end.ns { iv.end } else { horizon_end }
+        let cur = gymclaw.domain.calendar.week_of(s, tz)
+        let last = gymclaw.domain.calendar.week_of(e, tz)
+        while cur <= last {
+            let wk = format_date(cur)
+            if !weeks.contains(wk) {
+                weeks.push(move wk)
+            }
+            let Some(next_wk) = std.time.add_days_checked(cur, 7) else { break }
+            cur = next_wk
+        }
+    }
+
+    // Check open planned sessions in affected weeks for overlap with current personal blockers.
+    let warnings: Vec<str> = []
+    let commute_home_ns = profile.commute_home_minutes * gymclaw.time.NS_PER_MIN
+    for i in 0..weeks.len() {
+        let wk = weeks[i]
+        let s_rows = db.query(
+            "SELECT id, prep_start_at, planned_start_at, planned_end_at FROM planned_session WHERE week_id = ?1 AND status IN ('TENTATIVE', 'COMMITTED') ORDER BY planned_start_at",
+            [gymclaw.db.sqlite.val_text(wk)],
+        )?
+        for j in 0..s_rows.len() {
+            let sid = s_rows[j].get_str(0)?
+            let prep_start = s_rows[j].get_ts(1)?
+            let plan_start = s_rows[j].get_ts(2)?
+            let plan_end = s_rows[j].get_ts(3)?
+            let window_end = gymclaw.time.Ts { ns: plan_end.ns + commute_home_ns }
+            let overlapping = blocks(db, prep_start, window_end)?
+            if !overlapping.is_empty() {
+                let d_str = gymclaw.time.local_date_str(plan_start, tz)
+                let hm = gymclaw.time.local_hm(plan_start, tz)
+                let msg = "Planned session $sid ($d_str $hm) overlaps a personal calendar blocker."
+                warnings.push(move msg)
+            }
+        }
+    }
+
+    if !warnings.is_empty() {
+        let w_vals: Vec<std.json.Value> = []
+        for i in 0..warnings.len() {
+            w_vals.push(gymclaw.json_util.str_val(warnings[i]))
+        }
+        let _ = emit_event(
+            db,
+            "planning.attention",
+            now,
+            gymclaw.json_util.obj_val([
+                ("warnings", gymclaw.json_util.list_val(move w_vals)),
+            ]),
+        )?
+    }
+
+    let warn_json: Vec<std.json.Value> = []
+    for i in 0..warnings.len() {
+        warn_json.push(gymclaw.json_util.str_val(warnings[i]))
+    }
+    let ev_id = emit_event(
+        db,
+        "calendar.personal_blockers_changed",
+        now,
+        gymclaw.json_util.obj_val([
+            ("added", gymclaw.json_util.i64_val(added)),
+            ("removed", gymclaw.json_util.i64_val(removed)),
+            ("warnings", gymclaw.json_util.list_val(move warn_json)),
+        ]),
+    )?
+
+    let warn_out: Vec<std.json.Value> = []
+    for i in 0..warnings.len() {
+        warn_out.push(gymclaw.json_util.str_val(warnings[i]))
+    }
+    let hint = if warnings.is_empty() {
+        gymclaw.json_util.null_val()
+    } else {
+        let joined = std.text.join(warnings, " ")
+        gymclaw.json_util.str_val("Personal calendar changed. $joined")
+    }
+    let ev_obj = gymclaw.json_util.obj_val([
+        ("id", gymclaw.json_util.str_val(ev_id)),
+        ("type", gymclaw.json_util.str_val("calendar.personal_blockers_changed")),
+    ])
+    gymclaw.json_util.obj_val([
+        ("warnings", gymclaw.json_util.list_val(move warn_out)),
+        ("events", gymclaw.json_util.list_val([ev_obj])),
+        ("user_message_hint", hint),
+    ])
+}
+
+test "personal blocker reports conflict, throttles, and outage keeps blockers" {
+    provide { std.sys.Host, gymclaw.db.sqlite.Sqlite3, std.Unsafe } {
+        let db = gymclaw.db.test_db()?
+        defer db.close()
+        let sunday = gymclaw.time.Ts.parse("2026-10-11T17:00:00+00:00", .None)?
+        let session_start = gymclaw.time.Ts.parse("2026-10-13T17:00:00+00:00", .None)?
+        let session_end = session_start.mins(60)
+        let prep_start = session_start.mins(-35)
+        let leave_at = session_start.mins(-20)
+        let _ = db.execute(
+            "INSERT INTO planned_session (id, week_id, workout_template_id, status, planned_start_at, planned_end_at, prep_start_at, leave_home_at, user_locked, source_revision, created_at, updated_at, workout_plan_json) VALUES ('s1', '2026-10-12', NULL, 'COMMITTED', ?1, ?2, ?3, ?4, 0, 1, ?5, ?5, '{}')",
+            [
+                gymclaw.db.sqlite.val_ts(session_start),
+                gymclaw.db.sqlite.val_ts(session_end),
+                gymclaw.db.sqlite.val_ts(prep_start),
+                gymclaw.db.sqlite.val_ts(leave_at),
+                gymclaw.db.sqlite.val_ts(sunday),
+            ],
+        )?
+
+        let busy_start = session_start.mins(-60)
+        let busy_end = session_start.mins(120)
+        let ics_body = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:u1\r\nDTSTART:${gymclaw.domain.calendar.ics_utc(busy_start)}\r\nDTEND:${gymclaw.domain.calendar.ics_utc(busy_end)}\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+        let body_bytes = std.bytes.of_str(ics_body)
+
+        let res = connect(db, "webcal://p42-caldav.icloud.com/published/2/secret", sunday) { _req =>
+            .Ok(gymclaw.providers.ics.FetchResponse { status: 200u16, body: body_bytes.clone(), location: .None })
+        }?
+        let Some(hint) = gymclaw.json_util.get_str(res, "user_message_hint") else {
+            assert false
+            return
+        }
+        assert hint.starts_with("Personal calendar changed")
+        assert db.query_i64("SELECT count(*) FROM agent_event WHERE type = 'planning.attention'", [])? == 1
+        assert !status(db)?.encode().contains("secret")
+        assert gymclaw.json_util.get_str(status(db)?, "host") == .Some("p42-caldav.icloud.com")
+        assert gymclaw.json_util.get_i64(status(db)?, "blockers") == .Some(1)
+
+        // Throttled within 5 minutes
+        let r_throttled = refresh(db, sunday.mins(1), false, { _req =>
+            .Ok(gymclaw.providers.ics.FetchResponse { status: 200u16, body: body_bytes.clone(), location: .None })
+        }, false)?
+        assert gymclaw.json_util.get_bool(r_throttled, "refreshed") == .Some(false)
+
+        // Outage records error and keeps last known blockers
+        let r_down = refresh(db, sunday.mins(10), false, { _req =>
+            .Ok(gymclaw.providers.ics.FetchResponse { status: 503u16, body: [], location: .None })
+        }, false)?
+        assert gymclaw.json_util.get_str(r_down, "error_code") == .Some("PERSONAL_CALENDAR_UNAVAILABLE")
+        assert gymclaw.json_util.get_str(status(db)?, "last_error_code") == .Some("PERSONAL_CALENDAR_UNAVAILABLE")
+        assert gymclaw.json_util.get_i64(status(db)?, "blockers") == .Some(1)
+
+        // Unchanged feed is not news
+        let r_same = refresh(db, sunday.mins(20), false, { _req =>
+            .Ok(gymclaw.providers.ics.FetchResponse { status: 200u16, body: body_bytes.clone(), location: .None })
+        }, false)?
+        assert gymclaw.json_util.get_bool(r_same, "refreshed") == .Some(true)
+        let evs_empty = match r_same.get_view("events") {
+            .Some(.List { items }) => items.len() == 0
+            _ => false
+        }
+        assert evs_empty
+
+        // Disconnect clears state and blockers
+        let disc = disconnect(db, sunday.mins(30))?
+        assert gymclaw.json_util.get_bool(disc, "connected") == .Some(false)
+        assert gymclaw.json_util.get_bool(status(db)?, "connected") == .Some(false)
+        assert blocks(db, sunday, sunday.hours(8 * 24))?.is_empty()
+    }
+}

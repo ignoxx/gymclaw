@@ -1,0 +1,911 @@
+/// Mandatory owner interview, then an owner-confirmed plan.
+///
+/// Steps: INTERVIEW (three short questions, one at a time) -> PLAN (owner's plan from screenshots or a
+/// list, or one gymclaw builds from the catalog) -> REVIEW (one summary, owner confirms) -> READY.
+/// Defaults never count as answers, and the interview asks only what planning can't do without: the
+/// rest of the profile keeps its defaults until the owner mentions it. Ready stays ready: later
+/// profile, template or question changes don't send the owner back into setup.
+namespace gymclaw.domain.onboarding
+
+@derive(Eq, Show)
+pub struct Question {
+    pub key: str
+    pub ask: str
+    pub needs: Vec<str>
+    pub how: str
+}
+
+/// Asked in this order. Anything else (session length, time window, prep, commute, injuries) is set
+/// only when the owner brings it up, so the agent never has to make it up to get past a question.
+pub fn questions() -> Vec<Question> {
+    [
+        Question {
+            key: "goal",
+            ask: "What are you training for? Tap one or say it in your own words; mixing goals is fine.",
+            needs: [],
+            how: "Save their words as said (goals, and experience if they gave it); no profile fields.",
+        },
+        Question {
+            key: "routine",
+            ask: "How many days a week do you want to train, roughly what time of day (morning, lunch, evening), and gym or home?",
+            needs: ["weekly_target_sessions", "weekdays_allowed"],
+            how: "Set weekly_target_sessions and weekdays_allowed (0 = Mon \u{2026} 6 = Sun; use [0,1,2,3,4,5,6] if they didn't restrict days). Map rough time of day to earliest_workout_start/latest_workout_finish (morning 08:00-11:30, lunch 11:30-14:30, evening 17:00-21:30); if they only gave part of the answer, ask just the missing part. Training at home: commute_to_gym_minutes 0; never invent prep or commute times they didn't mention.",
+        },
+        Question {
+            key: "locale",
+            ask: "Last one: what city or timezone are you in?",
+            needs: ["timezone", "weight_unit"],
+            how: "Set timezone (IANA name for their city) and weight_unit from their country: lb in the US, kg almost everywhere else. Don't ask about the unit; mention it once as a short aside they can flip, e.g. \"I'll log your weights in **kg**, just say if you'd rather use lb.\"",
+        },
+    ]
+}
+
+pub enum Update {
+    Answer { answers: std.json.Value, profile: Option<std.json.Value> }
+    ConfirmPlan { templates: Vec<str>, plan: Option<str> }
+    Finish { fingerprint: Option<str>, recipient: Option<str> }
+}
+
+priv fn hex_digit(n: u8) -> u8 {
+    if n < 10u8 { '0' + n } else { 'a' + (n - 10u8) }
+}
+
+priv fn push_hex4(mut out: std.bytes.Bytes, v: u32) {
+    out.push_byte(hex_digit(((v >> 12) & 0xF).to_u8()))
+    out.push_byte(hex_digit(((v >> 8) & 0xF).to_u8()))
+    out.push_byte(hex_digit(((v >> 4) & 0xF).to_u8()))
+    out.push_byte(hex_digit((v & 0xF).to_u8()))
+}
+
+/// Escape non-ASCII characters as `\uXXXX` (matching Python/Rust `ensure_ascii`).
+priv fn ensure_ascii(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for c in s.chars() {
+        if c < 0x80u32 {
+            out.push_byte(c.to_u8())
+        } else if c <= 0xFFFFu32 {
+            out.push_str("\\u")
+            push_hex4(mut out, c)
+        } else {
+            let cp = c - 0x10000u32
+            let hi = 0xD800u32 + (cp >> 10)
+            let lo = 0xDC00u32 + (cp & 0x3FFu32)
+            out.push_str("\\u")
+            push_hex4(mut out, hi)
+            out.push_str("\\u")
+            push_hex4(mut out, lo)
+        }
+    }
+    out.to_str() catch { _ => s.clone() }
+}
+
+/// Compact JSON with sorted keys, so equal values give equal text.
+priv fn canonical(value: std.json.Value) -> str {
+    match value {
+        .Object { keys, values } => {
+            let indices: Vec<u64> = []
+            for i in 0..keys.len() {
+                indices.push(i)
+            }
+            // Insertion sort indices by key string
+            let i: u64 = 1
+            while i < indices.len() {
+                let j = i
+                while j > 0 && keys[indices[j]] < keys[indices[j - 1]] {
+                    let tmp = indices[j]
+                    indices[j] = indices[j - 1]
+                    indices[j - 1] = tmp
+                    j -= 1
+                }
+                i += 1
+            }
+            let parts: Vec<str> = []
+            for idx in 0..indices.len() {
+                let k = keys[indices[idx]]
+                let v = values[indices[idx]]
+                let k_enc = std.json.encode(k)
+                let v_enc = canonical(v)
+                parts.push("$k_enc:$v_enc")
+            }
+            let joined = std.text.join(parts, ",")
+            "{$joined}"
+        }
+        .List { items } => {
+            let parts: Vec<str> = []
+            for i in 0..items.len() {
+                parts.push(canonical(items[i]))
+            }
+            let joined = std.text.join(parts, ",")
+            "[$joined]"
+        }
+        other => other.encode()
+    }
+}
+
+priv fn fingerprint(value: std.json.Value) -> str {
+    let text = ensure_ascii(canonical(value))
+    let digest = std.crypto.sha256(std.bytes.of_str(text).view_of())
+    let out = std.bytes.Bytes.with_capacity(64)
+    for i in 0..32 {
+        let b = digest[i]
+        out.push_byte(hex_digit((b >> 4) & 0xFu8))
+        out.push_byte(hex_digit(b & 0xFu8))
+    }
+    out.to_str() catch { _ => "" }
+}
+
+priv fn parse_str_list(v: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    match v {
+        .List { items } => {
+            for i in 0..items.len() {
+                if items[i].as_str() is .Some(s) {
+                    out.push(s.clone())
+                }
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+priv fn str_list_json(items: [str]) -> std.json.Value {
+    let vals: Vec<std.json.Value> = []
+    for i in 0..items.len() {
+        vals.push(gymclaw.json_util.str_val(items[i]))
+    }
+    gymclaw.json_util.list_val(move vals)
+}
+
+priv fn load_or_create_state(
+    db: gymclaw.db.sqlite.Connection,
+) -> gymclaw.db.models.OnboardingState needs { gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+    if db.query_opt(
+        "SELECT id, completed_fingerprint, interview_json, split_json, plan_text FROM onboarding_state WHERE id = 1",
+        [],
+    )? is .Some(row) {
+        return gymclaw.db.models.OnboardingState {
+            id: row.get_i64(0)?,
+            completed_fingerprint: row.get_opt_str(1)?,
+            interview_json: row.get_json(2)?,
+            split_json: parse_str_list(row.get_json(3)?),
+            plan_text: row.get_opt_str(4)?,
+        }
+    }
+    let _ = db.execute(
+        "INSERT INTO onboarding_state (id, completed_fingerprint, interview_json, split_json, plan_text) VALUES (1, NULL, '{}', '[]', NULL)",
+        [],
+    )?
+    gymclaw.db.models.OnboardingState {
+        id: 1,
+        completed_fingerprint: .None,
+        interview_json: gymclaw.json_util.empty_obj(),
+        split_json: [],
+        plan_text: .None,
+    }
+}
+
+priv fn save_state(
+    db: gymclaw.db.sqlite.Connection,
+    row: gymclaw.db.models.OnboardingState,
+) needs { gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
+    let _ = db.execute(
+        "UPDATE onboarding_state SET completed_fingerprint = ?1, interview_json = ?2, split_json = ?3, plan_text = ?4 WHERE id = 1",
+        [
+            gymclaw.db.sqlite.val_opt_text(row.completed_fingerprint),
+            gymclaw.db.sqlite.val_text(row.interview_json.encode()),
+            gymclaw.db.sqlite.val_text(str_list_json(row.split_json.view_of()).encode()),
+            gymclaw.db.sqlite.val_opt_text(row.plan_text),
+        ],
+    )?
+}
+
+priv fn template_options(
+    db: gymclaw.db.sqlite.Connection,
+) -> Vec<std.json.Value> needs { gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+    let rows = db.query("SELECT id, definition_json FROM workout_template ORDER BY id", [])?
+    let out: Vec<std.json.Value> = []
+    for i in 0..rows.len() {
+        let tid = rows[i].get_str(0)?
+        let def = rows[i].get_json(1)?
+        let name = gymclaw.json_util.get_str(def, "name") ?? ""
+        let source = gymclaw.json_util.get_str(def, "source") ?? "user"
+        let ex_count: i64 = match def.get_view("exercises") {
+            .Some(.List { items }) => items.len().to_i64()
+            _ => 0
+        }
+        out.push(gymclaw.json_util.obj_val([
+            ("id", gymclaw.json_util.str_val(tid)),
+            ("name", gymclaw.json_util.str_val(name)),
+            ("source", gymclaw.json_util.str_val(source)),
+            ("exercise_count", gymclaw.json_util.i64_val(ex_count)),
+        ]))
+    }
+    out
+}
+
+priv fn review_fingerprint(
+    db: gymclaw.db.sqlite.Connection,
+    row: gymclaw.db.models.OnboardingState,
+) -> str needs { std.sys.Env, std.sys.Clock, std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+    let templates: Vec<std.json.Value> = []
+    for i in 0..row.split_json.len() {
+        let tpl = gymclaw.domain.templates.get_template(db, row.split_json[i])?
+        templates.push(tpl.to_json())
+    }
+    let prof = gymclaw.domain.profile.get_profile(db)?
+    let payload = gymclaw.json_util.obj_val([
+        ("interview", row.interview_json.clone()),
+        ("profile", prof.to_json()),
+        ("split", gymclaw.json_util.list_val(move templates)),
+    ])
+    fingerprint(payload)
+}
+
+priv fn has_key(obj: std.json.Value, key: str) -> bool {
+    obj.get_view(key) is .Some(_)
+}
+
+priv fn answered(row: gymclaw.db.models.OnboardingState, key: str) -> bool {
+    if has_key(row.interview_json, key) {
+        return true
+    }
+    // Owners mid-setup from the old 5-question interview keep their progress.
+    match key {
+        "routine" => has_key(row.interview_json, "schedule")
+        "locale" => has_key(row.interview_json, "preferences")
+        _ => false
+    }
+}
+
+priv fn missing_keys(row: gymclaw.db.models.OnboardingState) -> Vec<str> {
+    let qs = questions()
+    let out: Vec<str> = []
+    for i in 0..qs.len() {
+        if !answered(row, qs[i].key) {
+            out.push(qs[i].key.clone())
+        }
+    }
+    out
+}
+
+priv fn find_question(key: str) -> Option<Question> {
+    let qs = questions()
+    for i in 0..qs.len() {
+        if qs[i].key == key {
+            return .Some(qs[i].clone())
+        }
+    }
+    .None
+}
+
+/// Interview questions not answered yet; None once setup is finished.
+pub fn unanswered(
+    db: gymclaw.db.sqlite.Connection,
+) -> Option<Vec<str>> needs { gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+    let row = load_or_create_state(db)?
+    if row.completed_fingerprint is .None {
+        .Some(missing_keys(row))
+    } else {
+        .None
+    }
+}
+
+priv fn step_and_instruction(
+    row: gymclaw.db.models.OnboardingState,
+    missing: [str],
+    runtime_enabled: bool,
+) -> (str, str) {
+    if row.completed_fingerprint is .Some(_) {
+        let instr = if runtime_enabled {
+            "Setup done; reminders and weekly planning are on. The bot sends the owner a **What you can do now** tips message right before your reply, so don't repeat tips or recap the setup. Reply in one or two short lines: if drafted_week has sessions, name the first one (day and time) and ask if it works, with buttons \"Sounds good\", \"Train today\", \"Different time\", plus \"Start next week\" only when that session is in the current week; otherwise say you'll plan the week ahead and they can ask for a session anytime. On \"Train today\", move the first drafted session to today with session_update (keeping rotation and weekly count); on \"Start next week\", cancel the current week's drafted sessions."
+        } else {
+            "Setup done. Runtime reminders are currently off; turn them on when the owner asks."
+        }
+        return ("READY", instr)
+    }
+    if !missing.is_empty() {
+        let ask = match find_question(missing[0]) {
+            .Some(q) => q.ask
+            .None => ""
+        }
+        return ("INTERVIEW", ask)
+    }
+    if row.split_json.is_empty() {
+        return (
+            "PLAN",
+            "Ask whether they follow a plan (screenshots, a list, a CSV export) or want one built. If building from scratch, ask once about experience level and any injuries/limitations first. When they share a plan, read every workout and every exercise in that same turn: save each workout with template (action import), then call plan_set in rotation order, and reply with one review summary + a \"Looks good \u{2705}\" button so they confirm once.",
+        )
+    }
+    (
+        "REVIEW",
+        "Summarise in one short message what the owner told you and the plan's workouts (leave out defaults they never mentioned); finish when the owner confirms.",
+    )
+}
+
+/// Setup is done once the owner confirmed the summary; it never restarts.
+pub fn finished(
+    db: gymclaw.db.sqlite.Connection,
+) -> bool needs { gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+    let Some(row) = db.query_opt("SELECT completed_fingerprint FROM onboarding_state WHERE id = 1", [])? else {
+        return false
+    }
+    row.get_opt_str(0)? is .Some(_)
+}
+
+/// Lightweight setup summary for context snapshot (None once finished).
+pub fn prompt_summary(
+    db: gymclaw.db.sqlite.Connection,
+) -> Option<str> needs { gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+    let row = load_or_create_state(db)?
+    if row.completed_fingerprint is .Some(_) {
+        return .None
+    }
+    let missing = missing_keys(row)
+    let (step, instruction) = step_and_instruction(row, missing.view_of(), false)
+    let line = match step {
+        "INTERVIEW" => {
+            let Some(next) = find_question(missing[0]) else { return .None }
+            let qs_len = questions().len()
+            let done = qs_len - missing.len()
+            let joined = std.text.join(missing, ", ")
+            "Setup: INTERVIEW ($done/$qs_len done) \u{00b7} next: ${next.key} (\"$instruction\"; ${next.how}) \u{00b7} missing: $joined. Don't restate, paraphrase or praise what the owner just told you (no \"X, got it\"); go straight to the next question."
+        }
+        "PLAN" => "Setup: PLAN \u{00b7} $instruction"
+        _ => "Setup: REVIEW \u{00b7} $instruction (call onboarding_status for review_fingerprint before onboarding_finish)"
+    }
+    .Some(line)
+}
+
+priv fn remove_json_keys(v: std.json.Value, drop: [str]) -> std.json.Value {
+    match v {
+        .Object { keys, values } => {
+            let nk: Vec<str> = []
+            let nv: Vec<std.json.Value> = []
+            for i in 0..keys.len() {
+                let k = keys[i]
+                let skip = false
+                for j in 0..drop.len() {
+                    if drop[j] == k {
+                        skip = true
+                        break
+                    }
+                }
+                if !skip {
+                    nk.push(k.clone())
+                    nv.push(values[i].clone())
+                }
+            }
+            std.json.Value.Object { keys: nk.items, values: nv.items }
+        }
+        other => other.clone()
+    }
+}
+
+priv fn runtime_is_enabled(
+    db: gymclaw.db.sqlite.Connection,
+) -> bool needs { gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+    match db.query_opt("SELECT enabled FROM runtime_settings WHERE id = 1", [])? {
+        .Some(row) => row.get_bool(0)?
+        .None => false
+    }
+}
+
+pub fn status(
+    db: gymclaw.db.sqlite.Connection,
+) -> std.json.Value needs { std.sys.Env, std.sys.Clock, std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+    let row = load_or_create_state(db)?
+    let missing = missing_keys(row)
+    let ready = row.completed_fingerprint is .Some(_)
+    let runtime_enabled = runtime_is_enabled(db)?
+    let (step, instruction) = step_and_instruction(row, missing.view_of(), runtime_enabled)
+    let fp = if row.split_json.is_empty() {
+        Option<str>.None
+    } else {
+        Option<str>.Some(review_fingerprint(db, row)?)
+    }
+    let next: Option<str> = if !ready && !missing.is_empty() {
+        .Some(missing[0].clone())
+    } else {
+        .None
+    }
+    let how: Option<str> = match next {
+        .Some(k) => match find_question(k) {
+            .Some(q) => .Some(q.how)
+            .None => .None
+        }
+        .None => .None
+    }
+    let profile = gymclaw.domain.profile.get_profile(db)?
+    let defaults = gymclaw.domain.profile.default_profile()
+    let profile_val = profile.to_json()
+    if !ready {
+        let drop: Vec<str> = []
+        if missing.contains("locale") {
+            drop.push("timezone")
+            drop.push("weight_unit")
+        }
+        if missing.contains("routine") {
+            drop.push("weekly_min_sessions")
+            drop.push("weekly_target_sessions")
+            drop.push("weekly_max_sessions")
+            drop.push("weekdays_allowed")
+            drop.push("minimum_full_rest_days_between_sessions")
+        }
+        if profile.prep_minutes == defaults.prep_minutes {
+            drop.push("prep_minutes")
+        }
+        if profile.commute_to_gym_minutes == defaults.commute_to_gym_minutes {
+            drop.push("commute_to_gym_minutes")
+        }
+        if profile.commute_home_minutes == defaults.commute_home_minutes {
+            drop.push("commute_home_minutes")
+        }
+        if profile.preferred_workout_minutes == defaults.preferred_workout_minutes {
+            drop.push("preferred_workout_minutes")
+            drop.push("minimum_workout_minutes")
+        }
+        if profile.earliest_workout_start == defaults.earliest_workout_start
+            && profile.latest_workout_finish == defaults.latest_workout_finish
+        {
+            drop.push("earliest_workout_start")
+            drop.push("latest_workout_finish")
+        }
+        if profile.session_reminders == defaults.session_reminders {
+            drop.push("session_reminders")
+        }
+        profile_val = remove_json_keys(profile_val, drop.view_of())
+    }
+    let missing_out: Vec<str> = if ready { [] } else { missing }
+    let tpls = template_options(db)?
+    gymclaw.json_util.obj_val([
+        ("step", gymclaw.json_util.str_val(step)),
+        ("ready", gymclaw.json_util.bool_val(ready)),
+        ("next_question", gymclaw.json_util.opt_str_val(next)),
+        ("how_to_save", gymclaw.json_util.opt_str_val(how)),
+        ("missing", str_list_json(missing_out.view_of())),
+        ("answers", row.interview_json.clone()),
+        ("profile", profile_val),
+        ("split", str_list_json(row.split_json.view_of())),
+        ("plan", gymclaw.json_util.opt_str_val(row.plan_text)),
+        ("templates", gymclaw.json_util.list_val(move tpls)),
+        ("review_fingerprint", gymclaw.json_util.opt_str_val(fp)),
+        ("runtime_enabled", gymclaw.json_util.bool_val(runtime_enabled)),
+        ("instruction", gymclaw.json_util.str_val(instruction)),
+    ])
+}
+
+/// Weekly min/max and minimum session length follow the owner's answers so validation holds.
+priv fn apply_profile(
+    db: gymclaw.db.sqlite.Connection,
+    changes: std.json.Value,
+) needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+    let current = gymclaw.domain.profile.get_profile(db)?
+    let extra: Vec<(str, std.json.Value)> = []
+    if changes.get_view("weekly_target_sessions") is .Some(tv) {
+        extra.push(("weekly_max_sessions", tv.to_owned()))
+        if tv.as_i64() is .Some(t) {
+            let min_s = if current.weekly_min_sessions < t { current.weekly_min_sessions } else { t }
+            extra.push(("weekly_min_sessions", gymclaw.json_util.i64_val(min_s)))
+        }
+    }
+    let derived = gymclaw.json_util.merge_objects(changes, gymclaw.json_util.obj_val(move extra))
+    if !has_key(changes, "minimum_full_rest_days_between_sessions") {
+        let target = gymclaw.json_util.get_i64(derived, "weekly_target_sessions") ?? current.weekly_target_sessions
+        let days: Vec<i64> = match derived.get_view("weekdays_allowed") {
+            .Some(.List { items }) => {
+                let d: Vec<i64> = []
+                for i in 0..items.len() {
+                    if items[i].as_i64() is .Some(n) { d.push(n) }
+                }
+                d
+            }
+            _ => current.weekdays_allowed.clone()
+        }
+        days.sort()
+        let non_adjacent: i64 = 0
+        let last: Option<i64> = .None
+        for i in 0..days.len() {
+            let d = days[i]
+            if i > 0 && days[i - 1] == d { continue }
+            let ok = match last {
+                .None => true
+                .Some(prev) => d - prev > 1
+            }
+            if ok {
+                non_adjacent += 1
+                last = .Some(d)
+            }
+        }
+        if target > non_adjacent {
+            derived = gymclaw.json_util.merge_objects(
+                derived,
+                gymclaw.json_util.obj_val([("minimum_full_rest_days_between_sessions", gymclaw.json_util.i64_val(0))]),
+            )
+        }
+    }
+    if gymclaw.json_util.get_i64(changes, "preferred_workout_minutes") is .Some(minutes) {
+        let min_m = if current.minimum_workout_minutes < minutes { current.minimum_workout_minutes } else { minutes }
+        derived = gymclaw.json_util.merge_objects(
+            derived,
+            gymclaw.json_util.obj_val([("minimum_workout_minutes", gymclaw.json_util.i64_val(min_m))]),
+        )
+    }
+    if changes.get_view("commute_to_gym_minutes") is .Some(commute) {
+        if !has_key(changes, "commute_home_minutes") {
+            derived = gymclaw.json_util.merge_objects(
+                derived,
+                gymclaw.json_util.obj_val([("commute_home_minutes", commute.to_owned())]),
+            )
+        }
+    }
+    let _ = gymclaw.domain.profile.update_profile(db, derived)?
+}
+
+priv fn enable_runtime_once(
+    db: gymclaw.db.sqlite.Connection,
+    recipient: Option<str>,
+) needs { gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+    if db.query_opt("SELECT id FROM runtime_settings WHERE id = 1", [])? is .Some(_) {
+        return
+    }
+    if recipient is .Some(rec) {
+        let _ = db.execute(
+            "INSERT INTO runtime_settings (id, recipient, enabled, crowd_polling_enabled) VALUES (1, ?1, 1, 0)",
+            [gymclaw.db.sqlite.val_text(rec)],
+        )?
+    }
+}
+
+priv fn char_count(s: str) -> u64 {
+    let n: u64 = 0
+    for _ in s.chars() { n += 1 }
+    n
+}
+
+priv fn mutate(
+    conn: gymclaw.db.sqlite.Connection,
+    operation: str,
+    request_id: str,
+    intent: std.json.Value,
+    now: gymclaw.time.Ts,
+    action: () -> std.json.Value from { action } fails E,
+) -> std.json.Value needs { std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error, E } {
+    if request_id.is_empty() || request_id.len() > 200 {
+        fail gymclaw.error.domain("REQUEST_ID_REQUIRED", "Mutation requires request ID (1\u{2013}200 characters)")
+    }
+    let request = gymclaw.json_util.obj_val([
+        ("operation", gymclaw.json_util.str_val(operation)),
+        ("intent", intent.clone()),
+    ])
+    let prev = conn.query_opt(
+        "SELECT payload_json FROM agent_event WHERE correlation_id = ?1 LIMIT 1",
+        [gymclaw.db.sqlite.val_text(request_id)],
+    )?
+    if prev is .Some(row) {
+        let payload = row.get_json(0)?
+        let prev_req = match payload.get_view("request") {
+            .Some(v) => v.encode()
+            .None => ""
+        }
+        if prev_req != request.encode() {
+            fail gymclaw.error.domain("IDEMPOTENCY_CONFLICT", "Request ID already used with different intent")
+        }
+        if payload.get_view("result") is .Some(v) {
+            return v.to_owned()
+        }
+        return gymclaw.json_util.null_val()
+    }
+    let data = action()?
+    let result = gymclaw.json_util.obj_val([("data", data)])
+    let payload = gymclaw.json_util.obj_val([
+        ("request", request),
+        ("result", result.clone()),
+    ])
+    let _ = conn.execute(
+        "INSERT INTO agent_event (id, type, created_at, payload_json, handled_at, correlation_id) VALUES (?1, ?2, ?3, ?4, NULL, ?5)",
+        [
+            gymclaw.db.sqlite.val_text(gymclaw.db.new_id()),
+            gymclaw.db.sqlite.val_text(operation),
+            gymclaw.db.sqlite.val_ts(now),
+            gymclaw.db.sqlite.val_text(payload.encode()),
+            gymclaw.db.sqlite.val_text(request_id),
+        ],
+    )?
+    result
+}
+
+/// Answer questions, confirm the plan or finish. Mutation result envelope with the new `status`.
+pub fn update(
+    db: gymclaw.db.sqlite.Connection,
+    upd: Update,
+    now: gymclaw.time.Ts,
+    request_id: str,
+) -> std.json.Value needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+    let (operation, intent) = match upd {
+        .Answer { answers, profile } => (
+            "answer",
+            gymclaw.json_util.obj_val([
+                ("answers", answers.clone()),
+                ("profile", match profile { .Some(p) => p.clone(), .None => gymclaw.json_util.null_val() }),
+                ("template_ids", gymclaw.json_util.null_val()),
+                ("fingerprint", gymclaw.json_util.null_val()),
+            ]),
+        )
+        .ConfirmPlan { templates, plan } => (
+            "confirm-plan",
+            gymclaw.json_util.obj_val([
+                ("answers", gymclaw.json_util.null_val()),
+                ("profile", gymclaw.json_util.null_val()),
+                ("template_ids", str_list_json(templates.view_of())),
+                ("plan", gymclaw.json_util.opt_str_val(plan)),
+                ("fingerprint", gymclaw.json_util.null_val()),
+            ]),
+        )
+        .Finish { fingerprint: fp, .. } => (
+            "finish",
+            gymclaw.json_util.obj_val([
+                ("answers", gymclaw.json_util.null_val()),
+                ("profile", gymclaw.json_util.null_val()),
+                ("template_ids", gymclaw.json_util.null_val()),
+                ("fingerprint", gymclaw.json_util.opt_str_val(fp)),
+            ]),
+        )
+    }
+    mutate(db, "onboarding.$operation", request_id, intent, now) {
+        let row = load_or_create_state(db)?
+        let needs_profile_pairs: Vec<(str, std.json.Value)> = []
+        match upd {
+            .Answer { answers, profile } => {
+                let akeys: Vec<str> = []
+                let avals: Vec<std.json.Value> = []
+                match answers {
+                    .Object { keys, values } => {
+                        for i in 0..keys.len() {
+                            akeys.push(keys[i].clone())
+                            avals.push(values[i].clone())
+                        }
+                    }
+                    _ => fail gymclaw.error.domain("ONBOARDING_ANSWER_REQUIRED", "Supply at least one interview answer")
+                }
+                if akeys.len() == 0 {
+                    fail gymclaw.error.domain("ONBOARDING_ANSWER_REQUIRED", "Supply at least one interview answer")
+                }
+                let unknown: Vec<str> = []
+                for i in 0..akeys.len() {
+                    let k = akeys[i]
+                    if find_question(k) is .None {
+                        if !unknown.contains(k) {
+                            unknown.push(k.clone())
+                        }
+                    }
+                }
+                if !unknown.is_empty() {
+                    unknown.sort()
+                    let joined = std.text.join(unknown, ", ")
+                    fail gymclaw.error.domain("ONBOARDING_UNKNOWN_QUESTION", "Unknown interview keys: $joined")
+                }
+                for i in 0..avals.len() {
+                    let ok = match avals[i].as_str() {
+                        .Some(s) => {
+                            let n = char_count(s.trim())
+                            n >= 1 && n <= 300
+                        }
+                        .None => false
+                    }
+                    if !ok {
+                        fail gymclaw.error.domain("ONBOARDING_ANSWER_REQUIRED", "Answers are short owner-stated text (1\u{2013}300 chars)")
+                    }
+                }
+                let accepted_pairs: Vec<(str, std.json.Value)> = []
+                let missing_fields: Vec<str> = []
+                for i in 0..akeys.len() {
+                    let k = akeys[i]
+                    let v = avals[i]
+                    let required: Vec<str> = match find_question(k) {
+                        .Some(q) => q.needs
+                        .None => []
+                    }
+                    let lacking: Vec<str> = []
+                    for j in 0..required.len() {
+                        let f = required[j]
+                        let present = match profile {
+                            .Some(p) => has_key(p, f)
+                            .None => false
+                        }
+                        if !present {
+                            lacking.push(f.clone())
+                            if !missing_fields.contains(f) {
+                                missing_fields.push(f.clone())
+                            }
+                        }
+                    }
+                    if lacking.is_empty() {
+                        let s = v.as_str() ?? ""
+                        accepted_pairs.push((k.clone(), gymclaw.json_util.str_val(s.trim())))
+                    } else {
+                        needs_profile_pairs.push((k.clone(), str_list_json(lacking.view_of())))
+                    }
+                }
+                if accepted_pairs.is_empty() {
+                    missing_fields.sort()
+                    let joined = std.text.join(missing_fields, ", ")
+                    fail gymclaw.error.domain("ONBOARDING_PROFILE_REQUIRED", "Also set profile fields: $joined")
+                }
+                if profile is .Some(p) {
+                    let non_empty = match p {
+                        .Object { keys, .. } => keys.len() > 0
+                        _ => false
+                    }
+                    if non_empty {
+                        apply_profile(db, p)?
+                    }
+                }
+                row.interview_json = gymclaw.json_util.merge_objects(
+                    row.interview_json,
+                    gymclaw.json_util.obj_val(move accepted_pairs),
+                )
+            }
+            .ConfirmPlan { templates, plan } => {
+                if templates.is_empty() {
+                    fail gymclaw.error.domain(
+                        "ONBOARDING_TEMPLATE_REQUIRED",
+                        "Choose one or more confirmed workout templates, in rotation order",
+                    )
+                }
+                for i in 0..templates.len() {
+                    let tpl = gymclaw.domain.templates.get_template(db, templates[i])?
+                    let src = std.text.ascii_lower_str(tpl.source)
+                    if src == "demo" || src == "demo_fixture" || src == "fixture" || src == "synthetic" {
+                        fail gymclaw.error.domain(
+                            "ONBOARDING_REAL_TEMPLATE_REQUIRED",
+                            "Demo templates are not real owner training plans",
+                        )
+                    }
+                }
+                row.split_json = templates.clone()
+                if plan is .Some(p) {
+                    let tr = p.trim()
+                    row.plan_text = if tr.is_empty() { .None } else { .Some(tr) }
+                }
+            }
+            .Finish { fingerprint: expected, recipient } => {
+                let current = status(db)?
+                let fp = gymclaw.json_util.get_str(current, "review_fingerprint")
+                let step_s = gymclaw.json_util.get_str(current, "step") ?? ""
+                let step_ok = step_s == "REVIEW" || step_s == "READY"
+                if !step_ok || fp is .None || expected != fp {
+                    fail gymclaw.error.domain(
+                        "ONBOARDING_INCOMPLETE",
+                        "Finish the interview and confirm a plan, then use the current review fingerprint",
+                    )
+                }
+                let first_finish = row.completed_fingerprint is .None
+                row.completed_fingerprint = fp
+                save_state(db, row)?
+                if first_finish {
+                    enable_runtime_once(db, recipient)?
+                }
+                return status(db)?
+            }
+        }
+        save_state(db, row)?
+        let out = status(db)?
+        if !needs_profile_pairs.is_empty() {
+            out = gymclaw.json_util.merge_objects(
+                out,
+                gymclaw.json_util.obj_val([
+                    ("needs_profile", gymclaw.json_util.obj_val(move needs_profile_pairs)),
+                ]),
+            )
+        }
+        out
+    }?
+}
+
+test "interview, plan, review, finish lifecycle" {
+    provide { std.sys.Host, gymclaw.db.sqlite.Sqlite3, std.Unsafe } {
+        let db = gymclaw.db.test_db()?
+        defer db.close()
+        let t0 = gymclaw.time.Ts.parse("2026-10-12T08:00:00+00:00", .None)?
+        assert gymclaw.json_util.get_str(status(db)?, "next_question") == .Some("goal")
+
+        // Mixed batch saves valid answers and reports missing profile fields
+        let mixed = gymclaw.json_util.parse("{\"goal\":\"Lose fat and build muscle\",\"routine\":\"3x, Mon/Wed/Fri, at home\"}")?
+        let partial = update(db, Update.Answer { answers: mixed, profile: .None }, t0, "mixed")?
+        let .Some(pdata) = partial.get_view("data") else { assert false; return }
+        let .Some(pans) = pdata.get_view("answers") else { assert false; return }
+        assert gymclaw.json_util.get_str(pans.to_owned(), "goal") == .Some("Lose fat and build muscle")
+        assert pdata.get_view("needs_profile") is .Some(_)
+
+        // Purely missing profile fields fails
+        let locale_only = gymclaw.json_util.parse("{\"locale\":\"New York\"}")?
+        let err_code = try {
+            let _ = update(db, Update.Answer { answers: locale_only, profile: .None }, t0, "no-prof")?
+            "OK"
+        } catch {
+            e => e.code()
+        }
+        assert err_code == "ONBOARDING_PROFILE_REQUIRED"
+
+        // Answer routine + locale with profile
+        let rest = gymclaw.json_util.parse("{\"routine\":\"3x, Mon/Wed/Fri, at home\",\"locale\":\"New York\"}")?
+        let prof = gymclaw.json_util.parse("{\"weekly_target_sessions\":3,\"weekdays_allowed\":[0,2,4],\"commute_to_gym_minutes\":0,\"weight_unit\":\"lb\",\"timezone\":\"America/New_York\"}")?
+        let r2 = update(db, Update.Answer { answers: rest, profile: .Some(prof) }, t0, "rest")?
+        let .Some(r2d) = r2.get_view("data") else { assert false; return }
+        assert gymclaw.json_util.get_str(r2d.to_owned(), "step") == .Some("PLAN")
+        let p = gymclaw.domain.profile.get_profile(db)?
+        assert p.weekly_max_sessions == 3
+        assert p.commute_home_minutes == 0
+        assert p.weight_unit == gymclaw.db.models.WeightUnit.Lb
+        assert p.timezone == "America/New_York"
+
+        // Demo template rejected
+        let demo_tpl = gymclaw.domain.templates.TemplateDef.from_json(gymclaw.json_util.parse("{\"id\":\"demo\",\"name\":\"demo\",\"source\":\"demo\",\"exercises\":[{\"id\":\"row\",\"name\":\"Row\",\"role\":\"pull\",\"guide_id\":\"seated-row\",\"target_weight\":40}]}")?)?
+        let _ = gymclaw.domain.templates.upsert_template(db, demo_tpl)?
+        let demo_err = try {
+            let _ = update(db, Update.ConfirmPlan { templates: ["demo"], plan: .None }, t0, "demo")?
+            "OK"
+        } catch {
+            e => e.code()
+        }
+        assert demo_err == "ONBOARDING_REAL_TEMPLATE_REQUIRED"
+
+        // Real template accepted -> REVIEW -> Finish -> READY
+        let real_tpl = gymclaw.domain.templates.TemplateDef.from_json(gymclaw.json_util.parse("{\"id\":\"push\",\"name\":\"push\",\"source\":\"user\",\"exercises\":[{\"id\":\"row\",\"name\":\"Row\",\"role\":\"pull\",\"guide_id\":\"seated-row\",\"target_weight\":40}]}")?)?
+        let _ = gymclaw.domain.templates.upsert_template(db, real_tpl)?
+        let rev = update(db, Update.ConfirmPlan { templates: ["push"], plan: .Some("3x push") }, t0, "plan")?
+        let .Some(revd) = rev.get_view("data") else { assert false; return }
+        assert gymclaw.json_util.get_str(revd.to_owned(), "step") == .Some("REVIEW")
+        let fp = gymclaw.json_util.get_str(revd.to_owned(), "review_fingerprint")
+        assert fp is .Some(_)
+
+        // Stale fingerprint rejected
+        let bad_fp = try {
+            let _ = update(db, Update.Finish { fingerprint: .Some("stale"), recipient: .None }, t0, "bad")?
+            "OK"
+        } catch {
+            e => e.code()
+        }
+        assert bad_fp == "ONBOARDING_INCOMPLETE"
+
+        let done = update(db, Update.Finish { fingerprint: fp, recipient: .Some("42") }, t0, "finish")?
+        let .Some(doned) = done.get_view("data") else { assert false; return }
+        assert gymclaw.json_util.get_bool(doned.to_owned(), "ready") == .Some(true)
+        assert finished(db)?
+        assert prompt_summary(db)? is .None
+        assert runtime_is_enabled(db)?
+    }
+}
+
+test "four-day routine allows consecutive days and idempotency holds" {
+    provide { std.sys.Host, gymclaw.db.sqlite.Sqlite3, std.Unsafe } {
+        let db = gymclaw.db.test_db()?
+        defer db.close()
+        let t0 = gymclaw.time.Ts.parse("2026-10-12T08:00:00+00:00", .None)?
+        // Pre-seed paused runtime: finish must never unpause it
+        let _ = db.execute("INSERT INTO runtime_settings (id, recipient, enabled, crowd_polling_enabled) VALUES (1, '42', 0, 0)", [])?
+        let answers = gymclaw.json_util.parse("{\"goal\":\"Build muscle\",\"routine\":\"4x Mon/Tue/Thu/Fri\",\"locale\":\"Berlin\"}")?
+        let prof = gymclaw.json_util.parse("{\"weekly_target_sessions\":4,\"weekdays_allowed\":[0,1,3,4],\"weight_unit\":\"kg\",\"timezone\":\"Europe/Berlin\"}")?
+        let first = update(db, Update.Answer { answers: answers.clone(), profile: .Some(prof.clone()) }, t0, "one")?
+        let retry = update(db, Update.Answer { answers, profile: .Some(prof) }, t0, "one")?
+        assert first.encode() == retry.encode()
+        assert gymclaw.domain.profile.get_profile(db)?.minimum_full_rest_days_between_sessions == 0
+
+        let conflict = try {
+            let _ = update(db, Update.Answer { answers: gymclaw.json_util.parse("{\"goal\":\"Strength\"}")?, profile: .None }, t0, "one")?
+            "OK"
+        } catch {
+            e => e.code()
+        }
+        assert conflict == "IDEMPOTENCY_CONFLICT"
+
+        let real_tpl = gymclaw.domain.templates.TemplateDef.from_json(gymclaw.json_util.parse("{\"id\":\"push\",\"name\":\"push\",\"source\":\"user\",\"exercises\":[{\"id\":\"row\",\"name\":\"Row\",\"role\":\"pull\",\"guide_id\":\"seated-row\",\"target_weight\":40}]}")?)?
+        let _ = gymclaw.domain.templates.upsert_template(db, real_tpl)?
+        let rev = update(db, Update.ConfirmPlan { templates: ["push"], plan: .None }, t0, "plan")?
+        let .Some(revd) = rev.get_view("data") else { assert false; return }
+        let fp = gymclaw.json_util.get_str(revd.to_owned(), "review_fingerprint")
+        let _ = update(db, Update.Finish { fingerprint: fp, recipient: .Some("42") }, t0, "finish")?
+        assert !runtime_is_enabled(db)?
+    }
+}

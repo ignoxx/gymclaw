@@ -1,0 +1,722 @@
+/// Durable agent event inbox; acknowledgement never deletes history.
+namespace gymclaw.domain.events
+
+pub const TRIGGER_EVENT: str = "extension.trigger"
+priv const STALE_WORKOUT_HOURS: i64 = 3
+
+priv struct Kind {
+    name: str
+    open: bool
+    wake: bool
+    mid_workout: bool
+}
+
+priv fn all_kinds() -> Vec<Kind> {
+    [
+        Kind { name: "notifications.delivery_unknown", open: true, wake: false, mid_workout: false },
+        Kind { name: "notifications.delivery_failed", open: true, wake: false, mid_workout: false },
+        Kind { name: "planning.attention", open: true, wake: true, mid_workout: false },
+        Kind { name: "planning.replan_required", open: true, wake: true, mid_workout: false },
+        Kind { name: "planning.no_show", open: true, wake: false, mid_workout: false },
+        Kind { name: "workout.missed", open: true, wake: true, mid_workout: false },
+        Kind { name: "planning.weekly_briefing", open: true, wake: true, mid_workout: false },
+        Kind { name: "planning.memory_review", open: false, wake: true, mid_workout: false },
+        Kind { name: "workout.stale", open: true, wake: true, mid_workout: true },
+        Kind { name: "extension.trigger", open: true, wake: true, mid_workout: false },
+    ]
+}
+
+priv fn open_types_sql() -> str {
+    let ks = all_kinds()
+    let parts: Vec<str> = []
+    for i in 0..ks.len() {
+        if ks[i].open {
+            parts.push("'${ks[i].name}'")
+        }
+    }
+    "(${std.text.join(parts, ", ")})"
+}
+
+priv fn wake_types_sql() -> str {
+    let ks = all_kinds()
+    let parts: Vec<str> = []
+    for i in 0..ks.len() {
+        if ks[i].wake {
+            parts.push("'${ks[i].name}'")
+        }
+    }
+    "(${std.text.join(parts, ", ")})"
+}
+
+/// SHA-256 hex digest (lowercase) of `text`.
+pub fn sha256_hex(text: str) -> str {
+    let bytes = std.bytes.of_str(text)
+    let digest = std.crypto.sha256(bytes.view_of())
+    let out = std.bytes.Bytes.with_capacity(64)
+    for i in 0..32u64 {
+        out.push_hex(digest[i].to_u64(), 2, std.enc.Case.Lower)
+    }
+    try { out.to_str()? } catch { _ => "" }
+}
+
+priv fn event_from_row(row: gymclaw.db.sqlite.Row) -> gymclaw.db.models.AgentEvent fails { gymclaw.error.Error } {
+    gymclaw.db.models.AgentEvent {
+        id: row.get_str(0)?,
+        kind: row.get_str(1)?,
+        created_at: row.get_ts(2)?,
+        payload_json: row.get_json(3)?,
+        handled_at: row.get_opt_ts(4)?,
+        correlation_id: row.get_opt_str(5)?,
+    }
+}
+
+priv const EVENT_COLS: str = "id, type, created_at, payload_json, handled_at, correlation_id"
+
+/// Append an audit/agent event.
+pub fn emit(
+    db: gymclaw.db.sqlite.Connection,
+    kind: str,
+    now: gymclaw.time.Ts,
+    payload: std.json.Value,
+) -> gymclaw.db.models.AgentEvent needs { std.sys.Random, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
+    let id = gymclaw.db.new_id()
+    let _ = db.execute(
+        "INSERT INTO agent_event (id, type, created_at, payload_json, handled_at, correlation_id) VALUES (?1, ?2, ?3, ?4, NULL, NULL)",
+        [
+            gymclaw.db.sqlite.val_text(id),
+            gymclaw.db.sqlite.val_text(kind),
+            gymclaw.db.sqlite.val_ts(now),
+            gymclaw.db.sqlite.val_text(payload.encode()),
+        ],
+    )?
+    gymclaw.db.models.AgentEvent {
+        id,
+        kind: kind.clone(),
+        created_at: now,
+        payload_json: payload.clone(),
+        handled_at: .None,
+        correlation_id: .None,
+    }
+}
+
+/// Set an event's `correlation_id`.
+pub fn set_correlation_id(
+    db: gymclaw.db.sqlite.Connection,
+    event_id: str,
+    correlation_id: str,
+) needs { gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
+    let _ = db.execute(
+        "UPDATE agent_event SET correlation_id = ?1 WHERE id = ?2",
+        [gymclaw.db.sqlite.val_text(correlation_id), gymclaw.db.sqlite.val_text(event_id)],
+    )?
+}
+
+/// Check for an existing idempotent mutation result; fails on `REQUEST_ID_REQUIRED` or `IDEMPOTENCY_CONFLICT`.
+pub fn check_idempotent(
+    db: gymclaw.db.sqlite.Connection,
+    operation: str,
+    request_id: str,
+    intent: std.json.Value,
+) -> Option<std.json.Value> needs { gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+    if request_id.is_empty() || request_id.len() > 200 {
+        fail gymclaw.error.domain("REQUEST_ID_REQUIRED", "Mutation requires request ID (1–200 characters)")
+    }
+    let request = gymclaw.json_util.obj_val([
+        ("operation", gymclaw.json_util.str_val(operation)),
+        ("intent", intent.clone()),
+    ])
+    let existing = db.query_opt(
+        "SELECT payload_json FROM agent_event WHERE correlation_id = ?1",
+        [gymclaw.db.sqlite.val_text(request_id)],
+    )?
+    if existing is .Some(row) {
+        let payload = row.get_json(0)?
+        let same = match payload.get_view("request") {
+            .Some(pr) => pr.encode() == request.encode()
+            .None => false
+        }
+        if !same {
+            fail gymclaw.error.domain("IDEMPOTENCY_CONFLICT", "Request ID already used with different intent")
+        }
+        let res = match payload.get_view("result") {
+            .Some(r) => r.to_owned()
+            .None => gymclaw.json_util.empty_obj()
+        }
+        return .Some(res)
+    }
+    .None
+}
+
+/// Record a completed idempotent mutation as an `agent_event` and return `{"data": data}`.
+pub fn record_idempotent(
+    db: gymclaw.db.sqlite.Connection,
+    operation: str,
+    request_id: str,
+    intent: std.json.Value,
+    data: std.json.Value,
+    now: gymclaw.time.Ts,
+) -> std.json.Value needs { std.sys.Random, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
+    let request = gymclaw.json_util.obj_val([
+        ("operation", gymclaw.json_util.str_val(operation)),
+        ("intent", intent.clone()),
+    ])
+    let result = gymclaw.json_util.obj_val([("data", data.clone())])
+    let event_payload = gymclaw.json_util.obj_val([
+        ("request", request),
+        ("result", result.clone()),
+    ])
+    let _ = db.execute(
+        "INSERT INTO agent_event (id, type, created_at, payload_json, handled_at, correlation_id) VALUES (?1, ?2, ?3, ?4, NULL, ?5)",
+        [
+            gymclaw.db.sqlite.val_text(gymclaw.db.new_id()),
+            gymclaw.db.sqlite.val_text(operation),
+            gymclaw.db.sqlite.val_ts(now),
+            gymclaw.db.sqlite.val_text(event_payload.encode()),
+            gymclaw.db.sqlite.val_text(request_id),
+        ],
+    )?
+    result
+}
+
+/// Whether events of this type wake the agent.
+pub fn wakes(kind: str) -> bool {
+    let ks = all_kinds()
+    for i in 0..ks.len() {
+        if ks[i].wake && ks[i].name == kind {
+            return true
+        }
+    }
+    false
+}
+
+/// Whether an event may wake the agent during a live workout. `extension.trigger` opts in per trigger
+/// via `payload.mid_workout`; everything else follows `KINDS`.
+priv fn allows_mid_workout(kind: str, payload: std.json.Value) -> bool {
+    if kind == TRIGGER_EVENT {
+        return gymclaw.json_util.get_bool(payload, "mid_workout") ?? false
+    }
+    let ks = all_kinds()
+    for i in 0..ks.len() {
+        if ks[i].name == kind && ks[i].mid_workout {
+            return true
+        }
+    }
+    false
+}
+
+/// Held while the owner is mid-workout (`is_workout_live`): a wake that doesn't allow mid-workout.
+priv fn held_mid_workout(kind: str, payload: std.json.Value) -> bool {
+    wakes(kind) && !allows_mid_workout(kind, payload)
+}
+
+/// Whether the owner is mid-workout: one is running and was touched within `STALE_WORKOUT` (3h).
+/// An abandoned one (flagged `workout.stale`, never closed) no longer counts.
+pub fn is_workout_live(
+    db: gymclaw.db.sqlite.Connection,
+    now: gymclaw.time.Ts,
+) -> bool needs { gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+    let row = db.query_opt(
+        "SELECT status, last_action_at FROM workout_session WHERE status != 'PLAN_UPDATED' ORDER BY started_at DESC LIMIT 1",
+        [],
+    )?
+    let Some(r) = row else {
+        return false
+    }
+    let status = r.get_str(0)?
+    let active_status = status == "EXERCISE_ACTIVE" || status == "SET_ACTIVE" || status == "RESTING"
+    if !active_status {
+        return false
+    }
+    let Some(last_at) = r.get_opt_ts(1)? else {
+        return false
+    }
+    now.ns - last_at.ns < STALE_WORKOUT_HOURS * gymclaw.time.NS_PER_HOUR
+}
+
+/// Earliest local wall-clock time for non-urgent morning follow-ups (`workout.missed` emitted at
+/// midnight waits until morning so the bot doesn't message at 00:00).
+priv fn is_overnight(
+    db: gymclaw.db.sqlite.Connection,
+    now: gymclaw.time.Ts,
+) -> bool needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+    let prof = gymclaw.domain.profile.get_profile(db)?
+    let start_mins = prof.earliest_workout_start.hour.to_i64() * 60 + prof.earliest_workout_start.minute.to_i64()
+    let morning_mins = std.num.clamp(start_mins, 7 * 60, 9 * 60)
+    let local = gymclaw.time.local_datetime(now, prof.tz())
+    let cur_mins = local.time.hour.to_i64() * 60 + local.time.minute.to_i64()
+    cur_mins < morning_mins
+}
+
+/// One event per distinct situation, including across restarts and acknowledgement. A quiet timer
+/// never creates a new model turn for the same unchanged conflict.
+pub fn request(
+    db: gymclaw.db.sqlite.Connection,
+    kind: str,
+    payload: std.json.Value,
+    now: gymclaw.time.Ts,
+) needs { std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+    let key = "agent:$kind:${sha256_hex(payload.encode())}"
+    let existing = db.query_opt(
+        "SELECT id FROM agent_event WHERE correlation_id = ?1 LIMIT 1",
+        [gymclaw.db.sqlite.val_text(key)],
+    )?
+    if existing is .None {
+        let ev = emit(db, kind, now, payload)?
+        set_correlation_id(db, ev.id, key)?
+    }
+}
+
+priv fn listed(e: gymclaw.db.models.AgentEvent) -> std.json.Value {
+    gymclaw.json_util.obj_val([
+        ("id", gymclaw.json_util.str_val(e.id)),
+        ("type", gymclaw.json_util.str_val(e.kind)),
+        ("created_at", gymclaw.json_util.str_val(e.created_at.iso())),
+        ("payload", e.payload_json.clone()),
+    ])
+}
+
+pub fn pending(
+    db: gymclaw.db.sqlite.Connection,
+    include_all: bool,
+) -> Vec<std.json.Value> needs { gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+    let sql = if include_all {
+        "SELECT $EVENT_COLS FROM agent_event WHERE handled_at IS NULL ORDER BY created_at, id"
+    } else {
+        "SELECT $EVENT_COLS FROM agent_event WHERE handled_at IS NULL AND type IN ${open_types_sql()} ORDER BY created_at, id"
+    }
+    let rows = db.query(sql, [])?
+    let out: Vec<std.json.Value> = []
+    for i in 0..rows.len() {
+        out.push(listed(event_from_row(rows[i])?))
+    }
+    out
+}
+
+pub fn ack(
+    db: gymclaw.db.sqlite.Connection,
+    event_id: str,
+    now: gymclaw.time.Ts,
+) -> std.json.Value needs { gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+    let row = db.query_opt(
+        "SELECT $EVENT_COLS FROM agent_event WHERE id = ?1",
+        [gymclaw.db.sqlite.val_text(event_id)],
+    )?
+    let Some(r) = row else {
+        fail gymclaw.error.domain("EVENT_NOT_FOUND", "Unknown event")
+    }
+    let ev = event_from_row(r)?
+    if now < ev.created_at {
+        fail gymclaw.error.domain("TIME_REVERSED", "Acknowledgement precedes event")
+    }
+    let handled = match ev.handled_at {
+        .Some(t) => t
+        .None => {
+            let _ = db.execute(
+                "UPDATE agent_event SET handled_at = ?1 WHERE id = ?2",
+                [gymclaw.db.sqlite.val_ts(now), gymclaw.db.sqlite.val_text(ev.id)],
+            )?
+            now
+        }
+    }
+    gymclaw.json_util.obj_val([
+        ("id", gymclaw.json_util.str_val(ev.id)),
+        ("handled_at", gymclaw.json_util.str_val(handled.iso())),
+    ])
+}
+
+/// Mark any open `planning.no_show` alert for `session_id` handled (the owner started, skipped, or cancelled it).
+pub fn ack_no_show(
+    db: gymclaw.db.sqlite.Connection,
+    session_id: str,
+    now: gymclaw.time.Ts,
+) needs { gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
+    let _ = db.execute(
+        "UPDATE agent_event SET handled_at = ?1 WHERE type = 'planning.no_show' AND handled_at IS NULL AND payload_json ->> 'session_id' = ?2",
+        [gymclaw.db.sqlite.val_ts(now), gymclaw.db.sqlite.val_text(session_id)],
+    )?
+}
+
+/// Whether the latest of a lost/restored event pair is `lost`. Owner alerts dedupe on this, not on
+/// `handled_at`: delivering the alert marks its event handled while the outage is still on.
+pub fn outage_open(
+    db: gymclaw.db.sqlite.Connection,
+    lost: str,
+    restored: str,
+) -> bool needs { gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+    let row = db.query_opt(
+        "SELECT type FROM agent_event WHERE type IN (?1, ?2) ORDER BY created_at DESC, id DESC LIMIT 1",
+        [gymclaw.db.sqlite.val_text(lost), gymclaw.db.sqlite.val_text(restored)],
+    )?
+    match row {
+        .Some(r) => r.get_str(0)? == lost
+        .None => false
+    }
+}
+
+/// Unhandled wake events, oldest first. The weekly review wakes at once; the Sunday recap waits for it.
+pub fn wake_pending(
+    db: gymclaw.db.sqlite.Connection,
+) -> Vec<std.json.Value> needs { gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+    let rows = db.query(
+        "SELECT $EVENT_COLS FROM agent_event WHERE handled_at IS NULL AND type IN ${wake_types_sql()} ORDER BY created_at, id LIMIT 20",
+        [],
+    )?
+    let out: Vec<std.json.Value> = []
+    for i in 0..rows.len() {
+        out.push(listed(event_from_row(rows[i])?))
+    }
+    out
+}
+
+/// Whether an event is held right now: mid-workout (unless it opts in) or overnight (`workout.missed`
+/// waits until morning so a midnight miss doesn't wake the owner or get settled by another overnight turn).
+priv fn is_held_now(kind: str, payload: std.json.Value, live: bool, overnight: bool) -> bool {
+    (live && held_mid_workout(kind, payload)) || (overnight && kind == "workout.missed")
+}
+
+priv fn listed_is_held(e: std.json.Value, live: bool, overnight: bool) -> bool {
+    let kind = gymclaw.json_util.get_str(e, "type") ?? ""
+    let payload = match e.get_view("payload") {
+        .Some(p) => p.to_owned()
+        .None => gymclaw.json_util.null_val()
+    }
+    is_held_now(kind, payload, live, overnight)
+}
+
+/// Unhandled actionable events, newest first: the "Open issue" lines of every turn's context, which
+/// that turn settles. Held events (mid-workout or overnight) stay out, so a turn neither raises nor
+/// settles them.
+pub fn open_issues(
+    db: gymclaw.db.sqlite.Connection,
+    now: gymclaw.time.Ts,
+) -> Vec<gymclaw.db.models.AgentEvent> needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+    let live = is_workout_live(db, now)?
+    let overnight = is_overnight(db, now)?
+    let rows = db.query(
+        "SELECT $EVENT_COLS FROM agent_event WHERE handled_at IS NULL AND type IN ${open_types_sql()} ORDER BY created_at DESC, rowid DESC",
+        [],
+    )?
+    let out: Vec<gymclaw.db.models.AgentEvent> = []
+    for i in 0..rows.len() {
+        let ev = event_from_row(rows[i])?
+        if (live || overnight) && is_held_now(ev.kind, ev.payload_json, live, overnight) {
+            continue
+        }
+        out.push(ev)
+        if out.len() == 5 {
+            break
+        }
+    }
+    out
+}
+
+/// Position in the event log; pass it to `raised_since` after a tool call.
+pub fn mark(
+    db: gymclaw.db.sqlite.Connection,
+) -> i64 needs { gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+    db.query_i64("SELECT coalesce(max(rowid), 0) FROM agent_event", [])?
+}
+
+/// Unhandled wake events written after `m`.
+pub fn raised_since(
+    db: gymclaw.db.sqlite.Connection,
+    m: i64,
+) -> Vec<gymclaw.db.models.AgentEvent> needs { gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+    let rows = db.query(
+        "SELECT $EVENT_COLS FROM agent_event WHERE rowid > ?1 AND handled_at IS NULL AND type IN ${wake_types_sql()} ORDER BY rowid",
+        [gymclaw.db.sqlite.val_int(m)],
+    )?
+    let out: Vec<gymclaw.db.models.AgentEvent> = []
+    for i in 0..rows.len() {
+        out.push(event_from_row(rows[i])?)
+    }
+    out
+}
+
+priv fn batch_has_held(batch: gymclaw.db.models.AgentEvent, live: bool, overnight: bool) -> bool {
+    let .Some(ev_list) = batch.payload_json.get_view("events") else {
+        return false
+    }
+    match ev_list {
+        .List { items } => {
+            for i in 0..items.len() {
+                if listed_is_held(items[i], live, overnight) {
+                    return true
+                }
+            }
+            false
+        }
+        _ => false
+    }
+}
+
+/// Whether any pending wake event is runnable right now (respects live-workout and overnight holds,
+/// matching `wake_batch`).
+pub fn has_runnable_wake(
+    db: gymclaw.db.sqlite.Connection,
+    now: gymclaw.time.Ts,
+) -> bool needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+    let live = is_workout_live(db, now)?
+    let overnight = is_overnight(db, now)?
+    let row = db.query_opt(
+        "SELECT $EVENT_COLS FROM agent_event WHERE type = 'runtime.agent_wake' AND handled_at IS NULL ORDER BY created_at, id LIMIT 1",
+        [],
+    )?
+    if row is .Some(r) {
+        let batch = event_from_row(r)?
+        if !batch_has_held(batch, live, overnight) {
+            return true
+        }
+    }
+    let pend = wake_pending(db)?
+    for i in 0..pend.len() {
+        if !listed_is_held(pend[i], live, overnight) {
+            return true
+        }
+    }
+    false
+}
+
+/// Freeze a decision batch before calling the model. A retry reuses this batch and its tool request
+/// IDs even when new events arrive meanwhile, so a partial failed turn cannot duplicate mutations.
+/// Mid-workout (`is_workout_live`) only `mid_workout` events go out: a frozen batch holding any other is
+/// retired unsent and a filtered one follows.
+/// Overnight (midnight until morning), `workout.missed` waits so a midnight miss doesn't wake the owner.
+/// `planning.memory_review` always runs in its own isolated batch so attention/trigger events don't drown it out.
+pub fn wake_batch(
+    db: gymclaw.db.sqlite.Connection,
+    now: gymclaw.time.Ts,
+) -> Option<gymclaw.db.models.AgentEvent> needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+    let live = is_workout_live(db, now)?
+    let overnight = is_overnight(db, now)?
+    let row = db.query_opt(
+        "SELECT $EVENT_COLS FROM agent_event WHERE type = 'runtime.agent_wake' AND handled_at IS NULL ORDER BY created_at, id LIMIT 1",
+        [],
+    )?
+    if row is .Some(r) {
+        let batch = event_from_row(r)?
+        if !batch_has_held(batch, live, overnight) {
+            return .Some(batch)
+        }
+        let _ = ack(db, batch.id, now)?
+    }
+    let pend = wake_pending(db)?
+    let events: Vec<std.json.Value> = []
+    for i in 0..pend.len() {
+        if !listed_is_held(pend[i], live, overnight) {
+            events.push(pend[i].clone())
+        }
+    }
+    if events.is_empty() {
+        return .None
+    }
+    // Keep weekly memory synthesis in its own dedicated turn rather than mixing it with planning alerts.
+    let has_other = false
+    for i in 0..events.len() {
+        if (gymclaw.json_util.get_str(events[i], "type") ?? "") != "planning.memory_review" {
+            has_other = true
+            break
+        }
+    }
+    let final_events: Vec<std.json.Value> = []
+    if has_other {
+        for i in 0..events.len() {
+            if (gymclaw.json_util.get_str(events[i], "type") ?? "") != "planning.memory_review" {
+                final_events.push(events[i].clone())
+            }
+        }
+    } else {
+        for i in 0..events.len() {
+            final_events.push(events[i].clone())
+        }
+    }
+    let payload = gymclaw.json_util.obj_val([
+        ("events", gymclaw.json_util.list_val(move final_events)),
+    ])
+    .Some(emit(db, "runtime.agent_wake", now, payload)?)
+}
+
+test "a live workout holds planning wakes" {
+    provide { std.sys.Host, gymclaw.db.sqlite.Sqlite3, std.Unsafe } {
+        let db = gymclaw.db.test_db()?
+        defer db.close()
+        let now = gymclaw.time.Ts.parse("2026-11-17T12:00:00Z", .None)?
+        request(
+            db,
+            "planning.attention",
+            gymclaw.json_util.obj_val([("warnings", gymclaw.json_util.list_val([gymclaw.json_util.str_val("legs not booked")]))]),
+            now,
+        )?
+        let .Some(frozen) = wake_batch(db, now)? else {
+            assert false
+            return
+        }
+        // Start a live workout directly in workout_session.
+        let _ = db.execute(
+            "INSERT INTO workout_session (id, status, started_at, last_action_at, waited_for_equipment_count, template_snapshot) VALUES ('w1', 'EXERCISE_ACTIVE', ?1, ?1, 0, '{\"id\":\"short\"}')",
+            [gymclaw.db.sqlite.val_ts(now)],
+        )?
+        assert open_issues(db, now)?.is_empty()
+        // Default triggers wait for the workout to end; only opt-in mid_workout triggers wake it.
+        request(db, "extension.trigger", gymclaw.json_util.obj_val([("trigger", gymclaw.json_util.str_val("vitamins"))]), now)?
+        assert wake_batch(db, now)? is .None
+        assert open_issues(db, now)?.is_empty()
+        request(
+            db,
+            "extension.trigger",
+            gymclaw.json_util.obj_val([
+                ("trigger", gymclaw.json_util.str_val("water")),
+                ("mid_workout", gymclaw.json_util.bool_val(true)),
+            ]),
+            now,
+        )?
+        let .Some(batch) = wake_batch(db, now)? else {
+            assert false
+            return
+        }
+        assert batch.id != frozen.id
+        let .Some(ev_list) = batch.payload_json.get_view("events") else {
+            assert false
+            return
+        }
+        match ev_list {
+            .List { items } => {
+                assert items.len() == 1
+                assert gymclaw.json_util.get_str(items[0], "type") == .Some("extension.trigger")
+                let .Some(eid) = gymclaw.json_util.get_str(items[0], "id") else {
+                    assert false
+                    return
+                }
+                let _ = ack(db, batch.id, now)?
+                let _ = ack(db, eid, now)?
+            }
+            _ => assert false
+        }
+        // Abandoned past the stale mark (3h), the workout no longer holds anything.
+        let later = now.hours(3)
+        let later_issues = open_issues(db, later)?
+        let found_attn = false
+        for i in 0..later_issues.len() {
+            if later_issues[i].kind == "planning.attention" {
+                found_attn = true
+            }
+        }
+        assert found_attn
+        // End workout -> both planning.attention and default extension.trigger are visible and batched.
+        let _ = db.execute("UPDATE workout_session SET status = 'PLAN_UPDATED' WHERE id = 'w1'", [])?
+        assert open_issues(db, now)?.len() == 2
+        let .Some(after) = wake_batch(db, now)? else {
+            assert false
+            return
+        }
+        match after.payload_json.get_view("events") {
+            .Some(.List { items }) => assert items.len() == 2
+            _ => assert false
+        }
+    }
+}
+
+test "workout_missed waits until morning" {
+    provide { std.sys.Host, gymclaw.db.sqlite.Sqlite3, std.Unsafe } {
+        let db = gymclaw.db.test_db()?
+        defer db.close()
+        // Default profile: Europe/Berlin (UTC+1 in Nov), earliest_workout_start 07:00 -> morning 07:00.
+        let midnight = gymclaw.time.Ts.parse("2026-11-16T23:05:00Z", .None)?
+        let early = gymclaw.time.Ts.parse("2026-11-17T05:59:00Z", .None)?
+        let seven = gymclaw.time.Ts.parse("2026-11-17T06:00:00Z", .None)?
+        let eight_59 = gymclaw.time.Ts.parse("2026-11-17T07:59:00Z", .None)?
+        let nine = gymclaw.time.Ts.parse("2026-11-17T08:00:00Z", .None)?
+        request(db, "workout.missed", gymclaw.json_util.obj_val([("session_id", gymclaw.json_util.str_val("s1"))]), midnight)?
+        assert wake_batch(db, midnight)? is .None
+        assert open_issues(db, midnight)?.is_empty()
+        assert wake_batch(db, early)? is .None
+        assert open_issues(db, early)?.is_empty()
+        // Early bird (05:30) still clamps up to 07:00.
+        let _ = gymclaw.domain.profile.update_profile(
+            db,
+            gymclaw.json_util.obj_val([("earliest_workout_start", gymclaw.json_util.str_val("05:30"))]),
+        )?
+        assert wake_batch(db, early)? is .None
+        // Late riser (11:00) clamps down to 09:00.
+        let _ = gymclaw.domain.profile.update_profile(
+            db,
+            gymclaw.json_util.obj_val([("earliest_workout_start", gymclaw.json_util.str_val("11:00"))]),
+        )?
+        assert wake_batch(db, seven)? is .None
+        assert wake_batch(db, eight_59)? is .None
+        assert open_issues(db, eight_59)?.is_empty()
+        let .Some(batch) = wake_batch(db, nine)? else {
+            assert false
+            return
+        }
+        match batch.payload_json.get_view("events") {
+            .Some(.List { items }) => assert gymclaw.json_util.get_str(items[0], "type") == .Some("workout.missed")
+            _ => assert false
+        }
+        let issues = open_issues(db, nine)?
+        assert issues.len() == 1 && issues[0].kind == "workout.missed"
+    }
+}
+
+test "has_runnable_wake respects holds and isolates memory_review" {
+    provide { std.sys.Host, gymclaw.db.sqlite.Sqlite3, std.Unsafe } {
+        let db = gymclaw.db.test_db()?
+        defer db.close()
+        let midnight = gymclaw.time.Ts.parse("2026-12-24T23:05:00Z", .None)?
+        let nine = gymclaw.time.Ts.parse("2026-12-25T08:05:00Z", .None)?
+        request(db, "workout.missed", gymclaw.json_util.obj_val([("session_id", gymclaw.json_util.str_val("s1"))]), midnight)?
+        assert !has_runnable_wake(db, midnight)?
+        assert has_runnable_wake(db, nine)?
+
+        request(db, "planning.memory_review", gymclaw.json_util.obj_val([("week_start", gymclaw.json_util.str_val("2026-12-28"))]), nine)?
+        request(db, "planning.attention", gymclaw.json_util.obj_val([("warnings", gymclaw.json_util.list_val([gymclaw.json_util.str_val("clash")]))]), nine)?
+        let .Some(first) = wake_batch(db, nine)? else {
+            assert false
+            return
+        }
+        match first.payload_json.get_view("events") {
+            .Some(.List { items }) => {
+                for i in 0..items.len() {
+                    let t = gymclaw.json_util.get_str(items[i], "type") ?? ""
+                    assert t != "planning.memory_review"
+                    let eid = gymclaw.json_util.get_str(items[i], "id") ?? ""
+                    let _ = ack(db, eid, nine)?
+                }
+            }
+            _ => assert false
+        }
+        let _ = ack(db, first.id, nine)?
+        let .Some(second) = wake_batch(db, nine)? else {
+            assert false
+            return
+        }
+        match second.payload_json.get_view("events") {
+            .Some(.List { items }) => {
+                assert items.len() == 1
+                assert gymclaw.json_util.get_str(items[0], "type") == .Some("planning.memory_review")
+            }
+            _ => assert false
+        }
+    }
+}
+
+test "outage_open, mark, raised_since, and request dedup" {
+    provide { std.sys.Host, gymclaw.db.sqlite.Sqlite3, std.Unsafe } {
+        let db = gymclaw.db.test_db()?
+        defer db.close()
+        let now = gymclaw.time.Ts.parse("2026-11-17T12:00:00Z", .None)?
+        assert !outage_open(db, "crowd.polling_stale", "crowd.polling_recovered")?
+        let _ = emit(db, "crowd.polling_stale", now, gymclaw.json_util.empty_obj())?
+        assert outage_open(db, "crowd.polling_stale", "crowd.polling_recovered")?
+        let _ = emit(db, "crowd.polling_recovered", now.mins(10), gymclaw.json_util.empty_obj())?
+        assert !outage_open(db, "crowd.polling_stale", "crowd.polling_recovered")?
+
+        let m = mark(db)?
+        let p = gymclaw.json_util.obj_val([("w", gymclaw.json_util.str_val("x"))])
+        request(db, "planning.attention", p.clone(), now.mins(11))?
+        request(db, "planning.attention", p, now.mins(12))?
+        let raised = raised_since(db, m)?
+        assert raised.len() == 1
+        assert raised[0].kind == "planning.attention"
+    }
+}

@@ -1,0 +1,541 @@
+/// Pure week planner: deterministic slots; maximize session count first, then
+/// aggregate score. Recovery uses local calendar dates, not elapsed 24-hour periods. The search keeps
+/// the best slot per day, then considers all weekday combinations (at most 128 per week). No provider
+/// data means unknown crowd, never fabricated occupancy.
+namespace gymclaw.domain.planning
+
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct Interval {
+    pub start: gymclaw.time.Ts
+    pub end: gymclaw.time.Ts
+}
+
+/// Half-open intervals `[start, end)` overlap.
+pub fn overlaps(start: gymclaw.time.Ts, end: gymclaw.time.Ts, other: Interval) -> bool {
+    start < other.end && other.start < end
+}
+
+/// Planner inputs for one slot start. Missing signals score neutral.
+@derive(Eq, Show)
+pub struct SlotSignal {
+    pub start: gymclaw.time.Ts
+    pub crowd: Option<f64>
+    pub confidence: f64
+    pub preferred_time: f64
+}
+
+/// Candidate starts are this far apart.
+pub const STEP_MINUTES: i64 = 15
+/// Below crowd_preference_weight (default 1): habits break ties, a quiet slot still beats a busy habitual one.
+priv const PREFERRED_TIME_WEIGHT: f64 = 0.4
+priv const UNCERTAINTY_WEIGHT: f64 = 0.5
+priv const SHORTENED_DURATION_PENALTY: f64 = 1.0
+
+@derive(Copy, Eq, Show)
+pub struct ScoreParts {
+    pub crowd: f64
+    pub preferred_time: f64
+    pub uncertainty: f64
+    pub duration: f64
+}
+
+pub fn ScoreParts.total(s: ScoreParts) -> f64 {
+    s.crowd + s.preferred_time + s.uncertainty + s.duration
+}
+
+@derive(Eq, Show)
+pub struct Candidate {
+    pub start: gymclaw.time.Ts
+    pub end: gymclaw.time.Ts
+    pub prep_start: gymclaw.time.Ts
+    pub leave_home: gymclaw.time.Ts
+    pub home_at: gymclaw.time.Ts
+    pub crowd: Option<f64>
+    pub confidence: f64
+    pub score: f64
+    pub score_parts: Option<ScoreParts>
+}
+
+/// A workout from `start` to `end` with its get-ready, leave-home and home-again times; unscored.
+pub fn Candidate.at(
+    start: gymclaw.time.Ts,
+    end: gymclaw.time.Ts,
+    profile: gymclaw.domain.profile.Profile,
+) -> Candidate {
+    Candidate {
+        start,
+        end,
+        prep_start: start.mins(0 - (profile.prep_minutes + profile.commute_to_gym_minutes)),
+        leave_home: start.mins(0 - profile.commute_to_gym_minutes),
+        home_at: end.mins(profile.commute_home_minutes),
+        crowd: .None,
+        confidence: 0.0,
+        score: 0.0,
+        score_parts: .None,
+    }
+}
+
+@derive(Show)
+pub struct Plan {
+    pub sessions: Vec<Candidate>
+    pub minimum_met: bool
+    pub shortfall: i64
+}
+
+pub struct Inputs {
+    /// Time no slot may touch, prep and travel included.
+    pub busy: Vec<Interval>
+    /// Sessions that count toward the week and need recovery around them.
+    pub existing: Vec<Interval>
+    /// Skipped sessions: count toward the week but need no recovery around them.
+    pub skipped: Vec<Interval>
+    pub signals: Vec<SlotSignal>
+}
+
+pub fn Inputs.default() -> Inputs {
+    Inputs { busy: [], existing: [], skipped: [], signals: [] }
+}
+
+/// Weeks are keyed by their Monday.
+pub fn require_monday(week_start: std.time.Date) fails { gymclaw.error.Error } {
+    if std.time.weekday(week_start) != std.time.Weekday.Mon {
+        fail gymclaw.error.domain("INVALID_WEEK", "week_start must be Monday")
+    }
+}
+
+pub fn weekday(day: std.time.Date) -> i64 {
+    match std.time.weekday(day) {
+        .Mon => 0
+        .Tue => 1
+        .Wed => 2
+        .Thu => 3
+        .Fri => 4
+        .Sat => 5
+        .Sun => 6
+    }
+}
+
+priv fn date_diff_days(a: std.time.Date, b: std.time.Date) -> i64 {
+    std.time.days_from_civil(a) - std.time.days_from_civil(b)
+}
+
+priv fn time_lt(a: std.time.TimeOfDay, b: std.time.TimeOfDay) -> bool {
+    if a.hour != b.hour { return a.hour < b.hour }
+    if a.minute != b.minute { return a.minute < b.minute }
+    if a.second != b.second { return a.second < b.second }
+    a.nano < b.nano
+}
+
+pub fn recovery_ok(
+    start: gymclaw.time.Ts,
+    end: gymclaw.time.Ts,
+    other: Interval,
+    profile: gymclaw.domain.profile.Profile,
+) -> bool needs { std.sys.Fs } {
+    let tz = profile.tz()
+    let first = gymclaw.time.local_datetime(start, tz).date
+    let last = gymclaw.time.local_datetime(end, tz).date
+    let other_first = gymclaw.time.local_datetime(other.start, tz).date
+    let other_last = gymclaw.time.local_datetime(other.end, tz).date
+    let required = profile.minimum_full_rest_days_between_sessions + 1
+    date_diff_days(first, other_last) >= required || date_diff_days(other_first, last) >= required
+}
+
+priv fn resolve_date_time(d: std.time.Date, t: std.time.TimeOfDay, tz: time.TimeZone) -> gymclaw.time.Ts fails { gymclaw.error.Error } {
+    match gymclaw.time.resolve_local(
+        d.year,
+        d.month,
+        d.day,
+        t.hour,
+        t.minute,
+        t.second,
+        t.nano.to_i64(),
+        tz,
+    ) {
+        .Some(ts) => ts
+        .None => fail gymclaw.error.time_err("Failed to resolve local datetime")
+    }
+}
+
+pub fn generate_candidates(
+    profile: gymclaw.domain.profile.Profile,
+    week_start: std.time.Date,
+    inputs: Inputs,
+    now: gymclaw.time.Ts,
+) -> Vec<Candidate> needs { std.sys.Fs } fails { gymclaw.error.Error } {
+    require_monday(week_start)?
+    let tz = profile.tz()
+    let durations: Vec<i64> = []
+    if profile.preferred_workout_minutes >= profile.minimum_workout_minutes {
+        durations.push(profile.preferred_workout_minutes)
+        if profile.minimum_workout_minutes != profile.preferred_workout_minutes {
+            durations.push(profile.minimum_workout_minutes)
+        }
+    } else {
+        durations.push(profile.minimum_workout_minutes)
+        durations.push(profile.preferred_workout_minutes)
+    }
+
+    let signals: Map<gymclaw.time.Ts, SlotSignal> = Map.new()
+    for i in 0..inputs.signals.len() {
+        let sig = inputs.signals[i]
+        signals.insert(sig.start, sig.clone())
+    }
+    let neutral = SlotSignal { start: now, crowd: .None, confidence: 0.0, preferred_time: 0.0 }
+    let result: Vec<Candidate> = []
+
+    for offset in 0..7i64 {
+        let day = std.time.add_days(week_start, offset)
+        if !profile.weekdays_allowed.contains(weekday(day)) {
+            continue
+        }
+        let earliest = resolve_date_time(day, profile.earliest_workout_start, tz)?
+        let latest = resolve_date_time(day, profile.latest_workout_finish, tz)?
+        // Iterate real instants: skips nonexistent spring times, keeps both fall folds.
+        let start = earliest
+        while start < latest {
+            let local = gymclaw.time.local_datetime(start, tz)
+            if local.date != day || time_lt(local.time, profile.earliest_workout_start) {
+                start = start.mins(STEP_MINUTES)
+                continue
+            }
+            for di in 0..durations.len() {
+                let dur = durations[di]
+                let slot = Candidate.at(start, start.mins(dur), profile)
+                if slot.prep_start < now || slot.end > latest {
+                    continue
+                }
+                let hits_busy = false
+                for bi in 0..inputs.busy.len() {
+                    if overlaps(slot.prep_start, slot.home_at, inputs.busy[bi]) {
+                        hits_busy = true
+                        break
+                    }
+                }
+                if hits_busy {
+                    continue
+                }
+                let bad_rec = false
+                for ei in 0..inputs.existing.len() {
+                    if !recovery_ok(slot.start, slot.end, inputs.existing[ei], profile) {
+                        bad_rec = true
+                        break
+                    }
+                }
+                if bad_rec {
+                    continue
+                }
+                let signal = signals.lookup(start) ?? neutral.clone()
+                let confidence = if signal.crowd is .Some(_) { signal.confidence } else { 0.0 }
+                let crowd_score = match signal.crowd {
+                    .Some(c) => profile.crowd_preference_weight * (1.0 - c)
+                    .None => 0.0
+                }
+                let parts = ScoreParts {
+                    crowd: crowd_score,
+                    preferred_time: PREFERRED_TIME_WEIGHT * signal.preferred_time,
+                    uncertainty: (0.0 - UNCERTAINTY_WEIGHT) * (1.0 - confidence),
+                    duration: (0.0 - SHORTENED_DURATION_PENALTY) * (profile.preferred_workout_minutes - dur).to_f64() / profile.preferred_workout_minutes.to_f64(),
+                }
+                result.push(Candidate {
+                    start: slot.start,
+                    end: slot.end,
+                    prep_start: slot.prep_start,
+                    leave_home: slot.leave_home,
+                    home_at: slot.home_at,
+                    crowd: signal.crowd,
+                    confidence,
+                    score: parts.total(),
+                    score_parts: .Some(parts),
+                })
+            }
+            start = start.mins(STEP_MINUTES)
+        }
+    }
+    result
+}
+
+/// All `size`-subsets of `items[from..]` in lexicographic order.
+priv fn combinations_from(items: [std.time.Date], from: u64, size: u64) -> Vec<Vec<std.time.Date>> {
+    if size == 0 {
+        return [[]]
+    }
+    let out: Vec<Vec<std.time.Date>> = []
+    let i = from
+    while i < items.len() {
+        let sub = combinations_from(items, i + 1, size - 1)
+        for j in 0..sub.len() {
+            let combo: Vec<std.time.Date> = [items[i]]
+            for k in 0..sub[j].len() {
+                combo.push(sub[j][k])
+            }
+            out.push(move combo)
+        }
+        i += 1
+    }
+    out
+}
+
+pub fn plan_week(
+    profile: gymclaw.domain.profile.Profile,
+    week_start: std.time.Date,
+    inputs: Inputs,
+    now: gymclaw.time.Ts,
+) -> Plan needs { std.sys.Fs } fails { gymclaw.error.Error } {
+    let tz = profile.tz()
+    let week_end = std.time.add_days(week_start, 7)
+    let existing_count: i64 = 0
+    for i in 0..inputs.existing.len() {
+        let d = gymclaw.time.local_datetime(inputs.existing[i].start, tz).date
+        if d >= week_start && d < week_end {
+            existing_count += 1
+        }
+    }
+    for i in 0..inputs.skipped.len() {
+        let d = gymclaw.time.local_datetime(inputs.skipped[i].start, tz).date
+        if d >= week_start && d < week_end {
+            existing_count += 1
+        }
+    }
+    let cap_i = std.num.max(std.num.min(profile.weekly_target_sessions, profile.weekly_max_sessions) - existing_count, 0)
+    let capacity = cap_i.to_u64()
+    let candidates = generate_candidates(profile, week_start, inputs, now)?
+    let by_day: Map<std.time.Date, Candidate> = Map.new()
+    let days: Vec<std.time.Date> = []
+    for i in 0..candidates.len() {
+        let cand = candidates[i]
+        let day = gymclaw.time.local_datetime(cand.start, tz).date
+        match by_day.lookup(day) {
+            .Some(current) => {
+                if cand.score > current.score {
+                    by_day.insert(day, cand.clone())
+                }
+            }
+            .None => {
+                days.push(day)
+                by_day.insert(day, cand.clone())
+            }
+        }
+    }
+    days.sort()
+
+    let rest = profile.minimum_full_rest_days_between_sessions
+    let best: Vec<std.time.Date> = []
+    let best_count: i64 = -1
+    let best_score: f64 = -1.0e300
+    let max_size = std.num.min(capacity, days.len())
+    let size: u64 = 0
+    while size <= max_size {
+        let combos = combinations_from(days.view_of(), 0, size)
+        for ci in 0..combos.len() {
+            let selected = combos[ci]
+            let valid = true
+            let wi: u64 = 1
+            while wi < selected.len() {
+                if date_diff_days(selected[wi], selected[wi - 1]) <= rest {
+                    valid = false
+                    break
+                }
+                wi += 1
+            }
+            if !valid {
+                continue
+            }
+            let sum: f64 = 0.0
+            for si in 0..selected.len() {
+                if by_day.lookup(selected[si]) is .Some(c) {
+                    sum += c.score
+                }
+            }
+            let sz = size.to_i64()
+            if sz > best_count || (sz == best_count && sum > best_score) {
+                best = selected.clone()
+                best_count = sz
+                best_score = sum
+            }
+        }
+        size += 1
+    }
+
+    let sessions: Vec<Candidate> = []
+    for i in 0..best.len() {
+        if by_day.lookup(best[i]) is .Some(c) {
+            sessions.push(c)
+        }
+    }
+    let total = existing_count + sessions.len().to_i64()
+    Plan {
+        sessions,
+        minimum_met: total >= profile.weekly_min_sessions,
+        shortfall: std.num.max(profile.weekly_target_sessions - total, 0),
+    }
+}
+
+priv fn test_week() -> std.time.Date {
+    let m = std.time.Month.check(10u8) ?? 1u8
+    let d = std.time.Day.check(12u8) ?? 1u8
+    try { std.time.date(2026i32, m, d)? } catch { _ => std.time.Date { year: 2026i32, month: m, day: d } }
+}
+
+priv fn test_at(day: u8, hour: u8, minute: u8) -> gymclaw.time.Ts needs { std.sys.Fs } fails { gymclaw.error.Error } {
+    let tz = gymclaw.time.zone("Europe/Berlin")?
+    match gymclaw.time.resolve_local(2026i32, 10u8, day, hour, minute, 0u8, 0, tz) {
+        .Some(ts) => ts
+        .None => fail gymclaw.error.time_err("invalid test time")
+    }
+}
+
+priv fn test_days(p: Plan) -> Vec<i64> needs { std.sys.Fs } fails { gymclaw.error.Error } {
+    let tz = gymclaw.time.zone("Europe/Berlin")?
+    let out: Vec<i64> = []
+    for i in 0..p.sessions.len() {
+        out.push(weekday(gymclaw.time.local_datetime(p.sessions[i].start, tz).date))
+    }
+    out
+}
+
+test "maximizes target sessions across allowed days and window" {
+    provide { std.sys.Host } {
+        let week = test_week()
+        let now = test_at(11u8, 0u8, 0u8)?
+        let inp = Inputs {
+            busy: [],
+            existing: [],
+            skipped: [],
+            signals: [SlotSignal { start: test_at(13u8, 12u8, 0u8)?, crowd: .Some(0.0), confidence: 1.0, preferred_time: 1.0 }],
+        }
+        let p = plan_week(gymclaw.domain.profile.default_profile(), week, inp, now)?
+        let ds = test_days(p)?
+        assert ds.len() == 3 && ds[0] == 0 && ds[1] == 2 && ds[2] == 4
+        assert p.minimum_met && p.shortfall == 0
+
+        // Within a day, quiet beats habitual, and habit breaks crowd ties.
+        let single = gymclaw.domain.profile.default_profile()
+        single.weekdays_allowed = [0]
+        single.weekly_min_sessions = 1
+        single.weekly_target_sessions = 1
+        single.weekly_max_sessions = 1
+        let busy_habit = SlotSignal { start: test_at(12u8, 13u8, 0u8)?, crowd: .Some(2.0 / 3.0), confidence: 0.9, preferred_time: 0.9 }
+        let quiet = SlotSignal { start: test_at(12u8, 16u8, 0u8)?, crowd: .Some(1.0 / 3.0), confidence: 0.9, preferred_time: 0.2 }
+        let p1 = plan_week(single, week, Inputs { busy: [], existing: [], skipped: [], signals: [busy_habit.clone(), quiet.clone()] }, now)?
+        assert p1.sessions[0].start == quiet.start
+        let tied = SlotSignal { start: quiet.start, crowd: .Some(2.0 / 3.0), confidence: quiet.confidence, preferred_time: quiet.preferred_time }
+        let p2 = plan_week(single, week, Inputs { busy: [], existing: [], skipped: [], signals: [busy_habit.clone(), tied] }, now)?
+        assert p2.sessions[0].start == busy_habit.start
+
+        // Narrow window falls back to minimum workout duration and reports shortfall.
+        let tight = gymclaw.domain.profile.default_profile()
+        tight.weekdays_allowed = [0]
+        tight.earliest_workout_start = gymclaw.domain.profile.parse_local_time("19:00")?
+        tight.latest_workout_finish = gymclaw.domain.profile.parse_local_time("19:45")?
+        let short = plan_week(tight, week, Inputs.default(), now)?
+        assert short.sessions[0].end.diff_mins(short.sessions[0].start) == 45
+        assert !short.minimum_met && short.shortfall == 2
+
+        // Non-Monday week fails with INVALID_WEEK.
+        let bad = try {
+            let _ = plan_week(gymclaw.domain.profile.default_profile(), std.time.add_days(week, 1), Inputs.default(), now)?
+            ""
+        } catch {
+            e => e.code()
+        }
+        assert bad == "INVALID_WEEK"
+    }
+}
+
+test "avoids busy intervals with prep and commute buffers" {
+    provide { std.sys.Host } {
+        let week = test_week()
+        let now = test_at(11u8, 0u8, 0u8)?
+        let prof = gymclaw.domain.profile.default_profile()
+        prof.earliest_workout_start = gymclaw.domain.profile.parse_local_time("19:00")?
+        prof.latest_workout_finish = gymclaw.domain.profile.parse_local_time("20:10")?
+        prof.weekdays_allowed = [0]
+        prof.minimum_workout_minutes = 70
+
+        let c1 = generate_candidates(prof, week, Inputs { busy: [Interval { start: test_at(12u8, 18u8, 40u8)?, end: test_at(12u8, 19u8, 0u8)? }], existing: [], skipped: [], signals: [] }, now)?
+        assert c1.is_empty()
+        let c2 = generate_candidates(prof, week, Inputs { busy: [Interval { start: test_at(12u8, 20u8, 20u8)?, end: test_at(12u8, 21u8, 0u8)? }], existing: [], skipped: [], signals: [] }, now)?
+        assert c2.is_empty()
+        let ok = generate_candidates(
+            prof,
+            week,
+            Inputs {
+                busy: [
+                    Interval { start: test_at(12u8, 18u8, 0u8)?, end: test_at(12u8, 18u8, 25u8)? },
+                    Interval { start: test_at(12u8, 20u8, 30u8)?, end: test_at(12u8, 21u8, 0u8)? },
+                ],
+                existing: [],
+                skipped: [],
+                signals: [],
+            },
+            now,
+        )?
+        assert ok.len() == 1
+        assert ok[0].start.diff_mins(ok[0].prep_start) == 35
+        assert ok[0].home_at.diff_mins(ok[0].end) == 20
+
+        let future_now = test_at(12u8, 19u8, 0u8)?
+        let future = generate_candidates(gymclaw.domain.profile.default_profile(), week, Inputs.default(), future_now)?
+        assert !future.is_empty()
+        for i in 0..future.len() {
+            assert future[i].prep_start >= future_now
+        }
+
+        let blocked = plan_week(
+            gymclaw.domain.profile.default_profile(),
+            week,
+            Inputs { busy: [Interval { start: test_at(12u8, 0u8, 0u8)?, end: test_at(19u8, 0u8, 0u8)? }], existing: [], skipped: [], signals: [] },
+            now,
+        )?
+        assert blocked.sessions.is_empty() && !blocked.minimum_met && blocked.shortfall == 3
+    }
+}
+
+test "enforces minimum full rest days across weeks and skipped slots" {
+    provide { std.sys.Host } {
+        let week = test_week()
+        let now = test_at(11u8, 0u8, 0u8)?
+        let sunday: Vec<Interval> = [Interval { start: test_at(11u8, 0u8, 0u8)?, end: test_at(11u8, 0u8, 20u8)? }]
+        let after_sunday = plan_week(
+            gymclaw.domain.profile.default_profile(),
+            week,
+            Inputs { busy: [], existing: sunday.clone(), skipped: [], signals: [] },
+            now,
+        )?
+        assert after_sunday.sessions.len() == 2
+        let ds1 = test_days(after_sunday)?
+        assert !ds1.contains(0)
+
+        // Skipped Sunday needs no recovery; skipped Monday still counts toward weekly target.
+        let p_skip_sun = plan_week(
+            gymclaw.domain.profile.default_profile(),
+            week,
+            Inputs { busy: [], existing: [], skipped: sunday, signals: [] },
+            now,
+        )?
+        let ds2 = test_days(p_skip_sun)?
+        assert ds2.len() == 3 && ds2[0] == 0 && ds2[1] == 2 && ds2[2] == 4
+
+        let monday: Vec<Interval> = [Interval { start: test_at(12u8, 11u8, 0u8)?, end: test_at(12u8, 12u8, 0u8)? }]
+        let p_skip_mon = plan_week(
+            gymclaw.domain.profile.default_profile(),
+            week,
+            Inputs { busy: [], existing: [], skipped: monday, signals: [] },
+            now,
+        )?
+        assert p_skip_mon.sessions.len() == 2
+
+        // Existing sessions count toward weekly_max_sessions.
+        let existing: Vec<Interval> = []
+        for i in 0..after_sunday.sessions.len() {
+            existing.push(Interval { start: after_sunday.sessions[i].start, end: after_sunday.sessions[i].end })
+        }
+        let capped = gymclaw.domain.profile.default_profile()
+        capped.weekly_min_sessions = 1
+        capped.weekly_target_sessions = 2
+        capped.weekly_max_sessions = 2
+        let full = plan_week(capped, week, Inputs { busy: [], existing, skipped: [], signals: [] }, now)?
+        assert full.sessions.is_empty() && full.minimum_met && full.shortfall == 0
+    }
+}

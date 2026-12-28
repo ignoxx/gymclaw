@@ -1,0 +1,1179 @@
+/// Scheduled reminder triggers (`extension`) and the `capability_gap` log.
+///
+/// Triggers fire daily/weekly at a local time, once at a local date/time, or offset from a planned
+/// session or workout start/finish. Plain reminders set `message` (+ optional `skip_on_workout_day`)
+/// for direct zero-LLM outbox delivery; conditional triggers omit `message` and wake the agent via
+/// `extension.trigger`. Every change appends an `extension_version` row and can be restored.
+namespace gymclaw.domain.extensions
+
+priv const TRIGGER_KIND: str = "trigger"
+
+/// The wake event a conditional trigger raises.
+pub const TRIGGER_EVENT: str = "extension.trigger"
+/// How late a conditional trigger may still fire after a restart or pause (1 hour).
+priv const GRACE_SECS: i64 = 3600
+/// Direct reminders wait through a live workout (up to 4h) so long sessions never drop a reminder.
+priv const DIRECT_GRACE_SECS: i64 = 4 * 3600
+/// Trigger fires per local day across all triggers: a runaway trigger can't flood the owner.
+priv const DAILY_FIRES: i64 = 8
+/// Enabled triggers at once.
+pub const LIMIT: u64 = 20
+/// Stale workout threshold (matches weekly::STALE_WORKOUT = 4 hours).
+priv const STALE_WORKOUT_SECS: i64 = 4 * 3600
+
+@derive(Copy, Eq, Hash, Show)
+pub enum Author { Agent, Owner }
+
+pub fn Author.as_str(a: Author) -> str {
+    match a {
+        .Agent => "agent"
+        .Owner => "owner"
+    }
+}
+
+pub fn Author.parse(s: str) -> Author fails { gymclaw.error.Error } {
+    match s {
+        "agent" => .Agent
+        "owner" => .Owner
+        _ => fail gymclaw.error.domain("INVALID_VALUE", "Unknown Author: $s")
+    }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum GapSource { StepCap, Deadline, RepeatedCall }
+
+pub fn GapSource.as_str(g: GapSource) -> str {
+    match g {
+        .StepCap => "step_cap"
+        .Deadline => "deadline"
+        .RepeatedCall => "repeated_call"
+    }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum Repeat {
+    Daily
+    Weekly
+    Once
+    Session
+    WorkoutStarted
+    WorkoutFinished
+}
+
+pub fn Repeat.as_str(r: Repeat) -> str {
+    match r {
+        .Daily => "daily"
+        .Weekly => "weekly"
+        .Once => "once"
+        .Session => "session"
+        .WorkoutStarted => "workout_started"
+        .WorkoutFinished => "workout_finished"
+    }
+}
+
+pub fn Repeat.parse(s: str) -> Repeat fails { gymclaw.error.Error } {
+    match s {
+        "daily" => .Daily
+        "weekly" => .Weekly
+        "once" => .Once
+        "session" => .Session
+        "workout_started" => .WorkoutStarted
+        "workout_finished" => .WorkoutFinished
+        _ => fail gymclaw.error.domain("INVALID_EXTENSION", "Unknown repeat: $s")
+    }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum Day { Mon, Tue, Wed, Thu, Fri, Sat, Sun }
+
+pub fn Day.as_str(d: Day) -> str {
+    match d {
+        .Mon => "mon"
+        .Tue => "tue"
+        .Wed => "wed"
+        .Thu => "thu"
+        .Fri => "fri"
+        .Sat => "sat"
+        .Sun => "sun"
+    }
+}
+
+pub fn Day.label(d: Day) -> str {
+    match d {
+        .Mon => "Mon"
+        .Tue => "Tue"
+        .Wed => "Wed"
+        .Thu => "Thu"
+        .Fri => "Fri"
+        .Sat => "Sat"
+        .Sun => "Sun"
+    }
+}
+
+pub fn Day.parse(s: str) -> Day fails { gymclaw.error.Error } {
+    match std.text.ascii_lower_str(s.trim()) {
+        "mon" => .Mon
+        "tue" => .Tue
+        "wed" => .Wed
+        "thu" => .Thu
+        "fri" => .Fri
+        "sat" => .Sat
+        "sun" => .Sun
+        _ => fail gymclaw.error.domain("INVALID_EXTENSION", "Unknown day: $s")
+    }
+}
+
+/// Monday = 0 .. Sunday = 6 (matches `std.time.Weekday`).
+pub fn Day.weekday_index(d: Day) -> i64 {
+    match d {
+        .Mon => 0
+        .Tue => 1
+        .Wed => 2
+        .Thu => 3
+        .Fri => 4
+        .Sat => 5
+        .Sun => 6
+    }
+}
+
+priv fn date_weekday_index(date: std.time.Date) -> i64 {
+    match std.time.weekday(date) {
+        .Mon => 0
+        .Tue => 1
+        .Wed => 2
+        .Thu => 3
+        .Fri => 4
+        .Sat => 5
+        .Sun => 6
+    }
+}
+
+/// When a trigger fires, in the owner's local time.
+@derive(Eq, Show)
+pub struct When {
+    pub on: Repeat
+    pub at: Option<str>
+    pub day: Option<Day>
+    pub date: Option<str>
+    pub minutes: Option<i64>
+    pub workout: Option<str>
+}
+
+/// Stored JSON spec of a trigger. Ignores legacy `"kind": "trigger"` tags when reading existing rows.
+@derive(Eq, Show)
+pub struct Spec {
+    pub when: When
+    pub instruction: str
+    pub message: Option<str>
+    pub skip_on_workout_day: bool
+    pub mid_workout: bool
+}
+
+priv enum Slot {
+    Daily { time: std.time.TimeOfDay }
+    Weekly { day: Day, time: std.time.TimeOfDay }
+    Once { date: std.time.Date, time: std.time.TimeOfDay }
+    Event { on: Repeat, minutes: i64, workout: Option<str> }
+}
+
+priv fn char_count(s: str) -> u64 {
+    let n: u64 = 0
+    for _ in s.chars() {
+        n += 1
+    }
+    n
+}
+
+priv fn short_text(text: str, max: u64) -> str {
+    let cleaned = text.trim().replace("\n", " ")
+    let count = char_count(cleaned)
+    if count <= max {
+        return cleaned
+    }
+    let out = std.bytes.Bytes.new()
+    let seen: u64 = 0
+    let pos: u64 = 0
+    while seen < max && pos < cleaned.len() {
+        let dec = std.text.decode_char(cleaned, pos)
+        out.push_str(cleaned[pos..pos + dec.len])
+        pos += dec.len
+        seen += 1
+    }
+    out.push_str("\u{2026}")
+    out.to_str() catch { _ => cleaned }
+}
+
+priv fn parse_clock(at: str) -> std.time.TimeOfDay fails { gymclaw.error.Error } {
+    try {
+        gymclaw.domain.profile.parse_local_time(at)?
+    } catch {
+        _ => fail gymclaw.error.domain("INVALID_EXTENSION", "Trigger time must be local HH:MM, got \"$at\"")
+    }
+}
+
+priv fn parse_digits(s: str) -> Option<i64> {
+    if s.is_empty() { return .None }
+    let acc: i64 = 0
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < '0' || b > '9' { return .None }
+        acc = acc * 10 + (b - '0').to_i64()
+    }
+    .Some(acc)
+}
+
+priv fn parse_local_date(text: str) -> std.time.Date fails { gymclaw.error.Error } {
+    let t = text.trim()
+    if t.len() != 10 || t.byte(4) != '-' || t.byte(7) != '-' {
+        fail gymclaw.error.domain("INVALID_EXTENSION", "Trigger date must be local YYYY-MM-DD, got \"$text\"")
+    }
+    let Some(y) = parse_digits(t[0..4]) else {
+        fail gymclaw.error.domain("INVALID_EXTENSION", "Trigger date must be local YYYY-MM-DD, got \"$text\"")
+    }
+    let Some(m) = parse_digits(t[5..7]) else {
+        fail gymclaw.error.domain("INVALID_EXTENSION", "Trigger date must be local YYYY-MM-DD, got \"$text\"")
+    }
+    let Some(d) = parse_digits(t[8..10]) else {
+        fail gymclaw.error.domain("INVALID_EXTENSION", "Trigger date must be local YYYY-MM-DD, got \"$text\"")
+    }
+    let Some(mo) = std.time.Month.check(m.to_u8()) else {
+        fail gymclaw.error.domain("INVALID_EXTENSION", "Trigger date must be local YYYY-MM-DD, got \"$text\"")
+    }
+    let Some(da) = std.time.Day.check(d.to_u8()) else {
+        fail gymclaw.error.domain("INVALID_EXTENSION", "Trigger date must be local YYYY-MM-DD, got \"$text\"")
+    }
+    try {
+        std.time.date(y.to_i32(), mo, da)?
+    } catch {
+        _ => fail gymclaw.error.domain("INVALID_EXTENSION", "Trigger date must be local YYYY-MM-DD, got \"$text\"")
+    }
+}
+
+priv fn pad2(n: i64) -> str {
+    if n < 10 { "0$n" } else { "$n" }
+}
+
+priv fn format_date(d: std.time.Date) -> str {
+    "${d.year}-${pad2(d.month.to_i64())}-${pad2(d.day.to_i64())}"
+}
+
+priv fn format_dt(d: std.time.Date, t: std.time.TimeOfDay) -> str {
+    "${format_date(d)}T${pad2(t.hour.to_i64())}:${pad2(t.minute.to_i64())}:${pad2(t.second.to_i64())}"
+}
+
+pub fn When.phrase(w: When) -> str {
+    let at_s = match w.at {
+        .Some(s) => s.clone()
+        .None => "?"
+    }
+    match w.on {
+        .Daily => return "daily $at_s"
+        .Weekly => {
+            let ds = match w.day {
+                .Some(d) => d.label()
+                .None => "?"
+            }
+            return "$ds $at_s"
+        }
+        .Once => {
+            let ds = match w.date {
+                .Some(s) => s.clone()
+                .None => "?"
+            }
+            return "$ds $at_s"
+        }
+        _ => {}
+    }
+    let moment = match w.on {
+        .Session => "session"
+        .WorkoutStarted => "workout start"
+        _ => "workout"
+    }
+    let mins = w.minutes ?? 0
+    let what = match w.workout {
+        .Some(wk) => "each $wk $moment"
+        .None => "each $moment"
+    }
+    if mins == 0 && w.on == Repeat.Session {
+        "at $what"
+    } else if mins == 0 {
+        "after $what"
+    } else if mins < 0 {
+        "${0 - mins} min before $what"
+    } else {
+        "$mins min after $what"
+    }
+}
+
+priv fn When.slot(w: When) -> Slot fails { gymclaw.error.Error } {
+    match w.on {
+        .Daily => {
+            let Some(a) = w.at else {
+                fail gymclaw.error.domain("INVALID_EXTENSION", "A daily trigger needs `at` (local HH:MM)")
+            }
+            Slot.Daily { time: parse_clock(a)? }
+        }
+        .Weekly => {
+            let Some(d) = w.day else {
+                fail gymclaw.error.domain("INVALID_EXTENSION", "A weekly trigger needs `day` (mon\u{2026}sun)")
+            }
+            let Some(a) = w.at else {
+                fail gymclaw.error.domain("INVALID_EXTENSION", "A weekly trigger needs `at` (local HH:MM)")
+            }
+            Slot.Weekly { day: d, time: parse_clock(a)? }
+        }
+        .Once => {
+            let Some(ds) = w.date else {
+                fail gymclaw.error.domain("INVALID_EXTENSION", "A once trigger needs `date` (local YYYY-MM-DD) and `at`")
+            }
+            let Some(a) = w.at else {
+                fail gymclaw.error.domain("INVALID_EXTENSION", "A once trigger needs `at` (local HH:MM)")
+            }
+            Slot.Once { date: parse_local_date(ds)?, time: parse_clock(a)? }
+        }
+        on => {
+            let minutes = w.minutes ?? 0
+            let earliest = if on == Repeat.Session { -1440 } else { 0 }
+            if minutes < earliest || minutes > 1440 {
+                fail gymclaw.error.domain("INVALID_EXTENSION", "A ${on.as_str()} trigger's `minutes` is $earliest\u{2013}1440")
+            }
+            Slot.Event { on, minutes, workout: w.workout.clone() }
+        }
+    }
+}
+
+pub fn When.to_json(w: When) -> std.json.Value {
+    let pairs: Vec<(str, std.json.Value)> = [
+        ("on", gymclaw.json_util.str_val(w.on.as_str())),
+    ]
+    if w.at is .Some(a) {
+        pairs.push(("at", gymclaw.json_util.str_val(a)))
+    }
+    if w.day is .Some(d) {
+        pairs.push(("day", gymclaw.json_util.str_val(d.as_str())))
+    }
+    if w.date is .Some(dt) {
+        pairs.push(("date", gymclaw.json_util.str_val(dt)))
+    }
+    if w.minutes is .Some(m) {
+        pairs.push(("minutes", gymclaw.json_util.i64_val(m)))
+    }
+    if w.workout is .Some(wk) {
+        pairs.push(("workout", gymclaw.json_util.str_val(wk)))
+    }
+    gymclaw.json_util.obj_val(move pairs)
+}
+
+pub fn When.from_json(v: std.json.Value) -> When fails { gymclaw.error.Error } {
+    let Some(on_s) = gymclaw.json_util.get_str(v, "on") else {
+        fail gymclaw.error.domain("INVALID_EXTENSION", "Trigger `when` requires `on`")
+    }
+    let on = Repeat.parse(on_s)?
+    let at = gymclaw.json_util.get_str(v, "at")
+    let day = match gymclaw.json_util.get_str(v, "day") {
+        .Some(ds) => Option<Day>.Some(Day.parse(ds)?)
+        .None => Option<Day>.None
+    }
+    let date = gymclaw.json_util.get_str(v, "date")
+    let minutes = gymclaw.json_util.get_i64(v, "minutes")
+    let workout = gymclaw.json_util.get_str(v, "workout")
+    When { on, at, day, date, minutes, workout }
+}
+
+pub fn Spec.summary(s: Spec) -> str {
+    let tags = ""
+    if s.skip_on_workout_day {
+        tags.push(" (rest days)")
+    }
+    if s.mid_workout {
+        tags.push(" (mid-workout)")
+    }
+    let text = match s.message {
+        .Some(m) => if !m.trim().is_empty() { m } else { s.instruction }
+        .None => s.instruction
+    }
+    "${s.when.phrase()}$tags: ${short_text(text, 120)}"
+}
+
+priv fn check_line(text: str, max: u64, what: str) fails { gymclaw.error.Error } {
+    let n = char_count(text.trim())
+    if n == 0 || n > max {
+        fail gymclaw.error.domain("INVALID_EXTENSION", "$what must be 1\u{2013}$max characters (is $n)")
+    }
+}
+
+pub fn Spec.check(s: Spec) fails { gymclaw.error.Error } {
+    let has_msg = match s.message {
+        .Some(m) => !m.trim().is_empty()
+        .None => false
+    }
+    if has_msg {
+        if s.message is .Some(m) {
+            check_line(m, 500, "message")?
+        }
+    } else {
+        check_line(s.instruction, 500, "instruction")?
+    }
+    let _ = s.when.slot()?
+}
+
+pub fn Spec.to_json(s: Spec) -> std.json.Value {
+    let pairs: Vec<(str, std.json.Value)> = [
+        ("when", s.when.to_json()),
+        ("instruction", gymclaw.json_util.str_val(s.instruction)),
+    ]
+    if s.message is .Some(m) {
+        pairs.push(("message", gymclaw.json_util.str_val(m)))
+    }
+    if s.skip_on_workout_day {
+        pairs.push(("skip_on_workout_day", gymclaw.json_util.bool_val(true)))
+    }
+    if s.mid_workout {
+        pairs.push(("mid_workout", gymclaw.json_util.bool_val(true)))
+    }
+    gymclaw.json_util.obj_val(move pairs)
+}
+
+pub fn Spec.from_json(v: std.json.Value) -> Spec fails { gymclaw.error.Error } {
+    let Some(when_v) = v.get_view("when") else {
+        fail gymclaw.error.domain("INVALID_EXTENSION", "Trigger spec requires `when`")
+    }
+    let when = When.from_json(when_v.to_owned())?
+    let instruction = gymclaw.json_util.get_str(v, "instruction") ?? ""
+    let message = gymclaw.json_util.get_str(v, "message")
+    let skip_on_workout_day = gymclaw.json_util.get_bool(v, "skip_on_workout_day") ?? false
+    let mid_workout = gymclaw.json_util.get_bool(v, "mid_workout") ?? false
+    Spec { when, instruction, message, skip_on_workout_day, mid_workout }
+}
+
+@derive(Eq, Show)
+pub struct Extension {
+    pub id: i64
+    pub kind: str
+    pub name: str
+    pub spec: Spec
+    pub enabled: bool
+    pub version: i64
+    pub created_at: gymclaw.time.Ts
+    pub updated_at: gymclaw.time.Ts
+}
+
+@derive(Eq, Show)
+pub struct ExtensionVersion {
+    pub id: i64
+    pub extension_id: i64
+    pub version: i64
+    pub spec: Spec
+    pub enabled: bool
+    pub author: Author
+    pub created_at: gymclaw.time.Ts
+}
+
+priv fn ext_from_row(row: gymclaw.db.sqlite.Row) -> Extension fails { gymclaw.error.Error } {
+    let spec_val = row.get_json(3)?
+    Extension {
+        id: row.get_i64(0)?,
+        kind: row.get_str(1)?,
+        name: row.get_str(2)?,
+        spec: Spec.from_json(spec_val)?,
+        enabled: row.get_bool(4)?,
+        version: row.get_i64(5)?,
+        created_at: row.get_ts(6)?,
+        updated_at: row.get_ts(7)?,
+    }
+}
+
+priv fn get_ext(
+    db: gymclaw.db.sqlite.Connection,
+    id: i64,
+) -> Extension needs { gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+    let Some(row) = db.query_opt(
+        "SELECT id, kind, name, spec_json, enabled, version, created_at, updated_at FROM extension WHERE id = ?1",
+        [gymclaw.db.sqlite.val_int(id)],
+    )? else {
+        fail gymclaw.error.domain("EXTENSION_NOT_FOUND", "No extension $id")
+    }
+    ext_from_row(row)?
+}
+
+pub fn enabled(
+    db: gymclaw.db.sqlite.Connection,
+) -> Vec<Extension> needs { gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+    let rows = db.query(
+        "SELECT id, kind, name, spec_json, enabled, version, created_at, updated_at FROM extension WHERE enabled != 0 AND kind = 'trigger' ORDER BY name",
+        [],
+    )?
+    let out: Vec<Extension> = []
+    for i in 0..rows.len() {
+        out.push(ext_from_row(rows[i])?)
+    }
+    out
+}
+
+priv fn check_room(
+    db: gymclaw.db.sqlite.Connection,
+) needs { gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+    if enabled(db)?.len() >= LIMIT {
+        fail gymclaw.error.domain(
+            "EXTENSION_LIMIT",
+            "$LIMIT triggers are on, the most the prompt holds. Turn off one first via `extension` (action `edit`).",
+        )
+    }
+}
+
+priv fn commit_ext(
+    db: gymclaw.db.sqlite.Connection,
+    mut ext: Extension,
+    author: Author,
+    now: gymclaw.time.Ts,
+) needs { gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
+    ext.version += 1
+    ext.updated_at = now
+    let spec_s = ext.spec.to_json().encode()
+    let _ = db.execute(
+        "UPDATE extension SET spec_json = ?1, enabled = ?2, version = ?3, updated_at = ?4 WHERE id = ?5",
+        [
+            gymclaw.db.sqlite.val_text(spec_s),
+            gymclaw.db.sqlite.val_bool(ext.enabled),
+            gymclaw.db.sqlite.val_int(ext.version),
+            gymclaw.db.sqlite.val_ts(ext.updated_at),
+            gymclaw.db.sqlite.val_int(ext.id),
+        ],
+    )?
+    let _ = db.execute(
+        "INSERT INTO extension_version (extension_id, version, spec_json, enabled, author, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        [
+            gymclaw.db.sqlite.val_int(ext.id),
+            gymclaw.db.sqlite.val_int(ext.version),
+            gymclaw.db.sqlite.val_text(spec_s),
+            gymclaw.db.sqlite.val_bool(ext.enabled),
+            gymclaw.db.sqlite.val_text(author.as_str()),
+            gymclaw.db.sqlite.val_ts(now),
+        ],
+    )?
+}
+
+/// Creates a trigger, or saves a new version of the one with this name. A spent one-off trigger
+/// (auto-disabled after firing) is re-enabled when saved with a new future time; one the owner
+/// turned off stays off.
+pub fn save(
+    db: gymclaw.db.sqlite.Connection,
+    raw_name: str,
+    spec: Spec,
+    author: Author,
+    now: gymclaw.time.Ts,
+) -> Extension needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+    let name = raw_name.trim()
+    let nlen = char_count(name)
+    if nlen == 0 || nlen > 40 {
+        fail gymclaw.error.domain("INVALID_EXTENSION", "Name must be 1\u{2013}40 characters")
+    }
+    spec.check()?
+    let slot = spec.when.slot()?
+    let is_once = match slot {
+        .Once { date, time } => {
+            let tz = gymclaw.domain.profile.get_profile(db)?.tz()
+            let Some(ts) = gymclaw.time.resolve_local(
+                date.year, date.month, date.day,
+                time.hour, time.minute, time.second, 0, tz,
+            ) else {
+                fail gymclaw.error.domain("INVALID_EXTENSION", "Invalid local date/time")
+            }
+            if ts.ns <= now.ns {
+                fail gymclaw.error.domain("INVALID_EXTENSION", "${format_dt(date, time)} has passed (owner-local); pick a later date or time")
+            }
+            true
+        }
+        .Event { workout, .. } => {
+            if workout is .Some(tid) {
+                if db.query_opt("SELECT id FROM workout_template WHERE id = ?1", [gymclaw.db.sqlite.val_text(tid)])? is .None {
+                    fail gymclaw.error.domain("INVALID_EXTENSION", "No workout template \"$tid\"; pass a template id or leave `workout` out")
+                }
+            }
+            false
+        }
+        _ => false
+    }
+
+    let existing_row = db.query_opt(
+        "SELECT id, kind, name, spec_json, enabled, version, created_at, updated_at FROM extension WHERE kind = ?1 AND name = ?2",
+        [gymclaw.db.sqlite.val_text(TRIGGER_KIND), gymclaw.db.sqlite.val_text(name)],
+    )?
+    let ext = match existing_row {
+        .Some(row) => {
+            let e = ext_from_row(row)?
+            if e.spec == spec {
+                return e
+            }
+            e.spec = spec.clone()
+            if !e.enabled && is_once {
+                let turned_off = db.query_opt(
+                    "SELECT author FROM extension_version WHERE extension_id = ?1 AND enabled = 0 AND version > COALESCE((SELECT MAX(version) FROM extension_version WHERE extension_id = ?1 AND enabled != 0), 0) ORDER BY version ASC LIMIT 1",
+                    [gymclaw.db.sqlite.val_int(e.id)],
+                )?
+                if turned_off is .Some(ar) {
+                    if ar.get_str(0)? == "agent" {
+                        check_room(db)?
+                        e.enabled = true
+                    }
+                }
+            }
+            e
+        }
+        .None => {
+            check_room(db)?
+            let _ = db.execute(
+                "INSERT INTO extension (kind, name, spec_json, enabled, version, created_at, updated_at) VALUES (?1, ?2, ?3, 1, 0, ?4, ?4)",
+                [
+                    gymclaw.db.sqlite.val_text(TRIGGER_KIND),
+                    gymclaw.db.sqlite.val_text(name),
+                    gymclaw.db.sqlite.val_text(spec.to_json().encode()),
+                    gymclaw.db.sqlite.val_ts(now),
+                ],
+            )?
+            let new_id = db.last_insert_rowid()
+            Extension {
+                id: new_id,
+                kind: TRIGGER_KIND,
+                name: name.clone(),
+                spec: spec.clone(),
+                enabled: true,
+                version: 0,
+                created_at: now,
+                updated_at: now,
+            }
+        }
+    }
+    commit_ext(db, mut ext, author, now)?
+    ext
+}
+
+pub fn set_enabled(
+    db: gymclaw.db.sqlite.Connection,
+    id: i64,
+    on: bool,
+    author: Author,
+    now: gymclaw.time.Ts,
+) -> Extension needs { gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+    let ext = get_ext(db, id)?
+    if ext.enabled == on {
+        return ext
+    }
+    if on {
+        check_room(db)?
+    }
+    ext.enabled = on
+    commit_ext(db, mut ext, author, now)?
+    ext
+}
+
+pub fn restore(
+    db: gymclaw.db.sqlite.Connection,
+    id: i64,
+    version: i64,
+    author: Author,
+    now: gymclaw.time.Ts,
+) -> Extension needs { gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+    let ext = get_ext(db, id)?
+    let Some(vrow) = db.query_opt(
+        "SELECT spec_json FROM extension_version WHERE extension_id = ?1 AND version = ?2",
+        [gymclaw.db.sqlite.val_int(id), gymclaw.db.sqlite.val_int(version)],
+    )? else {
+        fail gymclaw.error.domain("VERSION_NOT_FOUND", "Extension $id has versions 1\u{2013}${ext.version}")
+    }
+    let old_spec = Spec.from_json(vrow.get_json(0)?)?
+    if ext.spec == old_spec {
+        return ext
+    }
+    ext.spec = old_spec
+    commit_ext(db, mut ext, author, now)?
+    ext
+}
+
+/// Prompt section listing active triggers (ids for `extension` action `edit`).
+pub fn prompt(
+    db: gymclaw.db.sqlite.Connection,
+) -> Option<str> needs { gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+    let all = enabled(db)?
+    if all.is_empty() {
+        return .None
+    }
+    let out = "\n\n## Scheduled triggers (`extension` tool; ids in brackets)"
+    for i in 0..all.len() {
+        let e = all[i]
+        out.push("\n- [${e.id}] ${e.name}: ${e.spec.summary()}")
+    }
+    .Some(out)
+}
+
+priv fn has_workout_today(
+    db: gymclaw.db.sqlite.Connection,
+    now: gymclaw.time.Ts,
+    tz: time.TimeZone,
+) -> bool needs { gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+    let today = gymclaw.time.local_datetime(now, tz).date
+    let Some(start) = gymclaw.time.resolve_local(today.year, today.month, today.day, 0u8, 0u8, 0u8, 0, tz) else {
+        return false
+    }
+    let end = start.hours(24)
+    let planned = db.query_i64(
+        "SELECT count(*) FROM planned_session WHERE planned_start_at >= ?1 AND planned_start_at < ?2 AND status NOT IN ('CANCELLED', 'SKIPPED')",
+        [gymclaw.db.sqlite.val_ts(start), gymclaw.db.sqlite.val_ts(end)],
+    )?
+    if planned > 0 {
+        return true
+    }
+    let done = db.query_i64(
+        "SELECT count(*) FROM workout_session WHERE started_at >= ?1 AND started_at < ?2",
+        [gymclaw.db.sqlite.val_ts(start), gymclaw.db.sqlite.val_ts(end)],
+    )?
+    done > 0
+}
+
+priv fn workout_is_live(
+    db: gymclaw.db.sqlite.Connection,
+    now: gymclaw.time.Ts,
+) -> bool needs { gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+    let Some(row) = db.query_opt(
+        "SELECT status, last_action_at FROM workout_session WHERE status != 'PLAN_UPDATED' ORDER BY started_at DESC LIMIT 1",
+        [],
+    )? else {
+        return false
+    }
+    let st = row.get_str(0)?
+    let running = st == "EXERCISE_ACTIVE" || st == "SET_ACTIVE" || st == "RESTING"
+    if !running { return false }
+    match row.get_opt_ts(1)? {
+        .Some(at) => now.diff_secs(at) < STALE_WORKOUT_SECS
+        .None => false
+    }
+}
+
+/// Raises `extension.trigger` wakes (and queues deterministic `message` reminders directly to the
+/// outbox when `recipient` is provided, using 0 LLM tokens). Returns how many triggers fired.
+pub fn fire_due_with_outbox(
+    db: gymclaw.db.sqlite.Connection,
+    recipient: Option<str>,
+    now: gymclaw.time.Ts,
+) -> u64 needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+    let tz = gymclaw.domain.profile.get_profile(db)?.tz()
+    let local = gymclaw.time.local_datetime(now, tz)
+    let Some(midnight) = gymclaw.time.resolve_local(
+        local.date.year, local.date.month, local.date.day, 0u8, 0u8, 0u8, 0, tz,
+    ) else {
+        return 0
+    }
+    let fired_today = db.query_i64(
+        "SELECT count(*) FROM agent_event WHERE type = 'extension.trigger' AND created_at >= ?1",
+        [gymclaw.db.sqlite.val_ts(midnight)],
+    )?
+    let fired: u64 = 0
+    let t_rows = db.query(
+        "SELECT id, kind, name, spec_json, enabled, version, created_at, updated_at FROM extension WHERE enabled != 0 AND kind = 'trigger' ORDER BY id",
+        [],
+    )?
+    for ti in 0..t_rows.len() {
+        let trigger = ext_from_row(t_rows[ti])?
+        let spec = trigger.spec
+        let direct: Option<str> = match spec.message {
+            .Some(m) => {
+                let tr = m.trim()
+                if tr.is_empty() { .None } else { .Some(tr) }
+            }
+            .None => .None
+        }
+        let grace_secs = if direct is .Some(_) { DIRECT_GRACE_SECS } else { GRACE_SECS }
+        let grace_start = now.secs(-grace_secs)
+        let since = if trigger.updated_at.ns > grace_start.ns { trigger.updated_at } else { grace_start }
+
+        let due_keys: Vec<str> = []
+        let due_extras: Vec<std.json.Value> = []
+        let spent = false
+        let slot = spec.when.slot()?
+        match slot {
+            .Daily { time } => {
+                if gymclaw.time.resolve_local(local.date.year, local.date.month, local.date.day, time.hour, time.minute, time.second, 0, tz) is .Some(slot_ts) {
+                    if since.ns <= slot_ts.ns && slot_ts.ns <= now.ns {
+                        due_keys.push(format_date(local.date))
+                        due_extras.push(gymclaw.json_util.empty_obj())
+                    }
+                }
+            }
+            .Weekly { day, time } => {
+                if date_weekday_index(local.date) == day.weekday_index() {
+                    if gymclaw.time.resolve_local(local.date.year, local.date.month, local.date.day, time.hour, time.minute, time.second, 0, tz) is .Some(slot_ts) {
+                        if since.ns <= slot_ts.ns && slot_ts.ns <= now.ns {
+                            due_keys.push(format_date(local.date))
+                            due_extras.push(gymclaw.json_util.empty_obj())
+                        }
+                    }
+                }
+            }
+            .Once { date, time } => {
+                if gymclaw.time.resolve_local(date.year, date.month, date.day, time.hour, time.minute, time.second, 0, tz) is .Some(slot_ts) {
+                    if since.ns <= slot_ts.ns && slot_ts.ns <= now.ns {
+                        due_keys.push(format_dt(date, time))
+                        due_extras.push(gymclaw.json_util.empty_obj())
+                    }
+                    spent = slot_ts.secs(grace_secs).ns < now.ns
+                }
+            }
+            .Event { on, minutes, workout } => {
+                let from = since.mins(-minutes)
+                let to = now.mins(-minutes)
+                if on == Repeat.Session {
+                    let sql = if minutes < 0 {
+                        "SELECT id, workout_template_id, planned_start_at, status FROM planned_session WHERE status IN ('TENTATIVE', 'COMMITTED') AND planned_start_at > ?1 AND planned_start_at <= ?2 AND planned_start_at > ?3 ORDER BY planned_start_at"
+                    } else {
+                        "SELECT id, workout_template_id, planned_start_at, status FROM planned_session WHERE status != 'CANCELLED' AND planned_start_at > ?1 AND planned_start_at <= ?2 AND planned_start_at > ?3 ORDER BY planned_start_at"
+                    }
+                    let after = if minutes < 0 { now } else { from }
+                    let s_rows = db.query(sql, [
+                        gymclaw.db.sqlite.val_ts(from),
+                        gymclaw.db.sqlite.val_ts(to),
+                        gymclaw.db.sqlite.val_ts(after),
+                    ])?
+                    for si in 0..s_rows.len() {
+                        let sid = s_rows[si].get_str(0)?
+                        let stpl = s_rows[si].get_opt_str(1)?
+                        let sstart = s_rows[si].get_ts(2)?
+                        let sstat = s_rows[si].get_str(3)?
+                        let match_tpl = match workout {
+                            .None => true
+                            .Some(w) => stpl == .Some(w.clone())
+                        }
+                        if match_tpl {
+                            due_keys.push("$sid@${sstart.unix_secs()}")
+                            due_extras.push(gymclaw.json_util.obj_val([
+                                ("session_id", gymclaw.json_util.str_val(sid)),
+                                ("starts_at", gymclaw.json_util.str_val(sstart.iso())),
+                                ("status", gymclaw.json_util.str_val(sstat)),
+                            ]))
+                        }
+                    }
+                } else {
+                    let sql = if on == Repeat.WorkoutStarted {
+                        "SELECT id, template_id, status FROM workout_session WHERE started_at > ?1 AND started_at <= ?2 ORDER BY started_at"
+                    } else {
+                        "SELECT id, template_id, status FROM workout_session WHERE status = 'PLAN_UPDATED' AND completed_at > ?1 AND completed_at <= ?2 ORDER BY completed_at"
+                    }
+                    let w_rows = db.query(sql, [
+                        gymclaw.db.sqlite.val_ts(from),
+                        gymclaw.db.sqlite.val_ts(to),
+                    ])?
+                    for wi in 0..w_rows.len() {
+                        let wid = w_rows[wi].get_str(0)?
+                        let wtpl = w_rows[wi].get_opt_str(1)?
+                        let wstat = w_rows[wi].get_str(2)?
+                        let match_tpl = match workout {
+                            .None => true
+                            .Some(w) => wtpl == .Some(w.clone())
+                        }
+                        if match_tpl {
+                            due_keys.push(wid.clone())
+                            due_extras.push(gymclaw.json_util.obj_val([
+                                ("workout_id", gymclaw.json_util.str_val(wid)),
+                                ("status", gymclaw.json_util.str_val(wstat)),
+                            ]))
+                        }
+                    }
+                }
+            }
+        }
+
+        for di in 0..due_keys.len() {
+            let key = "trigger:${trigger.id}:${due_keys[di]}"
+            if fired_today >= DAILY_FIRES {
+                return fired
+            }
+            if db.query_opt("SELECT id FROM agent_event WHERE correlation_id = ?1 LIMIT 1", [gymclaw.db.sqlite.val_text(key)])? is .Some(_) {
+                continue
+            }
+            if direct is .Some(msg) {
+                if recipient is .Some(to) {
+                    if !spec.mid_workout && workout_is_live(db, now)? {
+                        continue
+                    }
+                    let skipped = spec.skip_on_workout_day && has_workout_today(db, now, tz)?
+                    let ev_id = gymclaw.db.new_id()
+                    let payload = gymclaw.json_util.obj_val([
+                        ("trigger_id", gymclaw.json_util.i64_val(trigger.id)),
+                        ("trigger", gymclaw.json_util.str_val(trigger.name)),
+                        ("direct", gymclaw.json_util.bool_val(true)),
+                        ("skipped", gymclaw.json_util.bool_val(skipped)),
+                    ])
+                    let _ = db.execute(
+                        "INSERT INTO agent_event (id, type, created_at, payload_json, handled_at, correlation_id) VALUES (?1, ?2, ?3, ?4, ?3, ?5)",
+                        [
+                            gymclaw.db.sqlite.val_text(ev_id),
+                            gymclaw.db.sqlite.val_text(TRIGGER_EVENT),
+                            gymclaw.db.sqlite.val_ts(now),
+                            gymclaw.db.sqlite.val_text(payload.encode()),
+                            gymclaw.db.sqlite.val_text(key),
+                        ],
+                    )?
+                    if !skipped {
+                        let del_id = gymclaw.db.new_id()
+                        let _ = db.execute(
+                            "INSERT INTO notification_delivery (id, notification_job_id, agent_event_id, recipient, message, result_json, status, created_at, handled_at, external_message_id) VALUES (?1, NULL, ?2, ?3, ?4, '{}', 'PENDING', ?5, NULL, NULL)",
+                            [
+                                gymclaw.db.sqlite.val_text(del_id),
+                                gymclaw.db.sqlite.val_text(ev_id),
+                                gymclaw.db.sqlite.val_text(to),
+                                gymclaw.db.sqlite.val_text(msg),
+                                gymclaw.db.sqlite.val_ts(now),
+                            ],
+                        )?
+                    }
+                    fired_today += 1
+                    fired += 1
+                    if slot is .Once { .. } {
+                        spent = true
+                    }
+                    continue
+                }
+            }
+            let base_pairs: Vec<(str, std.json.Value)> = [
+                ("trigger_id", gymclaw.json_util.i64_val(trigger.id)),
+                ("trigger", gymclaw.json_util.str_val(trigger.name)),
+                ("instruction", gymclaw.json_util.str_val(spec.instruction)),
+            ]
+            if spec.mid_workout {
+                base_pairs.push(("mid_workout", gymclaw.json_util.bool_val(true)))
+            }
+            let payload = gymclaw.json_util.merge_objects(
+                gymclaw.json_util.obj_val(move base_pairs),
+                due_extras[di],
+            )
+            let ev_id = gymclaw.db.new_id()
+            let _ = db.execute(
+                "INSERT INTO agent_event (id, type, created_at, payload_json, handled_at, correlation_id) VALUES (?1, ?2, ?3, ?4, NULL, ?5)",
+                [
+                    gymclaw.db.sqlite.val_text(ev_id),
+                    gymclaw.db.sqlite.val_text(TRIGGER_EVENT),
+                    gymclaw.db.sqlite.val_ts(now),
+                    gymclaw.db.sqlite.val_text(payload.encode()),
+                    gymclaw.db.sqlite.val_text(key),
+                ],
+            )?
+            fired_today += 1
+            fired += 1
+            if slot is .Once { .. } {
+                spent = true
+            }
+        }
+        if spent {
+            let _ = set_enabled(db, trigger.id, false, Author.Agent, now)?
+        }
+    }
+    fired
+}
+
+priv fn log_gap(
+    db: gymclaw.db.sqlite.Connection,
+    source: GapSource,
+    asked: str,
+    tried: str,
+    why: str,
+    run_id: Option<str>,
+    now: gymclaw.time.Ts,
+) -> i64 needs { gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
+    let _ = db.execute(
+        "INSERT INTO capability_gap (at, source, asked, tried, why, run_id) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        [
+            gymclaw.db.sqlite.val_ts(now),
+            gymclaw.db.sqlite.val_text(source.as_str()),
+            gymclaw.db.sqlite.val_text(short_text(asked, 500)),
+            gymclaw.db.sqlite.val_text(short_text(tried, 500)),
+            gymclaw.db.sqlite.val_text(short_text(why, 500)),
+            gymclaw.db.sqlite.val_opt_text(run_id),
+        ],
+    )?
+    db.last_insert_rowid()
+}
+
+/// Logs a turn that ran out of room (`step_cap`, `deadline`, `repeated_call`).
+pub fn log_turn_gap(
+    db: gymclaw.db.sqlite.Connection,
+    source: GapSource,
+    asked: str,
+    run_id: str,
+    calls: u64,
+    now: gymclaw.time.Ts,
+) -> i64 needs { gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
+    let why = match source {
+        .StepCap => "hit the step cap before finishing"
+        .Deadline => "ran past the turn deadline"
+        .RepeatedCall => "kept repeating the same call"
+    }
+    log_gap(db, source, asked, "$calls tool calls (turn log run $run_id)", why, .Some(run_id.clone()), now)?
+}
+
+/// `/extensions`: active and paused triggers, one line each.
+pub fn overview(
+    db: gymclaw.db.sqlite.Connection,
+) -> str needs { gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+    let rows = db.query(
+        "SELECT id, kind, name, spec_json, enabled, version, created_at, updated_at FROM extension WHERE kind = 'trigger' ORDER BY name",
+        [],
+    )?
+    if rows.is_empty() {
+        return "No scheduled triggers yet."
+    }
+    let all: Vec<Extension> = []
+    for i in 0..rows.len() {
+        all.push(ext_from_row(rows[i])?)
+    }
+    let lines: Vec<str> = ["**Triggers**"]
+    for i in 0..all.len() {
+        let e = all[i]
+        let on = if e.enabled { "\u{2705}" } else { "\u{23f8}" }
+        let label = e.name.replace("-", " ").replace("_", " ")
+        lines.push("$on ${e.id} $label \u{00b7} ${e.spec.when.phrase()}")
+    }
+    lines.push("")
+    let first_id = all[0].id
+    lines.push("`/extensions off $first_id` turns one off, `on $first_id` back on.")
+    std.text.join(lines, "\n")
+}
+
+pub fn owner_switch(
+    db: gymclaw.db.sqlite.Connection,
+    args: str,
+    now: gymclaw.time.Ts,
+) -> str needs { gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+    let parts = args.trim().split(" ")
+    let words: Vec<str> = []
+    for i in 0..parts.len() {
+        if !parts[i].is_empty() {
+            words.push(parts[i].clone())
+        }
+    }
+    if words.len() < 2 {
+        return overview(db)?
+    }
+    let action = words[0]
+    let id_opt = try { Option<i64>.Some(std.num.parse_i64(words[1])?) } catch { _ => .None }
+    let Some(id) = id_opt else {
+        return overview(db)?
+    }
+    let on = match action {
+        "on" => true
+        "off" => false
+        _ => return overview(db)?
+    }
+    let ext = set_enabled(db, id, on, Author.Owner, now)?
+    let icon = if on { "\u{2705}" } else { "\u{23f8}" }
+    let state_word = if on { "on" } else { "off" }
+    "$icon ${ext.kind} **${ext.name}** is $state_word."
+}
+
+test "direct reminder delivers zero-LLM, skips workout days, and survives long workout" {
+    provide { std.sys.Host, gymclaw.db.sqlite.Sqlite3, std.Unsafe } {
+        let db = gymclaw.db.test_db()?
+        defer db.close()
+        let t0 = gymclaw.time.Ts.parse("2026-12-10T08:00:00+01:00", .None)?
+        let spec = Spec {
+            when: When { on: Repeat.Daily, at: .Some("14:00"), day: .None, date: .None, minutes: .None, workout: .None },
+            instruction: "",
+            message: .Some("Vitamins and creatine now."),
+            skip_on_workout_day: true,
+            mid_workout: false,
+        }
+        let _ = save(db, "vitamins", spec, Author.Agent, t0)?
+
+        // Day 1: rest day -> queues direct outbox delivery and marks event handled
+        let d1 = gymclaw.time.Ts.parse("2026-12-11T14:05:00+01:00", .None)?
+        assert fire_due_with_outbox(db, .Some("42"), d1)? == 1
+        assert db.query_i64("SELECT count(*) FROM agent_event WHERE handled_at IS NULL", [])? == 0
+        assert db.query_i64("SELECT count(*) FROM notification_delivery", [])? == 1
+        assert db.query_str("SELECT message FROM notification_delivery LIMIT 1", [])? == "Vitamins and creatine now."
+
+        // Day 2: workout live 13:30..15:30 -> direct reminders wait; then scale fires and vitamins skips
+        let weigh = Spec {
+            when: When { on: Repeat.Daily, at: .Some("14:00"), day: .None, date: .None, minutes: .None, workout: .None },
+            instruction: "",
+            message: .Some("Step on the scale."),
+            skip_on_workout_day: false,
+            mid_workout: false,
+        }
+        let _ = save(db, "scale", weigh, Author.Agent, t0)?
+        let w_start = gymclaw.time.Ts.parse("2026-12-12T13:30:00+01:00", .None)?
+        let _ = db.execute(
+            "INSERT INTO workout_session (id, template_snapshot, last_action_at, started_at, started_by_button, status, waited_for_equipment_count) VALUES ('w1', '{}', ?1, ?1, 0, 'SET_ACTIVE', 0)",
+            [gymclaw.db.sqlite.val_ts(w_start)],
+        )?
+        let d2_mid = gymclaw.time.Ts.parse("2026-12-12T14:15:00+01:00", .None)?
+        assert fire_due_with_outbox(db, .Some("42"), d2_mid)? == 0
+
+        let w_done = gymclaw.time.Ts.parse("2026-12-12T15:30:00+01:00", .None)?
+        let _ = db.execute(
+            "UPDATE workout_session SET status = 'PLAN_UPDATED', completed_at = ?1 WHERE id = 'w1'",
+            [gymclaw.db.sqlite.val_ts(w_done)],
+        )?
+        let d2_after = gymclaw.time.Ts.parse("2026-12-12T15:35:00+01:00", .None)?
+        assert fire_due_with_outbox(db, .Some("42"), d2_after)? == 2
+        let msgs = db.query("SELECT message FROM notification_delivery ORDER BY created_at", [])?
+        assert msgs.len() == 2
+        assert msgs[0].get_str(0)? == "Vitamins and creatine now."
+        assert msgs[1].get_str(0)? == "Step on the scale."
+    }
+}
+
+test "once trigger auto-disables and version rollback restores prior spec" {
+    provide { std.sys.Host, gymclaw.db.sqlite.Sqlite3, std.Unsafe } {
+        let db = gymclaw.db.test_db()?
+        defer db.close()
+        let t0 = gymclaw.time.Ts.parse("2026-12-10T08:00:00+01:00", .None)?
+        let spec1 = Spec {
+            when: When { on: Repeat.Once, at: .Some("09:00"), day: .None, date: .Some("2026-12-11"), minutes: .None, workout: .None },
+            instruction: "Buy chalk",
+            message: .None,
+            skip_on_workout_day: false,
+            mid_workout: false,
+        }
+        let ext = save(db, "chalk", spec1.clone(), Author.Agent, t0)?
+        let t1 = gymclaw.time.Ts.parse("2026-12-11T09:05:00+01:00", .None)?
+        assert fire_due_with_outbox(db, .None, t1)? == 1
+        assert !get_ext(db, ext.id)?.enabled
+
+        let spec2 = Spec {
+            when: When { on: Repeat.Once, at: .Some("10:00"), day: .None, date: .Some("2026-12-12"), minutes: .None, workout: .None },
+            instruction: "Buy straps",
+            message: .None,
+            skip_on_workout_day: false,
+            mid_workout: false,
+        }
+        let t2 = gymclaw.time.Ts.parse("2026-12-11T10:00:00+01:00", .None)?
+        let updated = save(db, "chalk", spec2, Author.Agent, t2)?
+        assert updated.enabled
+        let rolled = restore(db, ext.id, 1, Author.Owner, t2.mins(5))?
+        assert rolled.spec == spec1
+    }
+}
+
+test "legacy tagged spec_json deserializes and round-trips" {
+    provide { std.sys.Host, gymclaw.db.sqlite.Sqlite3, std.Unsafe } {
+        let db = gymclaw.db.test_db()?
+        defer db.close()
+        let legacy = "{\"kind\":\"trigger\",\"when\":{\"on\":\"daily\",\"at\":\"14:00\"},\"instruction\":\"\",\"message\":\"Take creatine\",\"skip_on_workout_day\":true}"
+        let parsed = Spec.from_json(gymclaw.json_util.parse(legacy)?)?
+        assert parsed.when.on == Repeat.Daily
+        assert parsed.when.at == .Some("14:00")
+        assert parsed.message == .Some("Take creatine")
+        assert parsed.skip_on_workout_day
+        assert !parsed.mid_workout
+
+        let flat = parsed.to_json().encode()
+        assert !flat.contains("\"kind\"")
+        assert Spec.from_json(gymclaw.json_util.parse(flat)?)? == parsed
+
+        let _ = db.execute(
+            "INSERT INTO extension (kind, name, spec_json, enabled, version, created_at, updated_at) VALUES ('trigger', 'creatine', ?1, 1, 1, '2026-12-10 08:00:00', '2026-12-10 08:00:00')",
+            [gymclaw.db.sqlite.val_text(legacy)],
+        )?
+        let loaded = enabled(db)?
+        assert loaded.len() == 1
+        assert loaded[0].spec == parsed
+    }
+}
