@@ -12,7 +12,7 @@ ENV PATH="/root/.blood/bin:${PATH}"
 
 WORKDIR /src
 COPY package.blood package.lock ./
-RUN blood pkg fetch --frozen
+RUN blood pkg fetch
 
 COPY src ./src
 COPY web ./web

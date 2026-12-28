@@ -39,7 +39,7 @@ jobs:
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
       - name: Check, lint, test, and build
         run: |
-          blood pkg fetch --frozen
+          blood pkg fetch
           blood check --frozen
           blood lint --frozen
           blood test --frozen
