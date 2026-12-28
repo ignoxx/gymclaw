@@ -66,7 +66,7 @@ pub fn Ctx.background(cx: Ctx) -> bool {
 pub fn Ctx.local(
     cx: Ctx,
     text: str,
-) -> gymclaw.time.Ts needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> gymclaw.time.Ts needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let tz = gymclaw.domain.profile.get_profile(cx.db)?.tz()
     gymclaw.time.Ts.parse(text, .Some(tz))?
 }
@@ -74,7 +74,7 @@ pub fn Ctx.local(
 pub fn Ctx.local_opt(
     cx: Ctx,
     text: Option<str>,
-) -> Option<gymclaw.time.Ts> needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> Option<gymclaw.time.Ts> needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     match text {
         .Some(t) => .Some(cx.local(t)?)
         .None => .None
@@ -299,7 +299,7 @@ pub fn call(
     mut cx: Ctx,
     name: str,
     args: std.json.Value,
-) -> std.json.Value needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> std.json.Value needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let norm_args = match args {
         .Null => gymclaw.json_util.empty_obj()
         other => other
@@ -514,7 +514,7 @@ test "errors say what to do next" {
 }
 
 test "offered tools have object schemas and consolidated dispatch works" {
-    provide { std.sys.Host, gymclaw.db.sqlite.Sqlite3, std.Unsafe } {
+    provide { std.sys.Host, gymclaw.db.sqlite.Sqlite3 } {
         let flags = [false, true]
         for f in 0..flags.len() {
             let offered = offered_tools(flags[f])

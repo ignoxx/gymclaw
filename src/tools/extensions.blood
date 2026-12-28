@@ -124,7 +124,7 @@ pub fn tools() -> Vec<gymclaw.tools.ToolDef> {
 pub fn run_trigger_save(
     cx: gymclaw.tools.Ctx,
     args: std.json.Value,
-) -> std.json.Value needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> std.json.Value needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let name = gymclaw.tools.req_str_field("trigger_save", args, "name")?
     let Some(when_val) = args.get_view("when") else {
         fail gymclaw.error.domain("INVALID_ARGUMENTS", "trigger_save: missing field 'when'")
@@ -148,7 +148,7 @@ pub fn run_trigger_save(
 pub fn run_extension_edit(
     cx: gymclaw.tools.Ctx,
     args: std.json.Value,
-) -> std.json.Value needs { gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> std.json.Value needs { gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let id = gymclaw.tools.req_i64_field("extension_edit", args, "id")?
     let enabled_opt = gymclaw.tools.opt_bool_field("extension_edit", args, "enabled")?
     let restore_opt = gymclaw.tools.opt_i64_field("extension_edit", args, "restore_version")?
@@ -172,7 +172,7 @@ pub fn run_extension_edit(
 pub fn run_extension(
     cx: gymclaw.tools.Ctx,
     args: std.json.Value,
-) -> std.json.Value needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> std.json.Value needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let action = gymclaw.tools.req_str_field("extension", args, "action")?
     match action {
         "save" => run_trigger_save(cx, args)?
@@ -185,7 +185,7 @@ pub fn call_tool(
     cx: gymclaw.tools.Ctx,
     name: str,
     args: std.json.Value,
-) -> Option<std.json.Value> needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> Option<std.json.Value> needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     match name {
         "extension" => .Some(run_extension(cx, args)?)
         "trigger_save" => .Some(run_trigger_save(cx, args)?)
@@ -195,7 +195,7 @@ pub fn call_tool(
 }
 
 test "extension save and edit enforce background owner check" {
-    provide { std.sys.Host, gymclaw.db.sqlite.Sqlite3, std.Unsafe } {
+    provide { std.sys.Host, gymclaw.db.sqlite.Sqlite3 } {
         let db = gymclaw.db.test_db()?
         defer db.close()
         let now = gymclaw.time.Ts.parse("2026-10-13T10:00:00Z", .None)?

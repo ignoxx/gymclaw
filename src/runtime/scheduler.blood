@@ -105,7 +105,7 @@ pub fn Scheduler.note_rate_limit(mut s: Scheduler, err: gymclaw.error.Error, now
 pub fn Scheduler.pump(
     mut s: Scheduler,
     now: gymclaw.time.Ts,
-) needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, gymclaw.telegram.Telegram, std.Unsafe } {
+) needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, gymclaw.telegram.Telegram } {
     if s.rate_limit_remaining_secs(now).is_some() {
         return
     }
@@ -127,7 +127,7 @@ pub fn Scheduler.pump(
 pub fn Scheduler.tick_once(
     mut s: Scheduler,
     now: gymclaw.time.Ts,
-) needs { http.Client, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, gymclaw.telegram.Telegram, std.Unsafe } fails { gymclaw.error.Error } {
+) needs { http.Client, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, gymclaw.telegram.Telegram } fails { gymclaw.error.Error } {
     let res: Result<(), gymclaw.error.Error> = try {
         s.tick(now)?
         Result<(), gymclaw.error.Error>.Ok(())
@@ -156,7 +156,7 @@ priv fn note_error(mut first_error: Option<gymclaw.error.Error>, err: gymclaw.er
 pub fn Scheduler.tick(
     mut s: Scheduler,
     now: gymclaw.time.Ts,
-) needs { http.Client, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) needs { http.Client, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let authority = {
         let conn = gymclaw.db.open(s.db_path)?
         defer conn.close()
@@ -282,7 +282,7 @@ pub fn fire_at(job: gymclaw.db.models.NotificationJob) -> gymclaw.time.Ts {
 
 priv fn load_pending_jobs(
     db: gymclaw.db.sqlite.Connection,
-) -> Vec<gymclaw.db.models.NotificationJob> needs { gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> Vec<gymclaw.db.models.NotificationJob> needs { gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let rows = db.query(
         "SELECT id, kind, workout_session_id, planned_session_id, set_log_id, due_at, status, payload_json, handled_at FROM notification_job WHERE status = 'PENDING' ORDER BY due_at, id",
         [],
@@ -310,7 +310,7 @@ pub fn Scheduler.fire(
     s: Scheduler,
     job_id: str,
     now: gymclaw.time.Ts,
-) needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, gymclaw.telegram.Telegram, std.Unsafe } fails { gymclaw.error.Error } {
+) needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, gymclaw.telegram.Telegram } fails { gymclaw.error.Error } {
     let delivery_opt: Option<str> = {
         let conn = gymclaw.db.open(s.db_path)?
         defer conn.close()
@@ -327,7 +327,7 @@ pub fn Scheduler.fire(
 pub fn Scheduler.fire_due(
     mut s: Scheduler,
     now: gymclaw.time.Ts,
-) -> i64 needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, gymclaw.telegram.Telegram, std.Unsafe } {
+) -> i64 needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, gymclaw.telegram.Telegram } {
     if s.rate_limit_remaining_secs(now) is .Some(wait) {
         return if wait < JOB_IDLE_SECS { wait } else { JOB_IDLE_SECS }
     }
@@ -415,7 +415,7 @@ pub fn Scheduler.fire_due(
 pub fn weekly_if_due(
     db: gymclaw.db.sqlite.Connection,
     now: gymclaw.time.Ts,
-) -> bool needs { http.Client, std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> bool needs { http.Client, std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let tz = gymclaw.domain.profile.get_profile(db)?.tz()
     let local = gymclaw.time.local_datetime(now, tz)
     if std.time.weekday(local.date) != std.time.Weekday.Sun || local.time.hour < 23u8 {
@@ -451,7 +451,7 @@ pub fn run_ticks_loop(
     mut s: Scheduler,
     stop: std.sync.Atomic<bool>,
     shared_health: std.sync.Mutex<Health>,
-) needs { std.tasks.Tasks, http.Client, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, gymclaw.telegram.Telegram, std.Unsafe } {
+) needs { std.tasks.Tasks, http.Client, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, gymclaw.telegram.Telegram } {
     while !stop.load(std.sync.Ordering.Acquire) {
         let now = gymclaw.time.Ts.now()
         let hb_path = std.path.join(s.data_dir, "heartbeat")
@@ -481,7 +481,7 @@ pub fn run_ticks_loop(
 pub fn run_jobs_loop(
     mut s: Scheduler,
     stop: std.sync.Atomic<bool>,
-) needs { std.tasks.Tasks, std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, gymclaw.telegram.Telegram, std.Unsafe } {
+) needs { std.tasks.Tasks, std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, gymclaw.telegram.Telegram } {
     while !stop.load(std.sync.Ordering.Acquire) {
         let now = gymclaw.time.Ts.now()
         let sleep_secs = s.fire_due(now)
@@ -586,7 +586,7 @@ priv layer SchedMockTelegram(fail_send: bool): gymclaw.telegram.Telegram, SchedM
 
 test "weekly waits for sunday night" {
     let config = http.ClientStubConfig.empty()
-    provide { std.sys.Host, gymclaw.db.sqlite.Sqlite3, std.Unsafe, http.Client.Stub(move config) } {
+    provide { std.sys.Host, gymclaw.db.sqlite.Sqlite3, http.Client.Stub(move config) } {
         let db = gymclaw.db.test_db()?
         defer db.close()
         // Saturday 20:00 and Sunday 22:59 Berlin: not yet.
@@ -609,7 +609,7 @@ test "weekly waits for sunday night" {
 
 test "tick_once updates health and pumps outbox" {
     let config = http.ClientStubConfig.empty()
-    provide { std.sys.Host, gymclaw.db.sqlite.Sqlite3, std.Unsafe, http.Client.Stub(move config), SchedMockTelegram(false) } {
+    provide { std.sys.Host, gymclaw.db.sqlite.Sqlite3, http.Client.Stub(move config), SchedMockTelegram(false) } {
         let dir = std.r#test.TempDir.with_prefix("gymclaw-sched-tick-")?
         defer { try { std.r#test.TempDir.close(move dir)? } catch { _ => {} } }
         let path = std.path.join(dir.path(), "test.db")
@@ -630,7 +630,7 @@ test "tick_once updates health and pumps outbox" {
 }
 
 test "fire_due returns next sleep and backs off failed jobs" {
-    provide { std.sys.Host, gymclaw.db.sqlite.Sqlite3, std.Unsafe } {
+    provide { std.sys.Host, gymclaw.db.sqlite.Sqlite3 } {
         let dir = std.r#test.TempDir.with_prefix("gymclaw-sched-jobs-")?
         defer { try { std.r#test.TempDir.close(move dir)? } catch { _ => {} } }
         let path = std.path.join(dir.path(), "test.db")

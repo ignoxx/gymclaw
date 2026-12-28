@@ -111,7 +111,7 @@ pub fn tools() -> Vec<gymclaw.tools.ToolDef> {
 pub fn run_history_import(
     mut cx: gymclaw.tools.Ctx,
     args: std.json.Value,
-) -> std.json.Value needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> std.json.Value needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     gymclaw.tools.deny_unknown_fields("history_import", args, ["file", "workouts", "exercises", "unit", "dry_run"])?
     let file_opt = gymclaw.tools.opt_str_field("history_import", args, "file")?
     let workouts_opt: Option<Vec<gymclaw.domain.import.PastWorkout>> = match args.get_view("workouts") {
@@ -173,7 +173,7 @@ pub fn call_tool(
     mut cx: gymclaw.tools.Ctx,
     name: str,
     args: std.json.Value,
-) -> Option<std.json.Value> needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> Option<std.json.Value> needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     if name == "history_import" {
         return .Some(run_history_import(mut cx, args)?)
     }
@@ -181,7 +181,7 @@ pub fn call_tool(
 }
 
 test "history_import rejects missing file and workouts" {
-    provide { std.sys.Host, gymclaw.db.sqlite.Sqlite3, std.Unsafe } {
+    provide { std.sys.Host, gymclaw.db.sqlite.Sqlite3 } {
         let db = gymclaw.db.test_db()?
         defer db.close()
         let now = gymclaw.time.Ts.parse("2026-10-13T10:00:00Z", .None)?

@@ -150,7 +150,7 @@ priv fn svg_url(cat: gymclaw.domain.illustrations.Catalog, name: str, guide_id: 
     }
 }
 
-priv fn load_profile(db: gymclaw.db.sqlite.Connection) -> gymclaw.domain.profile.Profile needs { std.sys.Env, std.sys.Clock, std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+priv fn load_profile(db: gymclaw.db.sqlite.Connection) -> gymclaw.domain.profile.Profile needs { std.sys.Env, std.sys.Clock, std.sys.Random, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let row = db.query_opt("SELECT 1 FROM user_profile WHERE id = 1", [])?
     if row.is_some() {
         gymclaw.domain.profile.get_profile(db)?
@@ -159,7 +159,7 @@ priv fn load_profile(db: gymclaw.db.sqlite.Connection) -> gymclaw.domain.profile
     }
 }
 
-priv fn load_runtime_settings(db: gymclaw.db.sqlite.Connection) -> Option<gymclaw.db.models.RuntimeSettings> needs { gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+priv fn load_runtime_settings(db: gymclaw.db.sqlite.Connection) -> Option<gymclaw.db.models.RuntimeSettings> needs { gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let row = db.query_opt("SELECT id, recipient, enabled, crowd_polling_enabled FROM runtime_settings WHERE id = 1", [])?
     match row {
         .Some(r) => .Some(gymclaw.db.models.RuntimeSettings {
@@ -187,7 +187,7 @@ priv fn json_template_name(plan_json: std.json.Value) -> std.json.Value {
 }
 
 /// The next seven days from today, each with its session (if any).
-priv fn days(db: gymclaw.db.sqlite.Connection, tz: time.TimeZone, today: std.time.Date) -> Vec<std.json.Value> needs { gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+priv fn days(db: gymclaw.db.sqlite.Connection, tz: time.TimeZone, today: std.time.Date) -> Vec<std.json.Value> needs { gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let start = start_of(today, tz)
     let end = start.hours(24 * 7)
     let sql = "SELECT ${gymclaw.domain.calendar.PLANNED_SESSION_COLS} FROM planned_session WHERE planned_start_at >= ?1 AND planned_start_at < ?2 AND status NOT IN ('CANCELLED', 'MISSED') ORDER BY planned_start_at"
@@ -243,7 +243,7 @@ priv fn target_text(spec: gymclaw.domain.templates.ExerciseSpec, weight: f64, un
     }
 }
 
-priv fn load_progression_map(db: gymclaw.db.sqlite.Connection) -> Map<str, f64> needs { gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+priv fn load_progression_map(db: gymclaw.db.sqlite.Connection) -> Map<str, f64> needs { gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let rows = db.query("SELECT exercise_id, next_weight FROM exercise_progression", [])?
     let m: Map<str, f64> = Map.new()
     for i in 0..rows.len() {
@@ -260,7 +260,7 @@ pub fn next_session(
     now: gymclaw.time.Ts,
     unit: gymclaw.db.models.WeightUnit,
     cat: gymclaw.domain.illustrations.Catalog,
-) -> std.json.Value needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> std.json.Value needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let sql = "SELECT ${gymclaw.domain.calendar.PLANNED_SESSION_COLS} FROM planned_session WHERE status IN ('TENTATIVE', 'COMMITTED') AND planned_end_at > ?1 AND workout_template_id IS NOT NULL ORDER BY planned_start_at LIMIT 1"
     let opt_row = db.query_opt(sql, [gymclaw.db.sqlite.val_ts(now)])?
     let .Some(r) = opt_row else {
@@ -337,7 +337,7 @@ pub fn next_session(
     ])
 }
 
-priv fn load_filtered_templates(db: gymclaw.db.sqlite.Connection) -> Vec<(str, std.json.Value)> needs { gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+priv fn load_filtered_templates(db: gymclaw.db.sqlite.Connection) -> Vec<(str, std.json.Value)> needs { gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let rows = db.query("SELECT id, definition_json FROM workout_template ORDER BY id", [])?
     let all: Vec<(str, std.json.Value)> = []
     let non_demo: Vec<(str, std.json.Value)> = []
@@ -363,7 +363,7 @@ priv fn plans(
     db: gymclaw.db.sqlite.Connection,
     unit: gymclaw.db.models.WeightUnit,
     cat: gymclaw.domain.illustrations.Catalog,
-) -> Vec<std.json.Value> needs { gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> Vec<std.json.Value> needs { gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let templates = load_filtered_templates(db)?
     let progression = load_progression_map(db)?
     let out: Vec<std.json.Value> = []
@@ -502,7 +502,7 @@ priv fn active_workout(
     tz: time.TimeZone,
     now: gymclaw.time.Ts,
     cat: gymclaw.domain.illustrations.Catalog,
-) -> std.json.Value needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> std.json.Value needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let opt_row = db.query_opt(
         "SELECT id, template_snapshot FROM workout_session WHERE status != 'PLAN_UPDATED' AND started_at IS NOT NULL ORDER BY started_at DESC LIMIT 1",
         [],
@@ -588,7 +588,7 @@ priv fn crowd_series(
     tz: time.TimeZone,
     now: gymclaw.time.Ts,
     lookback_days: i64,
-) -> std.json.Value needs { gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> std.json.Value needs { gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let cutoff = now.hours(-24 * lookback_days)
     let rows = db.query(
         "SELECT observed_at, raw_value FROM crowd_observation WHERE source = 'GYM_API' AND observed_at <= ?1 AND observed_at >= ?2 ORDER BY observed_at",
@@ -614,7 +614,7 @@ priv fn crowd_state(
     now: gymclaw.time.Ts,
     polling: bool,
     lookback_days: i64,
-) -> std.json.Value needs { gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> std.json.Value needs { gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let cutoff = now.hours(-24 * lookback_days)
     let latest_row = db.query_opt(
         "SELECT observed_at, raw_value FROM crowd_observation WHERE source = 'GYM_API' AND observed_at <= ?1 AND observed_at >= ?2 ORDER BY observed_at DESC LIMIT 1",
@@ -647,7 +647,7 @@ priv fn crowd_sessions_window(
     now: gymclaw.time.Ts,
     back_days: i64,
     ahead_days: i64,
-) -> Vec<std.json.Value> needs { gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> Vec<std.json.Value> needs { gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let from = now.hours(-24 * back_days)
     let to = now.hours(24 * ahead_days)
     let rows = db.query(
@@ -693,7 +693,7 @@ pub fn history(
     tz: time.TimeZone,
     unit: gymclaw.db.models.WeightUnit,
     cat: gymclaw.domain.illustrations.Catalog,
-) -> Vec<std.json.Value> needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> Vec<std.json.Value> needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let w_rows = db.query(
         "SELECT id, started_at, completed_at, actual_duration_seconds, template_snapshot FROM workout_session WHERE status = 'PLAN_UPDATED' AND completed_at IS NOT NULL ORDER BY completed_at",
         [],
@@ -989,7 +989,7 @@ priv fn insights(
     now: gymclaw.time.Ts,
     profile: gymclaw.domain.profile.Profile,
     done: [std.json.Value],
-) -> std.json.Value needs { gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> std.json.Value needs { gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let today = gymclaw.time.local_datetime(now, tz).date
     let monday = std.time.add_days(today, -weekday_zero_monday(std.time.weekday(today)))
     let weeks: Vec<std.json.Value> = []
@@ -1263,7 +1263,7 @@ priv fn body_weight(
     db: gymclaw.db.sqlite.Connection,
     tz: time.TimeZone,
     now: gymclaw.time.Ts,
-) -> Vec<std.json.Value> needs { gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> Vec<std.json.Value> needs { gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let rows = db.query(
         "SELECT measured_at, kg FROM body_weight WHERE measured_at <= ?1 ORDER BY measured_at",
         [gymclaw.db.sqlite.val_ts(now)],
@@ -1295,7 +1295,7 @@ priv fn body_weight(
 
 /// What the agent remembers: what the owner told it and what it learned from their behaviour, each oldest first, and how much of
 /// each budget they use.
-priv fn memory(db: gymclaw.db.sqlite.Connection, now: gymclaw.time.Ts) -> std.json.Value needs { std.sys.Fs, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+priv fn memory(db: gymclaw.db.sqlite.Connection, now: gymclaw.time.Ts) -> std.json.Value needs { std.sys.Fs, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let notes = gymclaw.tools.meta.active_notes(db, now)?
     let owner_list: Vec<std.json.Value> = []
     let learned_list: Vec<std.json.Value> = []
@@ -1331,7 +1331,7 @@ priv fn memory(db: gymclaw.db.sqlite.Connection, now: gymclaw.time.Ts) -> std.js
 }
 
 /// What the agent built, on or off, each with its versions newest first, and the latest capability gaps.
-priv fn extensions(db: gymclaw.db.sqlite.Connection, tz: time.TimeZone) -> std.json.Value needs { gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+priv fn extensions(db: gymclaw.db.sqlite.Connection, tz: time.TimeZone) -> std.json.Value needs { gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let ext_rows = db.query(
         "SELECT id, kind, name, spec_json, enabled FROM extension ORDER BY enabled DESC, kind, name",
         [],
@@ -1399,7 +1399,7 @@ priv fn extensions(db: gymclaw.db.sqlite.Connection, tz: time.TimeZone) -> std.j
     ])
 }
 
-priv fn recent_activity(db: gymclaw.db.sqlite.Connection, tz: time.TimeZone) -> Vec<std.json.Value> needs { gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+priv fn recent_activity(db: gymclaw.db.sqlite.Connection, tz: time.TimeZone) -> Vec<std.json.Value> needs { gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let rows = db.query(
         "SELECT type, created_at FROM agent_event WHERE type IN ('workout.started', 'workout.completed', 'workout.discarded', 'workout.set_logged', 'workout.substituted', 'planning.week_planned', 'planning.rotation_assigned', 'notifications.sent', 'crowd.feedback_received') ORDER BY created_at DESC LIMIT 12",
         [],
@@ -1425,7 +1425,7 @@ priv fn week_range(today: std.time.Date) -> str {
 }
 
 /// Lightweight `{id, name}` list of the owner's workout templates for the Today quick-start picker.
-priv fn start_templates(db: gymclaw.db.sqlite.Connection) -> Vec<std.json.Value> needs { gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+priv fn start_templates(db: gymclaw.db.sqlite.Connection) -> Vec<std.json.Value> needs { gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let templates = load_filtered_templates(db)?
     let out: Vec<std.json.Value> = []
     for i in 0..templates.len() {
@@ -1445,7 +1445,7 @@ priv fn crowd_typical_today(
     db: gymclaw.db.sqlite.Connection,
     tz: time.TimeZone,
     now: gymclaw.time.Ts,
-) -> Vec<std.json.Value> needs { gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> Vec<std.json.Value> needs { gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let day = div_euclid(local_minutes(now, tz), 1440) * 1440
     let rows = db.query(
         "SELECT observed_at, raw_value FROM crowd_observation WHERE source = 'GYM_API' AND observed_at <= ?1 AND observed_at >= ?2 ORDER BY observed_at",
@@ -1540,7 +1540,7 @@ priv fn compute_heavy(
     now: gymclaw.time.Ts,
     profile: gymclaw.domain.profile.Profile,
     cat: gymclaw.domain.illustrations.Catalog,
-) -> HeavyParts needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> HeavyParts needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let done = history(db, tz, profile.weight_unit, cat)?
     let ins = insights(db, tz, now, profile, done)?
     let hist_val = gymclaw.json_util.list_val(move done)
@@ -1563,7 +1563,7 @@ priv fn ensure_cached_heavy(
     now: gymclaw.time.Ts,
     profile: gymclaw.domain.profile.Profile,
     cat: gymclaw.domain.illustrations.Catalog,
-) needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let today_str = gymclaw.time.local_date_str(now, tz)
     if cache.path != db_path {
         if cache.probe is .Some(old) {
@@ -1601,7 +1601,7 @@ priv fn assemble_snapshot(
     tz: time.TimeZone,
     cat: gymclaw.domain.illustrations.Catalog,
     heavy: HeavyParts,
-) -> Vec<u8> needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> Vec<u8> needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let today = gymclaw.time.local_datetime(now, tz).date
     let settings = load_runtime_settings(db)?
     let polling = match settings {
@@ -1688,7 +1688,7 @@ pub fn snapshot_cached(
     db: gymclaw.db.sqlite.Connection,
     db_path: str,
     now: gymclaw.time.Ts,
-) -> Vec<u8> needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> Vec<u8> needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let profile = load_profile(db)?
     let tz = profile.tz()
     if cache.catalog.is_none() {
@@ -1714,7 +1714,7 @@ pub fn snapshot_cached(
 pub fn snapshot(
     db: gymclaw.db.sqlite.Connection,
     now: gymclaw.time.Ts,
-) -> Vec<u8> needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> Vec<u8> needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let profile = load_profile(db)?
     let tz = profile.tz()
     let cat = load_catalog()
@@ -1727,7 +1727,7 @@ pub fn snapshot(
 pub fn today_snapshot(
     db: gymclaw.db.sqlite.Connection,
     now: gymclaw.time.Ts,
-) -> std.json.Value needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> std.json.Value needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let profile = load_profile(db)?
     let tz = profile.tz()
     let today = gymclaw.time.local_datetime(now, tz).date
@@ -1771,7 +1771,7 @@ pub fn today_snapshot(
 pub fn live_snapshot(
     db: gymclaw.db.sqlite.Connection,
     now: gymclaw.time.Ts,
-) -> std.json.Value needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> std.json.Value needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let profile = load_profile(db)?
     let tz = profile.tz()
     let cat = load_catalog()
@@ -1785,7 +1785,7 @@ pub fn live_snapshot(
     ])
 }
 
-priv fn insert_short_template(db: gymclaw.db.sqlite.Connection) needs { std.sys.Clock, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+priv fn insert_short_template(db: gymclaw.db.sqlite.Connection) needs { std.sys.Clock, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let def_json = gymclaw.json_util.parse("""
     {
         "id": "short",
@@ -1811,7 +1811,7 @@ priv fn insert_short_template(db: gymclaw.db.sqlite.Connection) needs { std.sys.
 }
 
 test "cached parts follow commits from other connections" {
-    provide { std.sys.Host, gymclaw.db.sqlite.Sqlite3, std.Unsafe } {
+    provide { std.sys.Host, gymclaw.db.sqlite.Sqlite3 } {
         let tmp = std.r#test.TempDir.with_prefix("gymclaw-state-")?
         defer { try { tmp.close()? } catch { _ => {} } }
         let db_path = std.path.join(tmp.path(), "gym.db")
@@ -1846,7 +1846,7 @@ test "cached parts follow commits from other connections" {
 }
 
 test "start shows from get ready time" {
-    provide { std.sys.Host, gymclaw.db.sqlite.Sqlite3, std.Unsafe } {
+    provide { std.sys.Host, gymclaw.db.sqlite.Sqlite3 } {
         let db = gymclaw.db.test_db()?
         insert_short_template(db)?
         let base = gymclaw.time.Ts.parse("2026-10-12T00:00:00Z", .None)?
@@ -1876,7 +1876,7 @@ test "start shows from get ready time" {
 }
 
 test "history bulk loads exercises working sets and prs" {
-    provide { std.sys.Host, gymclaw.db.sqlite.Sqlite3, std.Unsafe } {
+    provide { std.sys.Host, gymclaw.db.sqlite.Sqlite3 } {
         let db = gymclaw.db.test_db()?
         insert_short_template(db)?
         let t1 = gymclaw.time.Ts.parse("2026-10-12T10:00:00Z", .None)?

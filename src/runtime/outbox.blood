@@ -41,7 +41,7 @@ pub fn Authority.to_json(a: Authority) -> std.json.Value {
 /// The first template of the owner's confirmed split: what default drafts start from.
 priv fn planning_template(
     db: gymclaw.db.sqlite.Connection,
-) -> Option<str> needs { gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> Option<str> needs { gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let Some(row) = db.query_opt("SELECT split_json FROM onboarding_state WHERE id = 1", [])? else {
         return .None
     }
@@ -63,7 +63,7 @@ priv fn planning_template(
 
 priv fn get_runtime_settings(
     db: gymclaw.db.sqlite.Connection,
-) -> Option<gymclaw.db.models.RuntimeSettings> needs { gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> Option<gymclaw.db.models.RuntimeSettings> needs { gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let Some(r) = db.query_opt(
         "SELECT id, recipient, enabled, crowd_polling_enabled FROM runtime_settings WHERE id = 1",
         [],
@@ -81,7 +81,7 @@ priv fn get_runtime_settings(
 /// What the runtime may do: send (enabled), plan with which template, poll the gym.
 pub fn runtime_authority(
     db: gymclaw.db.sqlite.Connection,
-) -> Authority needs { gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> Authority needs { gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let tpl = planning_template(db)?
     let Some(settings) = get_runtime_settings(db)? else {
         return Authority {
@@ -123,7 +123,7 @@ priv fn delivery_from_row(r: gymclaw.db.sqlite.Row) -> gymclaw.db.models.Notific
 priv fn get_delivery(
     db: gymclaw.db.sqlite.Connection,
     id: str,
-) -> Option<gymclaw.db.models.NotificationDelivery> needs { gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> Option<gymclaw.db.models.NotificationDelivery> needs { gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let Some(r) = db.query_opt(
         "SELECT $DELIVERY_COLS FROM notification_delivery WHERE id = ?1",
         [gymclaw.db.sqlite.val_text(id)],
@@ -186,7 +186,7 @@ priv fn job_from_row(r: gymclaw.db.sqlite.Row) -> gymclaw.db.models.Notification
 priv fn get_job(
     db: gymclaw.db.sqlite.Connection,
     id: str,
-) -> Option<gymclaw.db.models.NotificationJob> needs { gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> Option<gymclaw.db.models.NotificationJob> needs { gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let Some(r) = db.query_opt(
         "SELECT $JOB_COLS FROM notification_job WHERE id = ?1",
         [gymclaw.db.sqlite.val_text(id)],
@@ -199,7 +199,7 @@ priv fn get_job(
 priv fn get_event(
     db: gymclaw.db.sqlite.Connection,
     id: str,
-) -> Option<gymclaw.db.models.AgentEvent> needs { gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> Option<gymclaw.db.models.AgentEvent> needs { gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let Some(r) = db.query_opt(
         "SELECT $EVENT_COLS FROM agent_event WHERE id = ?1",
         [gymclaw.db.sqlite.val_text(id)],
@@ -219,7 +219,7 @@ priv fn get_event(
 priv fn get_planned(
     db: gymclaw.db.sqlite.Connection,
     id: str,
-) -> Option<gymclaw.db.models.PlannedSession> needs { gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> Option<gymclaw.db.models.PlannedSession> needs { gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let Some(r) = db.query_opt(
         "SELECT $PLANNED_COLS FROM planned_session WHERE id = ?1",
         [gymclaw.db.sqlite.val_text(id)],
@@ -247,7 +247,7 @@ priv fn get_planned(
 priv fn get_workout(
     db: gymclaw.db.sqlite.Connection,
     id: str,
-) -> Option<gymclaw.db.models.WorkoutSession> needs { gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> Option<gymclaw.db.models.WorkoutSession> needs { gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let Some(r) = db.query_opt(
         "SELECT $WORKOUT_COLS FROM workout_session WHERE id = ?1",
         [gymclaw.db.sqlite.val_text(id)],
@@ -285,7 +285,7 @@ priv fn stale_reason(
     job: gymclaw.db.models.NotificationJob,
     now: gymclaw.time.Ts,
     delivery: Option<gymclaw.db.models.NotificationDelivery>,
-) -> Option<str> needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> Option<str> needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     if job.status == gymclaw.db.models.JobStatus.Cancelled {
         return .Some("cancelled")
     }
@@ -352,7 +352,7 @@ priv fn event_stale_reason(
     db: gymclaw.db.sqlite.Connection,
     row: gymclaw.db.models.NotificationDelivery,
     now: gymclaw.time.Ts,
-) -> Option<str> needs { gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> Option<str> needs { gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     if now.ns > row.created_at.hours(24).ns {
         return .Some("event_message_expired")
     }
@@ -442,7 +442,7 @@ pub fn prepare_notification(
     job_id: str,
     now: gymclaw.time.Ts,
     recipient: str,
-) -> Option<str> needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> Option<str> needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let Some(job) = get_job(db, job_id)? else {
         fail gymclaw.error.domain("JOB_NOT_FOUND", "Unknown notification job")
     }
@@ -527,7 +527,7 @@ pub fn prepare_job_message(
     job_id: str,
     now: gymclaw.time.Ts,
     recipient: str,
-) -> Option<str> needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> Option<str> needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     prepare_notification(db, job_id, now, recipient)?
 }
 
@@ -538,7 +538,7 @@ pub fn prepare_event_message(
     message: str,
     now: gymclaw.time.Ts,
     recipient: str,
-) -> std.json.Value needs { std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> std.json.Value needs { std.sys.Random, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     if get_event(db, event_id)?.is_none() {
         fail gymclaw.error.domain("EVENT_NOT_FOUND", "Unknown proactive message event")
     }
@@ -561,7 +561,7 @@ pub fn prepare_event_message(
 pub fn pending(
     db: gymclaw.db.sqlite.Connection,
     recipient: str,
-) -> Vec<str> needs { gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> Vec<str> needs { gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let rows = db.query(
         "SELECT id FROM notification_delivery WHERE status = 'PENDING' AND recipient = ?1 ORDER BY created_at, id",
         [gymclaw.db.sqlite.val_text(recipient)],
@@ -579,7 +579,7 @@ priv fn delivery_stale_reason(
     row: gymclaw.db.models.NotificationDelivery,
     job: Option<gymclaw.db.models.NotificationJob>,
     now: gymclaw.time.Ts,
-) -> Option<str> needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> Option<str> needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     match job {
         .Some(j) => stale_reason(db, j, now, .Some(row.clone()))?
         .None => event_stale_reason(db, row, now)?
@@ -629,7 +629,7 @@ pub fn settle_unknown(
     db: gymclaw.db.sqlite.Connection,
     recipient: str,
     now: gymclaw.time.Ts,
-) -> Vec<str> needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> Vec<str> needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let rows = db.query(
         "SELECT $DELIVERY_COLS FROM notification_delivery WHERE status = 'UNKNOWN' AND recipient = ?1 ORDER BY created_at, id",
         [gymclaw.db.sqlite.val_text(recipient)],
@@ -678,7 +678,7 @@ priv fn no_show_buttons(
     db: gymclaw.db.sqlite.Connection,
     session_id: str,
     now: gymclaw.time.Ts,
-) -> Vec<Vec<gymclaw.domain.view.Button>> needs { std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> Vec<Vec<gymclaw.domain.view.Button>> needs { std.sys.Random, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let name: str = match get_planned(db, session_id)? {
         .Some(s) => {
             match s.workout_plan_json.get_view("template") {
@@ -715,7 +715,7 @@ priv fn claim(
     db: gymclaw.db.sqlite.Connection,
     delivery_id: str,
     now: gymclaw.time.Ts,
-) -> Claim needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> Claim needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let Some(row) = get_delivery(db, delivery_id)? else {
         fail gymclaw.error.domain("DELIVERY_NOT_FOUND", "Unknown notification delivery")
     }
@@ -819,7 +819,7 @@ priv fn retire(
     filter: str,
     arg: gymclaw.db.sqlite.SqlVal,
     flag: str,
-) -> Vec<i64> needs { gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> Vec<i64> needs { gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let rows = db.query(
         "SELECT id, telegram_message_id FROM chat_message WHERE telegram_message_id IS NOT NULL AND $filter",
         [arg.clone()],
@@ -846,7 +846,7 @@ pub fn deliver(
     db_path: str,
     delivery_id: str,
     now: gymclaw.time.Ts,
-) -> std.json.Value needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, gymclaw.telegram.Telegram, std.Unsafe } fails { gymclaw.error.Error } {
+) -> std.json.Value needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, gymclaw.telegram.Telegram } fails { gymclaw.error.Error } {
     let claimed = {
         let conn = gymclaw.db.open(db_path)?
         defer conn.close()
@@ -1024,7 +1024,7 @@ pub fn settle_session_messages(
     db_path: str,
     chat: i64,
     now: gymclaw.time.Ts,
-) needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, gymclaw.telegram.Telegram, std.Unsafe } fails { gymclaw.error.Error } {
+) needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, gymclaw.telegram.Telegram } fails { gymclaw.error.Error } {
     let done = {
         let conn = gymclaw.db.open(db_path)?
         defer conn.close()
@@ -1079,7 +1079,7 @@ pub fn drain_outbox(
     db_path: str,
     recipient: str,
     now: gymclaw.time.Ts,
-) -> DrainResult needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, gymclaw.telegram.Telegram, std.Unsafe } fails { gymclaw.error.Error } {
+) -> DrainResult needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, gymclaw.telegram.Telegram } fails { gymclaw.error.Error } {
     let ids: Vec<str> = {
         let conn = gymclaw.db.open(db_path)?
         defer conn.close()
@@ -1137,7 +1137,7 @@ pub fn resolve_delivery(
     delivery_id: str,
     sent: bool,
     now: gymclaw.time.Ts,
-) -> std.json.Value needs { std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> std.json.Value needs { std.sys.Random, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let Some(row) = get_delivery(db, delivery_id)? else {
         fail gymclaw.error.domain("DELIVERY_NOT_FOUND", "Unknown notification delivery")
     }
@@ -1266,7 +1266,7 @@ priv fn test_now() -> gymclaw.time.Ts fails { gymclaw.error.Error } {
     gymclaw.time.Ts.parse("2026-10-12T10:00:00Z", .None)?
 }
 
-priv fn open_temp_db(dir: std.r#test.TempDir) -> (str, gymclaw.db.sqlite.Connection) needs { std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+priv fn open_temp_db(dir: std.r#test.TempDir) -> (str, gymclaw.db.sqlite.Connection) needs { std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let path = std.path.join(dir.path(), "test.db")
     let conn = gymclaw.db.open(path)?
     gymclaw.db.migrate(conn)?
@@ -1276,7 +1276,7 @@ priv fn open_temp_db(dir: std.r#test.TempDir) -> (str, gymclaw.db.sqlite.Connect
 priv fn queue_briefing(
     db: gymclaw.db.sqlite.Connection,
     at: gymclaw.time.Ts,
-) -> (str, str) needs { std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> (str, str) needs { std.sys.Random, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let ev = gymclaw.domain.core.emit(db, "test.message", at, gymclaw.json_util.empty_obj())?
     let data = prepare_event_message(db, ev.id, "Moved Push to 14:30.", at, "42")?
     let id = gymclaw.json_util.get_str(data, "id") ?? ""
@@ -1284,7 +1284,7 @@ priv fn queue_briefing(
 }
 
 test "exactly once delivery, crash safety, and staleness" {
-    provide { std.sys.Host, gymclaw.db.sqlite.Sqlite3, std.Unsafe } {
+    provide { std.sys.Host, gymclaw.db.sqlite.Sqlite3 } {
         let dir = std.r#test.TempDir.with_prefix("gymclaw-outbox-")?
         defer { try { std.r#test.TempDir.close(move dir)? } catch { _ => {} } }
         let (path, db) = open_temp_db(dir)?
@@ -1325,7 +1325,7 @@ test "exactly once delivery, crash safety, and staleness" {
 }
 
 test "unknown delivery never resends until resolved or expired" {
-    provide { std.sys.Host, gymclaw.db.sqlite.Sqlite3, std.Unsafe } {
+    provide { std.sys.Host, gymclaw.db.sqlite.Sqlite3 } {
         let dir = std.r#test.TempDir.with_prefix("gymclaw-outbox-unk-")?
         defer { try { std.r#test.TempDir.close(move dir)? } catch { _ => {} } }
         let (path, db) = open_temp_db(dir)?
@@ -1395,7 +1395,7 @@ test "unknown delivery never resends until resolved or expired" {
 }
 
 test "runtime authority enforces pause, resume, and owner match" {
-    provide { std.sys.Host, gymclaw.db.sqlite.Sqlite3, std.Unsafe } {
+    provide { std.sys.Host, gymclaw.db.sqlite.Sqlite3 } {
         let dir = std.r#test.TempDir.with_prefix("gymclaw-outbox-auth-")?
         defer { try { std.r#test.TempDir.close(move dir)? } catch { _ => {} } }
         let (path, db) = open_temp_db(dir)?
@@ -1440,7 +1440,7 @@ test "runtime authority enforces pause, resume, and owner match" {
 }
 
 test "failed send HTTP classification and retry backoff" {
-    provide { std.sys.Host, gymclaw.db.sqlite.Sqlite3, std.Unsafe } {
+    provide { std.sys.Host, gymclaw.db.sqlite.Sqlite3 } {
         let dir = std.r#test.TempDir.with_prefix("gymclaw-outbox-http-")?
         defer { try { std.r#test.TempDir.close(move dir)? } catch { _ => {} } }
         let (path, db) = open_temp_db(dir)?
@@ -1541,7 +1541,7 @@ test "failed send HTTP classification and retry backoff" {
 }
 
 test "drain_outbox sends pending deliveries when enabled and skips when paused" {
-    provide { std.sys.Host, gymclaw.db.sqlite.Sqlite3, std.Unsafe } {
+    provide { std.sys.Host, gymclaw.db.sqlite.Sqlite3 } {
         let dir = std.r#test.TempDir.with_prefix("gymclaw-outbox-drain-")?
         defer { try { std.r#test.TempDir.close(move dir)? } catch { _ => {} } }
         let (path, db) = open_temp_db(dir)?

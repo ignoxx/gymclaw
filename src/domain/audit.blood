@@ -52,7 +52,7 @@ priv fn load_workout(
     db: gymclaw.db.sqlite.Connection,
     workout_id: str,
     now: Option<gymclaw.time.Ts>,
-) -> gymclaw.db.models.WorkoutSession needs { gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> gymclaw.db.models.WorkoutSession needs { gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let Some(row) = db.query_opt(
         "SELECT id, planned_session_id, template_id, template_snapshot, last_action_at, started_at, started_by_button, completed_at, status, initial_eta, final_eta, actual_duration_seconds, crowd_feedback, waited_for_equipment_count FROM workout_session WHERE id = ?1",
         [gymclaw.db.sqlite.val_text(workout_id)],
@@ -132,7 +132,7 @@ priv fn ex_from_row(row: gymclaw.db.sqlite.Row) -> gymclaw.db.models.WorkoutExer
 priv fn get_exercise(
     db: gymclaw.db.sqlite.Connection,
     id: str,
-) -> Option<gymclaw.db.models.WorkoutExercise> needs { gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> Option<gymclaw.db.models.WorkoutExercise> needs { gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let Some(row) = db.query_opt(
         "SELECT id, workout_session_id, exercise_id, position, status, planned_working_sets, rep_min, rep_max, target_weight, rest_seconds, substituted_from_exercise_id, deferred_reason, config_json FROM workout_exercise WHERE id = ?1",
         [gymclaw.db.sqlite.val_text(id)],
@@ -145,7 +145,7 @@ priv fn get_exercise(
 priv fn exercises(
     db: gymclaw.db.sqlite.Connection,
     workout_id: str,
-) -> Vec<gymclaw.db.models.WorkoutExercise> needs { gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> Vec<gymclaw.db.models.WorkoutExercise> needs { gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let rows = db.query(
         "SELECT id, workout_session_id, exercise_id, position, status, planned_working_sets, rep_min, rep_max, target_weight, rest_seconds, substituted_from_exercise_id, deferred_reason, config_json FROM workout_exercise WHERE workout_session_id = ?1 ORDER BY position, id",
         [gymclaw.db.sqlite.val_text(workout_id)],
@@ -191,7 +191,7 @@ priv fn set_from_row(row: gymclaw.db.sqlite.Row) -> gymclaw.db.models.SetLog fai
 priv fn get_set(
     db: gymclaw.db.sqlite.Connection,
     set_id: str,
-) -> Option<gymclaw.db.models.SetLog> needs { gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> Option<gymclaw.db.models.SetLog> needs { gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let Some(row) = db.query_opt(
         "SELECT id, workout_exercise_id, set_number, set_type, weight, reps, logged_at, rest_due_at, seconds, meters FROM set_log WHERE id = ?1",
         [gymclaw.db.sqlite.val_text(set_id)],
@@ -205,7 +205,7 @@ priv fn logs(
     db: gymclaw.db.sqlite.Connection,
     exercise_row_id: str,
     kind: Option<gymclaw.db.models.SetType>,
-) -> Vec<gymclaw.db.models.SetLog> needs { gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> Vec<gymclaw.db.models.SetLog> needs { gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let rows = match kind {
         .Some(k) => db.query(
             "SELECT id, workout_exercise_id, set_number, set_type, weight, reps, logged_at, rest_due_at, seconds, meters FROM set_log WHERE workout_exercise_id = ?1 AND set_type = ?2 ORDER BY logged_at, set_number",
@@ -226,7 +226,7 @@ priv fn logs(
 priv fn working_count(
     db: gymclaw.db.sqlite.Connection,
     exercise_row_id: str,
-) -> i64 needs { gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> i64 needs { gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     db.query_i64(
         "SELECT count(*) FROM set_log WHERE workout_exercise_id = ?1 AND set_type = 'WORKING'",
         [gymclaw.db.sqlite.val_text(exercise_row_id)],
@@ -236,7 +236,7 @@ priv fn working_count(
 priv fn logged_sets(
     db: gymclaw.db.sqlite.Connection,
     workout_id: str,
-) -> i64 needs { gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> i64 needs { gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     db.query_i64(
         "SELECT count(*) FROM set_log s JOIN workout_exercise e ON e.id = s.workout_exercise_id WHERE e.workout_session_id = ?1",
         [gymclaw.db.sqlite.val_text(workout_id)],
@@ -342,7 +342,7 @@ priv fn set_measure(
 priv fn warmup_pending(
     db: gymclaw.db.sqlite.Connection,
     e: gymclaw.db.models.WorkoutExercise,
-) -> bool needs { gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> bool needs { gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let req = gymclaw.json_util.get_bool(e.config_json, "warmup_required") ?? false
     if !req || e.target_weight <= 0.0 { return false }
     logs(db, e.id, .Some(gymclaw.db.models.SetType.Warmup))?.is_empty()
@@ -381,7 +381,7 @@ priv fn compatible(
 priv fn settle(
     db: gymclaw.db.sqlite.Connection,
     workout_id: str,
-) -> bool needs { gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> bool needs { gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let workout = load_workout(db, workout_id, .None)?
     if workout.status == gymclaw.db.models.WorkoutStatus.PlanUpdated {
         return false
@@ -483,7 +483,7 @@ priv fn mutate(
     intent: std.json.Value,
     now: gymclaw.time.Ts,
     action: () -> std.json.Value from { action } fails E,
-) -> std.json.Value needs { std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error, E } {
+) -> std.json.Value needs { std.sys.Random, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error, E } {
     if request_id.is_empty() || request_id.len() > 200 {
         fail gymclaw.error.domain("REQUEST_ID_REQUIRED", "Mutation requires request ID (1\u{2013}200 characters)")
     }
@@ -533,7 +533,7 @@ priv fn mutate(
 priv fn previous_outing_was_large_drop(
     db: gymclaw.db.sqlite.Connection,
     exercise: gymclaw.db.models.WorkoutExercise,
-) -> bool needs { gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> bool needs { gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let Some(row) = db.query_opt(
         "SELECT we.id FROM workout_exercise we JOIN workout_session ws ON ws.id = we.workout_session_id WHERE we.exercise_id = ?1 AND we.workout_session_id != ?2 AND ws.status = 'PLAN_UPDATED' AND ws.started_at <= COALESCE((SELECT started_at FROM workout_session WHERE id = ?2), ws.started_at) AND EXISTS (SELECT 1 FROM set_log sl WHERE sl.workout_exercise_id = we.id AND sl.set_type = 'WORKING') ORDER BY ws.started_at DESC LIMIT 1",
         [
@@ -557,7 +557,7 @@ priv fn previous_outing_was_large_drop(
 priv fn decide(
     db: gymclaw.db.sqlite.Connection,
     exercise: gymclaw.db.models.WorkoutExercise,
-) -> (gymclaw.domain.progression.ProgressionDecision, Vec<gymclaw.db.models.SetLog>) needs { std.sys.Env, std.sys.Fs, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> (gymclaw.domain.progression.ProgressionDecision, Vec<gymclaw.db.models.SetLog>) needs { std.sys.Env, std.sys.Fs, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let working = logs(db, exercise.id, .Some(gymclaw.db.models.SetType.Working))?
     let set_kind = ex_kind(exercise)
     let prog_sets: Vec<gymclaw.domain.progression.PerformanceSet> = []
@@ -640,7 +640,7 @@ priv fn refresh_progression(
     db: gymclaw.db.sqlite.Connection,
     exercise: gymclaw.db.models.WorkoutExercise,
     now: gymclaw.time.Ts,
-) -> Option<f64> needs { std.sys.Env, std.sys.Fs, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> Option<f64> needs { std.sys.Env, std.sys.Fs, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let existing = db.query_opt(
         "SELECT source_workout_id FROM exercise_progression WHERE exercise_id = ?1",
         [gymclaw.db.sqlite.val_text(exercise.exercise_id)],
@@ -687,7 +687,7 @@ priv fn renumber(
     db: gymclaw.db.sqlite.Connection,
     exercise_row_id: str,
     set_type: gymclaw.db.models.SetType,
-) needs { gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) needs { gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let sets = logs(db, exercise_row_id, .Some(set_type))?
     let max_num: i64 = 0
     for i in 0..sets.len() {
@@ -714,7 +714,7 @@ pub fn find_exercise(
     db: gymclaw.db.sqlite.Connection,
     workout_id: str,
     which: str,
-) -> gymclaw.db.models.WorkoutExercise needs { gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> gymclaw.db.models.WorkoutExercise needs { gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let all = exercises(db, workout_id)?
     let rows: Vec<gymclaw.db.models.WorkoutExercise> = []
     for i in 0..all.len() {
@@ -750,7 +750,7 @@ pub fn edit_set(
     change: SetChange,
     now: gymclaw.time.Ts,
     request_id: str,
-) -> std.json.Value needs { std.sys.Env, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> std.json.Value needs { std.sys.Env, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let intent = gymclaw.json_util.obj_val([
         ("set_id", gymclaw.json_util.str_val(set_id)),
         ("change", change.to_json()),
@@ -902,7 +902,7 @@ pub fn add_set(
     set_type: gymclaw.db.models.SetType,
     now: gymclaw.time.Ts,
     request_id: str,
-) -> std.json.Value needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> std.json.Value needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let intent = gymclaw.json_util.obj_val([
         ("workout_id", gymclaw.json_util.str_val(workout_id)),
         ("which", gymclaw.json_util.str_val(which)),
@@ -1038,7 +1038,7 @@ priv fn eta_error_json(done: Option<gymclaw.time.Ts>, eta: Option<gymclaw.time.T
 priv fn audited(
     db: gymclaw.db.sqlite.Connection,
     workout_id: str,
-) -> (std.json.Value, Vec<(gymclaw.db.models.WorkoutExercise, gymclaw.domain.progression.ProgressionDecision)>) needs { std.sys.Env, std.sys.Fs, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> (std.json.Value, Vec<(gymclaw.db.models.WorkoutExercise, gymclaw.domain.progression.ProgressionDecision)>) needs { std.sys.Env, std.sys.Fs, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let workout = load_workout(db, workout_id, .None)?
     let rows = exercises(db, workout_id)?
     let performance: Vec<std.json.Value> = []
@@ -1097,7 +1097,7 @@ priv fn audited(
 pub fn report(
     db: gymclaw.db.sqlite.Connection,
     workout_id: str,
-) -> std.json.Value needs { std.sys.Env, std.sys.Fs, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> std.json.Value needs { std.sys.Env, std.sys.Fs, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     if load_workout(db, workout_id, .None)?.status != gymclaw.db.models.WorkoutStatus.PlanUpdated {
         fail gymclaw.error.domain("AUDIT_NOT_READY", "Finish workout before requesting audit")
     }
@@ -1111,7 +1111,7 @@ pub fn finish(
     workout_id: str,
     now: gymclaw.time.Ts,
     request_id: str,
-) -> std.json.Value needs { std.sys.Env, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> std.json.Value needs { std.sys.Env, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     if logged_sets(db, workout_id)? == 0 {
         fail gymclaw.error.domain(
             "NOTHING_LOGGED",
@@ -1191,7 +1191,7 @@ pub fn finish(
 }
 
 test "finish computes audit, progression, and supports edit_set and add_set" {
-    provide { std.sys.Host, gymclaw.db.sqlite.Sqlite3, std.Unsafe } {
+    provide { std.sys.Host, gymclaw.db.sqlite.Sqlite3 } {
         let db = gymclaw.db.test_db()?
         defer db.close()
         let t0 = gymclaw.time.Ts.parse("2026-10-12T10:00:00+00:00", .None)?

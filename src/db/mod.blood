@@ -103,7 +103,7 @@ pub fn snapshot(conn: gymclaw.db.sqlite.Connection, dest: str) needs { std.sys.F
 
 /// Create or upgrade the database schema to `expected_version()`.
 /// Disables foreign keys during migration (for table rebuilds) and verifies no new FK violations.
-pub fn migrate(conn: gymclaw.db.sqlite.Connection) needs { std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+pub fn migrate(conn: gymclaw.db.sqlite.Connection) needs { std.sys.Random, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let enforced = conn.query_i64("PRAGMA foreign_keys;", [])? != 0
     conn.execute_batch("PRAGMA foreign_keys=OFF;")?
     defer {
@@ -156,14 +156,14 @@ pub fn migrate(conn: gymclaw.db.sqlite.Connection) needs { std.sys.Random, gymcl
 }
 
 /// Open a migrated in-memory database (test helper).
-pub fn test_db() -> gymclaw.db.sqlite.Connection needs { std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+pub fn test_db() -> gymclaw.db.sqlite.Connection needs { std.sys.Random, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let conn = open_memory()?
     migrate(conn)?
     conn
 }
 
 test "migrate fresh database and replay baseline migrations" {
-    provide { std.sys.Host, gymclaw.db.sqlite.Sqlite3, std.Unsafe } {
+    provide { std.sys.Host, gymclaw.db.sqlite.Sqlite3 } {
         // Fresh DB from SCHEMA
         let fresh = test_db()?
         defer fresh.close()
@@ -183,5 +183,19 @@ test "migrate fresh database and replay baseline migrations" {
         let id = new_id()
         assert id.len() == 36
         assert id.byte(8) == '-' && id.byte(14) == '4'
+    }
+}
+
+test "sqlite is shareable-safe inside structured concurrency fork workers" {
+    provide { std.sys.Host, std.tasks.PoolTasks, gymclaw.db.sqlite.Sqlite3 } {
+        let count = scope {
+            let h = fork {
+                let conn = test_db()?
+                defer conn.close()
+                conn.query_i64("PRAGMA user_version;", [])?
+            }
+            h.join()?
+        }
+        assert count == expected_version()
     }
 }

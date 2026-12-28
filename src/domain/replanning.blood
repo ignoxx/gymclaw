@@ -64,7 +64,7 @@ pub fn place(
 priv fn active_sessions(
     db: gymclaw.db.sqlite.Connection,
     except: Option<str>,
-) -> Vec<gymclaw.db.models.PlannedSession> needs { gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> Vec<gymclaw.db.models.PlannedSession> needs { gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let rows = db.query(
         "SELECT ${gymclaw.domain.calendar.PLANNED_SESSION_COLS} FROM planned_session WHERE status IN ('TENTATIVE', 'COMMITTED', 'STARTED', 'COMPLETED') AND id IS NOT ?1 ORDER BY rowid",
         [gymclaw.db.sqlite.val_opt_text(except)],
@@ -80,7 +80,7 @@ priv fn active_sessions(
 pub fn commit_upcoming(
     db: gymclaw.db.sqlite.Connection,
     now: gymclaw.time.Ts,
-) needs { std.sys.Env, std.sys.Clock, std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) needs { std.sys.Env, std.sys.Clock, std.sys.Random, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let rows = db.query(
         "SELECT ${gymclaw.domain.calendar.PLANNED_SESSION_COLS} FROM planned_session WHERE status IN ('TENTATIVE', 'COMMITTED') ORDER BY rowid",
         [],
@@ -125,7 +125,7 @@ priv fn str_lists_equal(a: [str], b: [str]) -> bool {
 
 priv fn known_warnings(
     db: gymclaw.db.sqlite.Connection,
-) -> Set<str> needs { gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> Set<str> needs { gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let weeks: Map<str, Vec<str>> = Map.new()
     let rows = db.query(
         "SELECT payload_json FROM agent_event WHERE type = 'planning.warnings' ORDER BY created_at, rowid",
@@ -158,7 +158,7 @@ priv fn new_warnings(
     current: [str],
     known: Set<str>,
     now: gymclaw.time.Ts,
-) -> Vec<str> needs { std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> Vec<str> needs { std.sys.Random, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let wk = std.time.format_date(week)
     let before_row = db.query_opt(
         "SELECT payload_json FROM agent_event WHERE type = 'planning.warnings' AND payload_json ->> 'week' = ?1 ORDER BY created_at DESC, rowid DESC LIMIT 1",
@@ -234,7 +234,7 @@ priv fn rule_breaks(
     session_id: str,
     slot: gymclaw.domain.planning.Candidate,
     profile: gymclaw.domain.profile.Profile,
-) -> Vec<str> needs { std.sys.Fs, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> Vec<str> needs { std.sys.Fs, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let tz = profile.tz()
     let start = gymclaw.time.local_datetime(slot.start, tz)
     let end = gymclaw.time.local_datetime(slot.end, tz)
@@ -278,7 +278,7 @@ pub fn inspect_weeks(
     db: gymclaw.db.sqlite.Connection,
     weeks: [std.time.Date],
     now: gymclaw.time.Ts,
-) -> Vec<str> needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> Vec<str> needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     inspect_inner(db, weeks, now, true)?
 }
 
@@ -287,7 +287,7 @@ priv fn inspect_inner(
     weeks: [std.time.Date],
     now: gymclaw.time.Ts,
     wake: bool,
-) -> Vec<str> needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> Vec<str> needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let profile = gymclaw.domain.profile.get_profile(db)?
     let tz = profile.tz()
     let raw_rows = db.query(
@@ -436,7 +436,7 @@ pub fn edit_session(
     patch: SessionPatch,
     now: gymclaw.time.Ts,
     request_id: str,
-) -> std.json.Value needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> std.json.Value needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let intent = gymclaw.json_util.obj_val([
         ("session_id", gymclaw.json_util.opt_str_val(id)),
         ("patch", patch.to_json()),
@@ -621,7 +621,7 @@ priv fn test_week() -> std.time.Date {
 }
 
 test "past end unstarted session can be skipped or cancelled" {
-    provide { std.sys.Host, gymclaw.db.sqlite.Sqlite3, std.Unsafe } {
+    provide { std.sys.Host, gymclaw.db.sqlite.Sqlite3 } {
         let db = gymclaw.db.test_db()?
         defer db.close()
         let raw = """
@@ -646,7 +646,7 @@ test "past end unstarted session can be skipped or cancelled" {
 }
 
 test "owner move leaves other sessions alone and warns once" {
-    provide { std.sys.Host, gymclaw.db.sqlite.Sqlite3, std.Unsafe } {
+    provide { std.sys.Host, gymclaw.db.sqlite.Sqlite3 } {
         let db = gymclaw.db.test_db()?
         defer db.close()
         let tz = gymclaw.domain.profile.get_profile(db)?.tz()

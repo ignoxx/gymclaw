@@ -486,7 +486,7 @@ priv fn ext_from_row(row: gymclaw.db.sqlite.Row) -> Extension fails { gymclaw.er
 priv fn get_ext(
     db: gymclaw.db.sqlite.Connection,
     id: i64,
-) -> Extension needs { gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> Extension needs { gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let Some(row) = db.query_opt(
         "SELECT id, kind, name, spec_json, enabled, version, created_at, updated_at FROM extension WHERE id = ?1",
         [gymclaw.db.sqlite.val_int(id)],
@@ -498,7 +498,7 @@ priv fn get_ext(
 
 pub fn enabled(
     db: gymclaw.db.sqlite.Connection,
-) -> Vec<Extension> needs { gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> Vec<Extension> needs { gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let rows = db.query(
         "SELECT id, kind, name, spec_json, enabled, version, created_at, updated_at FROM extension WHERE enabled != 0 AND kind = 'trigger' ORDER BY name",
         [],
@@ -512,7 +512,7 @@ pub fn enabled(
 
 priv fn check_room(
     db: gymclaw.db.sqlite.Connection,
-) needs { gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) needs { gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     if enabled(db)?.len() >= LIMIT {
         fail gymclaw.error.domain(
             "EXTENSION_LIMIT",
@@ -562,7 +562,7 @@ pub fn save(
     spec: Spec,
     author: Author,
     now: gymclaw.time.Ts,
-) -> Extension needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> Extension needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let name = raw_name.trim()
     let nlen = char_count(name)
     if nlen == 0 || nlen > 40 {
@@ -654,7 +654,7 @@ pub fn set_enabled(
     on: bool,
     author: Author,
     now: gymclaw.time.Ts,
-) -> Extension needs { gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> Extension needs { gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let ext = get_ext(db, id)?
     if ext.enabled == on {
         return ext
@@ -673,7 +673,7 @@ pub fn restore(
     version: i64,
     author: Author,
     now: gymclaw.time.Ts,
-) -> Extension needs { gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> Extension needs { gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let ext = get_ext(db, id)?
     let Some(vrow) = db.query_opt(
         "SELECT spec_json FROM extension_version WHERE extension_id = ?1 AND version = ?2",
@@ -693,7 +693,7 @@ pub fn restore(
 /// Prompt section listing active triggers (ids for `extension` action `edit`).
 pub fn prompt(
     db: gymclaw.db.sqlite.Connection,
-) -> Option<str> needs { gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> Option<str> needs { gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let all = enabled(db)?
     if all.is_empty() {
         return .None
@@ -710,7 +710,7 @@ priv fn has_workout_today(
     db: gymclaw.db.sqlite.Connection,
     now: gymclaw.time.Ts,
     tz: time.TimeZone,
-) -> bool needs { gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> bool needs { gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let today = gymclaw.time.local_datetime(now, tz).date
     let Some(start) = gymclaw.time.resolve_local(today.year, today.month, today.day, 0u8, 0u8, 0u8, 0, tz) else {
         return false
@@ -734,7 +734,7 @@ priv fn has_workout_today(
 priv fn workout_is_live(
     db: gymclaw.db.sqlite.Connection,
     now: gymclaw.time.Ts,
-) -> bool needs { gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> bool needs { gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let Some(row) = db.query_opt(
         "SELECT status, last_action_at FROM workout_session WHERE status != 'PLAN_UPDATED' ORDER BY started_at DESC LIMIT 1",
         [],
@@ -756,7 +756,7 @@ pub fn fire_due_with_outbox(
     db: gymclaw.db.sqlite.Connection,
     recipient: Option<str>,
     now: gymclaw.time.Ts,
-) -> u64 needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> u64 needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let tz = gymclaw.domain.profile.get_profile(db)?.tz()
     let local = gymclaw.time.local_datetime(now, tz)
     let Some(midnight) = gymclaw.time.resolve_local(
@@ -1018,7 +1018,7 @@ pub fn log_turn_gap(
 /// `/extensions`: active and paused triggers, one line each.
 pub fn overview(
     db: gymclaw.db.sqlite.Connection,
-) -> str needs { gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> str needs { gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let rows = db.query(
         "SELECT id, kind, name, spec_json, enabled, version, created_at, updated_at FROM extension WHERE kind = 'trigger' ORDER BY name",
         [],
@@ -1047,7 +1047,7 @@ pub fn owner_switch(
     db: gymclaw.db.sqlite.Connection,
     args: str,
     now: gymclaw.time.Ts,
-) -> str needs { gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> str needs { gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let parts = args.trim().split(" ")
     let words: Vec<str> = []
     for i in 0..parts.len() {
@@ -1075,7 +1075,7 @@ pub fn owner_switch(
 }
 
 test "direct reminder delivers zero-LLM, skips workout days, and survives long workout" {
-    provide { std.sys.Host, gymclaw.db.sqlite.Sqlite3, std.Unsafe } {
+    provide { std.sys.Host, gymclaw.db.sqlite.Sqlite3 } {
         let db = gymclaw.db.test_db()?
         defer db.close()
         let t0 = gymclaw.time.Ts.parse("2026-12-10T08:00:00+01:00", .None)?
@@ -1127,7 +1127,7 @@ test "direct reminder delivers zero-LLM, skips workout days, and survives long w
 }
 
 test "once trigger auto-disables and version rollback restores prior spec" {
-    provide { std.sys.Host, gymclaw.db.sqlite.Sqlite3, std.Unsafe } {
+    provide { std.sys.Host, gymclaw.db.sqlite.Sqlite3 } {
         let db = gymclaw.db.test_db()?
         defer db.close()
         let t0 = gymclaw.time.Ts.parse("2026-12-10T08:00:00+01:00", .None)?
@@ -1159,7 +1159,7 @@ test "once trigger auto-disables and version rollback restores prior spec" {
 }
 
 test "legacy tagged spec_json deserializes and round-trips" {
-    provide { std.sys.Host, gymclaw.db.sqlite.Sqlite3, std.Unsafe } {
+    provide { std.sys.Host, gymclaw.db.sqlite.Sqlite3 } {
         let db = gymclaw.db.test_db()?
         defer db.close()
         let legacy = "{\"kind\":\"trigger\",\"when\":{\"on\":\"daily\",\"at\":\"14:00\"},\"instruction\":\"\",\"message\":\"Take creatine\",\"skip_on_workout_day\":true}"

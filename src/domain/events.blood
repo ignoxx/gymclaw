@@ -117,7 +117,7 @@ pub fn check_idempotent(
     operation: str,
     request_id: str,
     intent: std.json.Value,
-) -> Option<std.json.Value> needs { gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> Option<std.json.Value> needs { gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     if request_id.is_empty() || request_id.len() > 200 {
         fail gymclaw.error.domain("REQUEST_ID_REQUIRED", "Mutation requires request ID (1–200 characters)")
     }
@@ -214,7 +214,7 @@ priv fn held_mid_workout(kind: str, payload: std.json.Value) -> bool {
 pub fn is_workout_live(
     db: gymclaw.db.sqlite.Connection,
     now: gymclaw.time.Ts,
-) -> bool needs { gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> bool needs { gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let row = db.query_opt(
         "SELECT status, last_action_at FROM workout_session WHERE status != 'PLAN_UPDATED' ORDER BY started_at DESC LIMIT 1",
         [],
@@ -238,7 +238,7 @@ pub fn is_workout_live(
 priv fn is_overnight(
     db: gymclaw.db.sqlite.Connection,
     now: gymclaw.time.Ts,
-) -> bool needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> bool needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let prof = gymclaw.domain.profile.get_profile(db)?
     let start_mins = prof.earliest_workout_start.hour.to_i64() * 60 + prof.earliest_workout_start.minute.to_i64()
     let morning_mins = std.num.clamp(start_mins, 7 * 60, 9 * 60)
@@ -254,7 +254,7 @@ pub fn request(
     kind: str,
     payload: std.json.Value,
     now: gymclaw.time.Ts,
-) needs { std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) needs { std.sys.Random, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let key = "agent:$kind:${sha256_hex(payload.encode())}"
     let existing = db.query_opt(
         "SELECT id FROM agent_event WHERE correlation_id = ?1 LIMIT 1",
@@ -278,7 +278,7 @@ priv fn listed(e: gymclaw.db.models.AgentEvent) -> std.json.Value {
 pub fn pending(
     db: gymclaw.db.sqlite.Connection,
     include_all: bool,
-) -> Vec<std.json.Value> needs { gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> Vec<std.json.Value> needs { gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let sql = if include_all {
         "SELECT $EVENT_COLS FROM agent_event WHERE handled_at IS NULL ORDER BY created_at, id"
     } else {
@@ -296,7 +296,7 @@ pub fn ack(
     db: gymclaw.db.sqlite.Connection,
     event_id: str,
     now: gymclaw.time.Ts,
-) -> std.json.Value needs { gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> std.json.Value needs { gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let row = db.query_opt(
         "SELECT $EVENT_COLS FROM agent_event WHERE id = ?1",
         [gymclaw.db.sqlite.val_text(event_id)],
@@ -342,7 +342,7 @@ pub fn outage_open(
     db: gymclaw.db.sqlite.Connection,
     lost: str,
     restored: str,
-) -> bool needs { gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> bool needs { gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let row = db.query_opt(
         "SELECT type FROM agent_event WHERE type IN (?1, ?2) ORDER BY created_at DESC, id DESC LIMIT 1",
         [gymclaw.db.sqlite.val_text(lost), gymclaw.db.sqlite.val_text(restored)],
@@ -356,7 +356,7 @@ pub fn outage_open(
 /// Unhandled wake events, oldest first. The weekly review wakes at once; the Sunday recap waits for it.
 pub fn wake_pending(
     db: gymclaw.db.sqlite.Connection,
-) -> Vec<std.json.Value> needs { gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> Vec<std.json.Value> needs { gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let rows = db.query(
         "SELECT $EVENT_COLS FROM agent_event WHERE handled_at IS NULL AND type IN ${wake_types_sql()} ORDER BY created_at, id LIMIT 20",
         [],
@@ -389,7 +389,7 @@ priv fn listed_is_held(e: std.json.Value, live: bool, overnight: bool) -> bool {
 pub fn open_issues(
     db: gymclaw.db.sqlite.Connection,
     now: gymclaw.time.Ts,
-) -> Vec<gymclaw.db.models.AgentEvent> needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> Vec<gymclaw.db.models.AgentEvent> needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let live = is_workout_live(db, now)?
     let overnight = is_overnight(db, now)?
     let rows = db.query(
@@ -413,7 +413,7 @@ pub fn open_issues(
 /// Position in the event log; pass it to `raised_since` after a tool call.
 pub fn mark(
     db: gymclaw.db.sqlite.Connection,
-) -> i64 needs { gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> i64 needs { gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     db.query_i64("SELECT coalesce(max(rowid), 0) FROM agent_event", [])?
 }
 
@@ -421,7 +421,7 @@ pub fn mark(
 pub fn raised_since(
     db: gymclaw.db.sqlite.Connection,
     m: i64,
-) -> Vec<gymclaw.db.models.AgentEvent> needs { gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> Vec<gymclaw.db.models.AgentEvent> needs { gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let rows = db.query(
         "SELECT $EVENT_COLS FROM agent_event WHERE rowid > ?1 AND handled_at IS NULL AND type IN ${wake_types_sql()} ORDER BY rowid",
         [gymclaw.db.sqlite.val_int(m)],
@@ -455,7 +455,7 @@ priv fn batch_has_held(batch: gymclaw.db.models.AgentEvent, live: bool, overnigh
 pub fn has_runnable_wake(
     db: gymclaw.db.sqlite.Connection,
     now: gymclaw.time.Ts,
-) -> bool needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> bool needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let live = is_workout_live(db, now)?
     let overnight = is_overnight(db, now)?
     let row = db.query_opt(
@@ -486,7 +486,7 @@ pub fn has_runnable_wake(
 pub fn wake_batch(
     db: gymclaw.db.sqlite.Connection,
     now: gymclaw.time.Ts,
-) -> Option<gymclaw.db.models.AgentEvent> needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> Option<gymclaw.db.models.AgentEvent> needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let live = is_workout_live(db, now)?
     let overnight = is_overnight(db, now)?
     let row = db.query_opt(
@@ -537,7 +537,7 @@ pub fn wake_batch(
 }
 
 test "a live workout holds planning wakes" {
-    provide { std.sys.Host, gymclaw.db.sqlite.Sqlite3, std.Unsafe } {
+    provide { std.sys.Host, gymclaw.db.sqlite.Sqlite3 } {
         let db = gymclaw.db.test_db()?
         defer db.close()
         let now = gymclaw.time.Ts.parse("2026-11-17T12:00:00Z", .None)?
@@ -617,7 +617,7 @@ test "a live workout holds planning wakes" {
 }
 
 test "workout_missed waits until morning" {
-    provide { std.sys.Host, gymclaw.db.sqlite.Sqlite3, std.Unsafe } {
+    provide { std.sys.Host, gymclaw.db.sqlite.Sqlite3 } {
         let db = gymclaw.db.test_db()?
         defer db.close()
         // Default profile: Europe/Berlin (UTC+1 in Nov), earliest_workout_start 07:00 -> morning 07:00.
@@ -659,7 +659,7 @@ test "workout_missed waits until morning" {
 }
 
 test "has_runnable_wake respects holds and isolates memory_review" {
-    provide { std.sys.Host, gymclaw.db.sqlite.Sqlite3, std.Unsafe } {
+    provide { std.sys.Host, gymclaw.db.sqlite.Sqlite3 } {
         let db = gymclaw.db.test_db()?
         defer db.close()
         let midnight = gymclaw.time.Ts.parse("2026-12-24T23:05:00Z", .None)?
@@ -701,7 +701,7 @@ test "has_runnable_wake respects holds and isolates memory_review" {
 }
 
 test "outage_open, mark, raised_since, and request dedup" {
-    provide { std.sys.Host, gymclaw.db.sqlite.Sqlite3, std.Unsafe } {
+    provide { std.sys.Host, gymclaw.db.sqlite.Sqlite3 } {
         let db = gymclaw.db.test_db()?
         defer db.close()
         let now = gymclaw.time.Ts.parse("2026-11-17T12:00:00Z", .None)?

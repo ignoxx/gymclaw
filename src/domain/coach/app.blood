@@ -21,7 +21,7 @@ pub fn app_fixed(
     db: gymclaw.db.sqlite.Connection,
     set_id: str,
     now: gymclaw.time.Ts,
-) needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let .Some(set_row) = gymclaw.domain.workout.get_set_log(db, set_id)? else { return }
     let .Some(row) = gymclaw.domain.workout.get_workout_exercise(db, set_row.workout_exercise_id)? else { return }
     let unit = gymclaw.domain.profile.get_profile(db)?.weight_unit
@@ -58,7 +58,7 @@ pub fn app_fixed(
 pub fn app_last(
     db: gymclaw.db.sqlite.Connection,
     workout_id: str,
-) -> std.json.Value needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> std.json.Value needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let opt = db.query_opt(
         "SELECT ${gymclaw.domain.workout.SET_LOG_COLS} FROM set_log WHERE set_type = 'WORKING' AND workout_exercise_id IN (SELECT id FROM workout_exercise WHERE workout_session_id = ?1) ORDER BY logged_at DESC LIMIT 1",
         [gymclaw.db.sqlite.val_text(workout_id)],
@@ -122,7 +122,7 @@ priv fn app_swap(
     workout_id: str,
     row: gymclaw.db.models.WorkoutExercise,
     rows: [gymclaw.db.models.WorkoutExercise],
-) -> std.json.Value needs { std.sys.Env, std.sys.Fs, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> std.json.Value needs { std.sys.Env, std.sys.Fs, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let r = gymclaw.domain.coach.reference(row.id)
     let tiers = gymclaw.domain.coach.adapt_tiered_alternatives(db, workout_id, .Some(row.id.clone()))?
     let top: Vec<std.json.Value> = []
@@ -162,7 +162,7 @@ pub fn app_live(
     db: gymclaw.db.sqlite.Connection,
     workout_id: str,
     now: gymclaw.time.Ts,
-) -> std.json.Value needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> std.json.Value needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let buttons: Vec<std.json.Value> = []
     let card_opt = try {
         Option<gymclaw.domain.view.Card>.Some(gymclaw.domain.coach.exercise_card(db, workout_id, now)?)
@@ -280,7 +280,7 @@ pub fn app_start_template(
     template_id: str,
     now: gymclaw.time.Ts,
     request_id: str,
-) -> gymclaw.domain.view.CoachView needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> gymclaw.domain.view.CoachView needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     if gymclaw.domain.workout.active_workout(db)?.is_some() {
         fail gymclaw.error.domain("COACH_STALE", "Workout is already running.")
     }
@@ -307,7 +307,7 @@ pub fn app_tap(
     data: str,
     now: gymclaw.time.Ts,
     request_id: str,
-) -> gymclaw.domain.view.CoachView needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> gymclaw.domain.view.CoachView needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     if !app_action(data) {
         fail gymclaw.domain.coach.invalid("Not a coach button the app offers")
     }
@@ -323,7 +323,7 @@ pub fn app_tap(
 }
 
 test "app_action app_tap stale guard and app_live" {
-    provide { std.sys.Host, gymclaw.db.sqlite.Sqlite3, std.Unsafe } {
+    provide { std.sys.Host, gymclaw.db.sqlite.Sqlite3 } {
         assert app_action("gc:log:12345678:80:10")
         assert app_action("sub:12345678:bench-press")
         assert !app_action("gc:swap:12345678")

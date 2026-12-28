@@ -17,7 +17,10 @@ Package {
         Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
     ]
     ffi: Ffi {
-        symbols: ["sqlite3_*", "sqlite3session_*", "sqlite3changeset_*"]
-        common: Link { libs: ["sqlite3"] }
+        symbols: ["sqlite3_*", "sqlite3session_*", "sqlite3changeset_*", "gymclaw_sqlite_*"]
+        common: Link {
+            c_sources: ["src/db/sqlite_shim.c"]
+            libs: ["sqlite3"]
+        }
     }
 }

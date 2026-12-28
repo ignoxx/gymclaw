@@ -30,7 +30,7 @@ priv fn refresh_finish_card(
     mut cx: gymclaw.tools.Ctx,
     workout_id: str,
     result: std.json.Value,
-) -> std.json.Value needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> std.json.Value needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let edits = gymclaw.domain.coach.finish_card_edits(cx.db, workout_id, cx.now)?
     if edits.is_empty() {
         return result.clone()
@@ -59,7 +59,7 @@ priv fn after_edit(
     mut cx: gymclaw.tools.Ctx,
     workout_id: str,
     result: std.json.Value,
-) -> std.json.Value needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> std.json.Value needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     if gymclaw.domain.coach.after_fix(cx.db, workout_id, cx.now, cx.request_id)? is .Some(view) {
         let card_val = if view.cards.is_empty() {
             gymclaw.json_util.null_val()
@@ -82,7 +82,7 @@ priv fn is_none_or_empty(o: Option<str>) -> bool {
 pub fn run_workout(
     mut cx: gymclaw.tools.Ctx,
     args: std.json.Value,
-) -> std.json.Value needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> std.json.Value needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     gymclaw.tools.deny_unknown_fields("workout", args, [
         "action", "template_id", "text", "planned_session_id", "exercise", "which", "warmup", "workout_id", "seconds", "remember",
     ])?
@@ -187,7 +187,7 @@ pub fn run_workout(
 pub fn run_workout_log_past(
     cx: gymclaw.tools.Ctx,
     args: std.json.Value,
-) -> std.json.Value needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> std.json.Value needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     gymclaw.tools.deny_unknown_fields("workout_log_past", args, ["at", "sets", "template_id"])?
     let at_str = gymclaw.tools.req_str_field("workout_log_past", args, "at")?
     let template_id = gymclaw.tools.opt_str_field("workout_log_past", args, "template_id")?
@@ -216,7 +216,7 @@ pub fn run_workout_log_past(
 pub fn run_set_edit(
     mut cx: gymclaw.tools.Ctx,
     args: std.json.Value,
-) -> std.json.Value needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> std.json.Value needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     gymclaw.tools.deny_unknown_fields("set_edit", args, [
         "set_id", "which", "set", "workout_id", "weight", "reps", "minutes", "meters", "warmup", "exercise", "delete",
     ])?
@@ -421,7 +421,7 @@ priv fn warn_orphans(
     before: Option<gymclaw.domain.templates.TemplateDef>,
     template_id: str,
     result: std.json.Value,
-) -> std.json.Value needs { gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> std.json.Value needs { gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     if before is .Some(b) {
         let after = gymclaw.domain.templates.get_template(cx.db, template_id)?
         if gymclaw.domain.templates.orphaned_history(cx.db, b, after)? is .Some(warning) {
@@ -434,7 +434,7 @@ priv fn warn_orphans(
 priv fn edited(
     cx: gymclaw.tools.Ctx,
     definition: std.json.Value,
-) -> std.json.Value needs { std.sys.Env, std.sys.Clock, std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> std.json.Value needs { std.sys.Env, std.sys.Clock, std.sys.Random, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let refreshed = gymclaw.domain.weekly.refresh_plans(cx.db)?
     let r_vals: Vec<std.json.Value> = Vec.with_capacity(refreshed.len())
     for i in 0..refreshed.len() {
@@ -449,7 +449,7 @@ priv fn edited(
 pub fn run_template_get(
     cx: gymclaw.tools.Ctx,
     args: std.json.Value,
-) -> std.json.Value needs { gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> std.json.Value needs { gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let template_id = gymclaw.tools.req_str_field("template_get", args, "template_id")?
     gymclaw.domain.templates.get_template(cx.db, template_id)?.to_json()
 }
@@ -457,7 +457,7 @@ pub fn run_template_get(
 pub fn run_template_import(
     cx: gymclaw.tools.Ctx,
     args: std.json.Value,
-) -> std.json.Value needs { std.sys.Env, std.sys.Clock, std.sys.Fs, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> std.json.Value needs { std.sys.Env, std.sys.Clock, std.sys.Fs, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let Some(tpl_val) = args.get_view("template") else {
         fail gymclaw.error.domain("INVALID_ARGUMENTS", "template_import: missing field 'template'")
     }
@@ -537,7 +537,7 @@ priv fn edit_exercise_impl(
     mode: str,
     changes: std.json.Value,
     position: Option<u64>,
-) -> std.json.Value needs { std.sys.Env, std.sys.Clock, std.sys.Fs, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> std.json.Value needs { std.sys.Env, std.sys.Clock, std.sys.Fs, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let cur_tpl = gymclaw.domain.templates.get_template(db, template_id)?
     let def_val = cur_tpl.to_json()
     let tpl_name = cur_tpl.name.clone()
@@ -751,7 +751,7 @@ priv fn edit_exercise_impl(
 pub fn run_template_edit_exercise(
     cx: gymclaw.tools.Ctx,
     args: std.json.Value,
-) -> std.json.Value needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> std.json.Value needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let template_id = gymclaw.tools.req_str_field("template_edit_exercise", args, "template_id")?
     let exercise = gymclaw.tools.req_str_field("template_edit_exercise", args, "exercise")?
     let changes = match args.get_view("changes") {
@@ -771,7 +771,7 @@ pub fn run_template_edit_exercise(
 pub fn run_template_add_exercise(
     cx: gymclaw.tools.Ctx,
     args: std.json.Value,
-) -> std.json.Value needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> std.json.Value needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let template_id = gymclaw.tools.req_str_field("template_add_exercise", args, "template_id")?
     let exercise = gymclaw.tools.req_str_field("template_add_exercise", args, "exercise")?
     let fields = match args.get_view("fields") {
@@ -789,7 +789,7 @@ pub fn run_template_add_exercise(
 pub fn run_template_remove_exercise(
     cx: gymclaw.tools.Ctx,
     args: std.json.Value,
-) -> std.json.Value needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> std.json.Value needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let template_id = gymclaw.tools.req_str_field("template_remove_exercise", args, "template_id")?
     let exercise = gymclaw.tools.req_str_field("template_remove_exercise", args, "exercise")?
     let definition = edit_exercise_impl(cx.db, template_id, exercise, "remove", gymclaw.json_util.empty_obj(), .None)?
@@ -799,7 +799,7 @@ pub fn run_template_remove_exercise(
 pub fn run_template(
     cx: gymclaw.tools.Ctx,
     args: std.json.Value,
-) -> std.json.Value needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> std.json.Value needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let action = gymclaw.tools.req_str_field("template", args, "action")?
     match action {
         "get" => run_template_get(cx, args)?
@@ -840,7 +840,7 @@ pub fn run_catalog_search(
 pub fn run_onboarding_status(
     cx: gymclaw.tools.Ctx,
     args: std.json.Value,
-) -> std.json.Value needs { std.sys.Env, std.sys.Clock, std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> std.json.Value needs { std.sys.Env, std.sys.Clock, std.sys.Random, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     gymclaw.tools.deny_unknown_fields("onboarding_status", args, [])?
     gymclaw.domain.onboarding.status(cx.db)?
 }
@@ -848,7 +848,7 @@ pub fn run_onboarding_status(
 pub fn run_onboarding_answer(
     cx: gymclaw.tools.Ctx,
     args: std.json.Value,
-) -> std.json.Value needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> std.json.Value needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     gymclaw.tools.deny_unknown_fields("onboarding_answer", args, ["answers", "profile"])?
     let Some(answers) = args.get_view("answers") else {
         fail gymclaw.error.domain("INVALID_ARGUMENTS", "onboarding_answer: missing field 'answers'")
@@ -869,7 +869,7 @@ pub fn run_onboarding_answer(
 pub fn run_plan_set(
     cx: gymclaw.tools.Ctx,
     args: std.json.Value,
-) -> std.json.Value needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> std.json.Value needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     gymclaw.tools.deny_unknown_fields("plan_set", args, ["templates", "plan", "weekly_target_sessions", "rest_days"])?
     let Some(tpls_val) = args.get_view("templates") else {
         fail gymclaw.error.domain("INVALID_ARGUMENTS", "plan_set: missing field 'templates'")
@@ -963,7 +963,7 @@ pub fn run_plan_set(
 pub fn run_onboarding_finish(
     cx: gymclaw.tools.Ctx,
     args: std.json.Value,
-) -> std.json.Value needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> std.json.Value needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     gymclaw.tools.deny_unknown_fields("onboarding_finish", args, ["fingerprint"])?
     let fingerprint = gymclaw.tools.req_str_field("onboarding_finish", args, "fingerprint")?
     if cx.background() {
@@ -980,7 +980,7 @@ pub fn run_onboarding_finish(
 pub fn run_body_log(
     cx: gymclaw.tools.Ctx,
     args: std.json.Value,
-) -> std.json.Value needs { std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> std.json.Value needs { std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let Some(entries_val) = args.get_view("entries") else {
         fail gymclaw.error.domain("INVALID_ARGUMENTS", "body_log: missing field 'entries'")
     }
@@ -1009,7 +1009,7 @@ pub fn run_body_log(
 pub fn run_body_delete(
     cx: gymclaw.tools.Ctx,
     args: std.json.Value,
-) -> std.json.Value needs { std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> std.json.Value needs { std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let entry_id = gymclaw.tools.req_str_field("body_delete", args, "entry_id")?
     gymclaw.domain.body.delete(cx.db, entry_id, cx.now, cx.request_id)?
 }
@@ -1017,7 +1017,7 @@ pub fn run_body_delete(
 pub fn run_body(
     cx: gymclaw.tools.Ctx,
     args: std.json.Value,
-) -> std.json.Value needs { std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> std.json.Value needs { std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let action = gymclaw.tools.req_str_field("body", args, "action")?
     match action {
         "log" => run_body_log(cx, args)?
@@ -1330,7 +1330,7 @@ pub fn call_tool(
     mut cx: gymclaw.tools.Ctx,
     name: str,
     args: std.json.Value,
-) -> Option<std.json.Value> needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> Option<std.json.Value> needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     match name {
         "workout" => .Some(run_workout(mut cx, args)?)
         "workout_log_past" => .Some(run_workout_log_past(cx, args)?)
@@ -1354,7 +1354,7 @@ pub fn call_tool(
 }
 
 test "body_log confines photo paths to data/media" {
-    provide { std.sys.Host, gymclaw.db.sqlite.Sqlite3, std.Unsafe } {
+    provide { std.sys.Host, gymclaw.db.sqlite.Sqlite3 } {
         let tmp = std.r#test.TempDir.with_prefix("gymclaw-train-")?
         defer { try { tmp.close()? } catch { _ => {} } }
         let db_path = std.path.join(tmp.path(), "test.db")
@@ -1419,7 +1419,7 @@ priv fn make_template_import_args(name: str, guide_id: Option<str>) -> std.json.
 }
 
 test "template_import requires a catalog picture for every exercise" {
-    provide { std.sys.Host, gymclaw.db.sqlite.Sqlite3, std.Unsafe } {
+    provide { std.sys.Host, gymclaw.db.sqlite.Sqlite3 } {
         let db = gymclaw.db.test_db()?
         defer db.close()
         let now = gymclaw.time.Ts.parse("2026-10-13T10:00:00Z", .None)?
@@ -1455,7 +1455,7 @@ test "template_import requires a catalog picture for every exercise" {
 }
 
 test "set_edit resolves by which and set number" {
-    provide { std.sys.Host, gymclaw.db.sqlite.Sqlite3, std.Unsafe } {
+    provide { std.sys.Host, gymclaw.db.sqlite.Sqlite3 } {
         let db = gymclaw.db.test_db()?
         defer db.close()
         let now = gymclaw.time.Ts.parse("2026-11-23T13:00:00Z", .None)?

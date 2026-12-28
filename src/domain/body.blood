@@ -25,7 +25,7 @@ priv fn invalid(message: str) -> gymclaw.error.Error {
     gymclaw.error.domain("INVALID_INPUT", message)
 }
 
-priv fn profile_tz(conn: gymclaw.db.sqlite.Connection) -> time.TimeZone needs { std.sys.Fs, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+priv fn profile_tz(conn: gymclaw.db.sqlite.Connection) -> time.TimeZone needs { std.sys.Fs, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let tz_name = match conn.query_opt("SELECT timezone FROM user_profile WHERE id = 1", [])? {
         .Some(row) => row.get_str(0)?
         .None => "Europe/Berlin"
@@ -639,7 +639,7 @@ priv fn mutate(
     intent: std.json.Value,
     now: gymclaw.time.Ts,
     action: () -> std.json.Value from { action } fails E,
-) -> std.json.Value needs { std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error, E } {
+) -> std.json.Value needs { std.sys.Random, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error, E } {
     if request_id.is_empty() || request_id.len() > 200 {
         fail gymclaw.error.domain("REQUEST_ID_REQUIRED", "Mutation requires request ID (1–200 characters)")
     }
@@ -685,7 +685,7 @@ priv fn mutate(
 }
 
 /// All weigh-ins, oldest first.
-pub fn entries(conn: gymclaw.db.sqlite.Connection) -> Vec<gymclaw.db.models.BodyWeight> needs { gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+pub fn entries(conn: gymclaw.db.sqlite.Connection) -> Vec<gymclaw.db.models.BodyWeight> needs { gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let rows = conn.query("SELECT id, measured_at, kg, created_at FROM body_weight ORDER BY measured_at", [])?
     let out: Vec<gymclaw.db.models.BodyWeight> = []
     for i in 0..rows.len() {
@@ -701,7 +701,7 @@ pub fn entries(conn: gymclaw.db.sqlite.Connection) -> Vec<gymclaw.db.models.Body
 
 /// Latest weigh-in, and the 7-day average versus the 7 days before it. Daily weight swings by 1–2 kg,
 /// so weeks are compared, not single readings. With weekly logging it's simply last vs previous.
-pub fn trend(conn: gymclaw.db.sqlite.Connection, now: gymclaw.time.Ts) -> std.json.Value needs { std.sys.Fs, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+pub fn trend(conn: gymclaw.db.sqlite.Connection, now: gymclaw.time.Ts) -> std.json.Value needs { std.sys.Fs, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let all = entries(conn)?
     let rows: Vec<gymclaw.db.models.BodyWeight> = []
     for i in 0..all.len() {
@@ -753,7 +753,7 @@ pub fn log(
     items: [WeighIn],
     now: gymclaw.time.Ts,
     request_id: str,
-) -> std.json.Value needs { std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> std.json.Value needs { std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     if items.is_empty() {
         fail invalid("No weigh-ins given")
     }
@@ -826,7 +826,7 @@ pub fn delete(
     entry_id: str,
     now: gymclaw.time.Ts,
     request_id: str,
-) -> std.json.Value needs { std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> std.json.Value needs { std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let intent = gymclaw.json_util.obj_val([("entry_id", gymclaw.json_util.str_val(entry_id))])
     mutate(conn, "body.weight_deleted", request_id, intent, now) {
         let .Some(r) = conn.query_opt(
@@ -850,7 +850,7 @@ pub fn delete(
 
 /// Weekly briefing line: the weight trend, a nudge when the last weigh-in is a week old, or an
 /// invitation when there is none yet. Always Some.
-pub fn briefing_line(conn: gymclaw.db.sqlite.Connection, now: gymclaw.time.Ts) -> Option<str> needs { std.sys.Fs, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+pub fn briefing_line(conn: gymclaw.db.sqlite.Connection, now: gymclaw.time.Ts) -> Option<str> needs { std.sys.Fs, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let summary = trend(conn, now)?
     let kg_opt: Option<f64> = match summary.get_view("latest") {
         .Some(latest) => gymclaw.json_util.get_f64(latest.to_owned(), "kg")
@@ -887,7 +887,7 @@ test "capture time from exif for jpeg, heic, and plain png" {
 }
 
 test "backfill uses photo dates and reimport is a noop" {
-    provide { std.sys.Host, gymclaw.db.sqlite.Sqlite3, std.Unsafe } {
+    provide { std.sys.Host, gymclaw.db.sqlite.Sqlite3 } {
         let conn = gymclaw.db.test_db()?
         defer conn.close()
         let tmp = std.r#test.TempDir.with_prefix("gymclaw-body-")?
@@ -936,7 +936,7 @@ test "backfill uses photo dates and reimport is a noop" {
 }
 
 test "briefing line shows trend then nudges when stale" {
-    provide { std.sys.Host, gymclaw.db.sqlite.Sqlite3, std.Unsafe } {
+    provide { std.sys.Host, gymclaw.db.sqlite.Sqlite3 } {
         let conn = gymclaw.db.test_db()?
         defer conn.close()
         let now = gymclaw.time.Ts.parse("2026-10-11T17:00:00+00:00", .None)?

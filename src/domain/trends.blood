@@ -193,7 +193,7 @@ priv fn outings(
     conn: gymclaw.db.sqlite.Connection,
     exercise_id: Option<str>,
     cat_opt: Option<gymclaw.domain.illustrations.Catalog>,
-) -> Vec<Outing> needs { gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> Vec<Outing> needs { gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let started: Map<str, gymclaw.time.Ts> = Map.new()
     let w_rows = conn.query(
         "SELECT id, started_at FROM workout_session WHERE status = 'PLAN_UPDATED' AND started_at IS NOT NULL",
@@ -280,7 +280,7 @@ pub fn effort_of(
     conn: gymclaw.db.sqlite.Connection,
     exercise: gymclaw.db.models.WorkoutExercise,
     sets: [PerformanceSet],
-) -> Option<Effort> needs { gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> Option<Effort> needs { gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let start: Option<gymclaw.time.Ts> = match conn.query_opt(
         "SELECT started_at FROM workout_session WHERE id = ?1",
         [gymclaw.db.sqlite.val_text(exercise.workout_session_id)],
@@ -403,7 +403,7 @@ pub fn cue(
     conn: gymclaw.db.sqlite.Connection,
     exercise_id: str,
     now: gymclaw.time.Ts,
-) -> Option<str> needs { gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> Option<str> needs { gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let history = outings(conn, .Some(exercise_id.clone()), .None)?
     let before: Vec<Outing> = []
     for i in 0..history.len() {
@@ -456,7 +456,7 @@ pub fn weekly(
     conn: gymclaw.db.sqlite.Connection,
     week: std.time.Date,
     tz: time.TimeZone,
-) -> Vec<str> needs { std.sys.Env, std.sys.Fs, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> Vec<str> needs { std.sys.Env, std.sys.Fs, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let cat_opt = try {
         Option<gymclaw.domain.illustrations.Catalog>.Some(gymclaw.domain.illustrations.Catalog.load()?)
     } catch {
@@ -667,7 +667,7 @@ priv fn insert_test_session(
 }
 
 test "cue surfaces layoff and stall whispers" {
-    provide { std.sys.Host, gymclaw.db.sqlite.Sqlite3, std.Unsafe } {
+    provide { std.sys.Host, gymclaw.db.sqlite.Sqlite3 } {
         let conn = gymclaw.db.test_db()?
         defer conn.close()
         let base = gymclaw.time.Ts.parse("2026-10-01T10:00:00Z", .None)?

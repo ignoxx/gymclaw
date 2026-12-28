@@ -51,7 +51,7 @@ priv fn past_set_json(s: PastSet) -> std.json.Value {
     gymclaw.json_util.obj_val(move pairs)
 }
 
-priv fn profile_tz(conn: gymclaw.db.sqlite.Connection) -> time.TimeZone needs { std.sys.Fs, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+priv fn profile_tz(conn: gymclaw.db.sqlite.Connection) -> time.TimeZone needs { std.sys.Fs, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let tz_name = match conn.query_opt("SELECT timezone FROM user_profile WHERE id = 1", [])? {
         .Some(row) => row.get_str(0)?
         .None => "Europe/Berlin"
@@ -59,7 +59,7 @@ priv fn profile_tz(conn: gymclaw.db.sqlite.Connection) -> time.TimeZone needs { 
     gymclaw.time.zone(tz_name)?
 }
 
-priv fn profile_rest_seconds(conn: gymclaw.db.sqlite.Connection) -> i64 needs { gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+priv fn profile_rest_seconds(conn: gymclaw.db.sqlite.Connection) -> i64 needs { gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     match conn.query_opt("SELECT rest_seconds FROM user_profile WHERE id = 1", [])? {
         .Some(row) => row.get_i64(0)?
         .None => 90
@@ -74,7 +74,7 @@ priv fn mutate(
     intent: std.json.Value,
     now: gymclaw.time.Ts,
     action: () -> std.json.Value from { action } fails E,
-) -> std.json.Value needs { std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error, E } {
+) -> std.json.Value needs { std.sys.Random, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error, E } {
     if request_id.is_empty() || request_id.len() > 200 {
         fail gymclaw.error.domain("REQUEST_ID_REQUIRED", "Mutation requires request ID (1–200 characters)")
     }
@@ -192,7 +192,7 @@ priv struct ExRow {
     priv config_json: std.json.Value
 }
 
-priv fn load_exercises(conn: gymclaw.db.sqlite.Connection, workout_id: str) -> Vec<ExRow> needs { gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+priv fn load_exercises(conn: gymclaw.db.sqlite.Connection, workout_id: str) -> Vec<ExRow> needs { gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let rows = conn.query(
         "SELECT id, exercise_id, position, status, planned_working_sets, rep_min, rep_max, target_weight, rest_seconds, config_json FROM workout_exercise WHERE workout_session_id = ?1 ORDER BY position, id",
         [gymclaw.db.sqlite.val_text(workout_id)],
@@ -249,7 +249,7 @@ pub fn log_past(
     template_id: Option<str>,
     now: gymclaw.time.Ts,
     request_id: str,
-) -> std.json.Value needs { std.sys.Env, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> std.json.Value needs { std.sys.Env, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     for i in 0..sets.len() {
         if !validate_set(sets[i]) {
             fail gymclaw.error.domain(
@@ -612,7 +612,7 @@ pub fn log_past(
 }
 
 test "past workout counts for progression without rewriting the plan" {
-    provide { std.sys.Host, gymclaw.db.sqlite.Sqlite3, std.Unsafe } {
+    provide { std.sys.Host, gymclaw.db.sqlite.Sqlite3 } {
         let conn = gymclaw.db.test_db()?
         defer conn.close()
         let tpl = """
@@ -661,7 +661,7 @@ test "past workout counts for progression without rewriting the plan" {
 }
 
 test "finished workouts size the next weight by effort" {
-    provide { std.sys.Host, gymclaw.db.sqlite.Sqlite3, std.Unsafe } {
+    provide { std.sys.Host, gymclaw.db.sqlite.Sqlite3 } {
         let conn = gymclaw.db.test_db()?
         defer conn.close()
         let tpl = """

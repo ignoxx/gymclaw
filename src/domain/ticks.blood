@@ -8,7 +8,7 @@ pub fn watch(
     db: gymclaw.db.sqlite.Connection,
     recipient: str,
     now: gymclaw.time.Ts,
-) -> std.json.Value needs { http.Client, std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> std.json.Value needs { http.Client, std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let authority = gymclaw.runtime.outbox.runtime_authority(db)?
     let _ = gymclaw.domain.personal_calendar.refresh(
         db,
@@ -37,7 +37,7 @@ pub fn watch(
 pub fn weekly(
     db: gymclaw.db.sqlite.Connection,
     now: gymclaw.time.Ts,
-) -> std.json.Value needs { http.Client, std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> std.json.Value needs { http.Client, std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let authority = gymclaw.runtime.outbox.runtime_authority(db)?
     let Some(template) = authority.template_id else {
         fail gymclaw.error.domain("TEMPLATE_REQUIRED", "No activated template or confirmed split to plan with")
@@ -59,7 +59,7 @@ pub fn poll_crowd(
     db: gymclaw.db.sqlite.Connection,
     config_path: str,
     now: gymclaw.time.Ts,
-) -> std.json.Value needs { http.Client, std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> std.json.Value needs { http.Client, std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let _ = now
     let provider = gymclaw.providers.crowd.from_path(config_path)?
     let src = provider.source()
@@ -78,7 +78,7 @@ pub fn poll_crowd(
 
 test "watch runs cleanly with empty db and weekly requires template" {
     let config = http.ClientStubConfig.empty()
-    provide { std.sys.Host, gymclaw.db.sqlite.Sqlite3, std.Unsafe, http.Client.Stub(move config) } {
+    provide { std.sys.Host, gymclaw.db.sqlite.Sqlite3, http.Client.Stub(move config) } {
         let db = gymclaw.db.test_db()?
         defer db.close()
         let now = gymclaw.time.Ts.parse("2026-10-12T10:00:00Z", .None)?

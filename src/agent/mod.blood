@@ -732,7 +732,7 @@ priv fn Agent.tool(
     name: str,
     args: std.json.Value,
     request_id: str,
-) -> Ran needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, gymclaw.agent.turnlog.SqliteSession, std.Unsafe } {
+) -> Ran needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, gymclaw.agent.turnlog.SqliteSession } {
     let now = agent.now()
     let ran_res = try {
         let db = gymclaw.db.open(agent.db_path)?
@@ -844,7 +844,7 @@ priv fn usage_to_json(u: gymclaw.agent.openrouter.Usage) -> std.json.Value {
 pub fn Agent.turn(
     agent: Agent,
     input: TurnInput,
-) -> TurnOutcome needs { ChatModel, std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, gymclaw.agent.turnlog.SqliteSession, std.Unsafe } {
+) -> TurnOutcome needs { ChatModel, std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, gymclaw.agent.turnlog.SqliteSession } {
     let run_id = gymclaw.db.new_id()
     let started = std.time.Timer.start()
     let asked = match input.prompt {
@@ -959,7 +959,7 @@ priv fn Agent.run_loop(
     run_id: str,
     started: std.time.Timer,
     mut acc: RunAcc,
-) -> Reply needs { ChatModel, std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, gymclaw.agent.turnlog.SqliteSession, std.Unsafe } fails { gymclaw.error.Error } {
+) -> Reply needs { ChatModel, std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, gymclaw.agent.turnlog.SqliteSession } fails { gymclaw.error.Error } {
     let now = agent.now()
     let scoped = input.scoped_trigger
     let db = gymclaw.db.open(agent.db_path)?
@@ -1432,7 +1432,7 @@ pub fn Agent.curate_memory(
     agent: Agent,
     key: str,
     recent_exchange: [std.json.Value],
-) -> Vec<str> needs { ChatModel, std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, gymclaw.agent.turnlog.SqliteSession, std.Unsafe } fails { gymclaw.error.Error } {
+) -> Vec<str> needs { ChatModel, std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, gymclaw.agent.turnlog.SqliteSession } fails { gymclaw.error.Error } {
     let Some(model) = agent.curator_model else {
         return []
     }
@@ -1664,7 +1664,7 @@ priv fn make_call(name: str, args: std.json.Value) -> std.json.Value {
     ])
 }
 
-priv fn make_test_agent(dir: str) -> Agent needs { std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+priv fn make_test_agent(dir: str) -> Agent needs { std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let db_path = std.path.join(dir, "gymclaw.db")
     let now = gymclaw.time.Ts.parse("2026-10-12T10:00:00Z", .None)?
     let db = gymclaw.db.open(db_path)?
@@ -1688,7 +1688,7 @@ priv fn make_test_agent(dir: str) -> Agent needs { std.sys.Fs, std.sys.Random, g
     }
 }
 
-priv fn test_gaps(agent: Agent) -> Vec<(str, str)> needs { std.sys.Fs, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+priv fn test_gaps(agent: Agent) -> Vec<(str, str)> needs { std.sys.Fs, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let db = gymclaw.db.open(agent.db_path)?
     defer db.close()
     let rows = db.query("SELECT source, asked FROM capability_gap ORDER BY id", [])?
@@ -1719,7 +1719,7 @@ test "prompt names only offered tools" {
 }
 
 test "parallel reply is held back when sibling tool fails" {
-    provide { std.sys.Host, gymclaw.db.sqlite.Sqlite3, gymclaw.agent.turnlog.SqliteSession, std.Unsafe } {
+    provide { std.sys.Host, gymclaw.db.sqlite.Sqlite3, gymclaw.agent.turnlog.SqliteSession } {
         let tmp = std.r#test.TempDir.with_prefix("gymclaw-agent-sib-")?
         defer { try { std.r#test.TempDir.close(move tmp)? } catch { _ => {} } }
         let agent = make_test_agent(tmp.path())?
@@ -1760,7 +1760,7 @@ test "parallel reply is held back when sibling tool fails" {
 }
 
 test "tool writes record actions, turnlog and settle own warnings" {
-    provide { std.sys.Host, gymclaw.db.sqlite.Sqlite3, gymclaw.agent.turnlog.SqliteSession, std.Unsafe } {
+    provide { std.sys.Host, gymclaw.db.sqlite.Sqlite3, gymclaw.agent.turnlog.SqliteSession } {
         let tmp = std.r#test.TempDir.with_prefix("gymclaw-agent-wr-")?
         defer { try { std.r#test.TempDir.close(move tmp)? } catch { _ => {} } }
         let agent = make_test_agent(tmp.path())?
@@ -1828,7 +1828,7 @@ test "tool writes record actions, turnlog and settle own warnings" {
 }
 
 test "scoped trigger never settles unrelated open issues" {
-    provide { std.sys.Host, gymclaw.db.sqlite.Sqlite3, gymclaw.agent.turnlog.SqliteSession, std.Unsafe } {
+    provide { std.sys.Host, gymclaw.db.sqlite.Sqlite3, gymclaw.agent.turnlog.SqliteSession } {
         let tmp = std.r#test.TempDir.with_prefix("gymclaw-agent-trig-")?
         defer { try { std.r#test.TempDir.close(move tmp)? } catch { _ => {} } }
         let agent = make_test_agent(tmp.path())?
@@ -1856,7 +1856,7 @@ test "scoped trigger never settles unrelated open issues" {
 }
 
 test "breakers, written calls and reply sanitization protect owner" {
-    provide { std.sys.Host, gymclaw.db.sqlite.Sqlite3, gymclaw.agent.turnlog.SqliteSession, std.Unsafe } {
+    provide { std.sys.Host, gymclaw.db.sqlite.Sqlite3, gymclaw.agent.turnlog.SqliteSession } {
         // 1. Silence markers & background self-notes never reach the owner.
         let silences = ["NO_REPLY", "…"]
         for i in 0..silences.len() {
@@ -1939,7 +1939,7 @@ test "breakers, written calls and reply sanitization protect owner" {
 }
 
 test "repeating successful write replays and subsequent write clears read cache" {
-    provide { std.sys.Host, gymclaw.db.sqlite.Sqlite3, gymclaw.agent.turnlog.SqliteSession, std.Unsafe } {
+    provide { std.sys.Host, gymclaw.db.sqlite.Sqlite3, gymclaw.agent.turnlog.SqliteSession } {
         let tmp = std.r#test.TempDir.with_prefix("gymclaw-agent-rep-")?
         defer { try { std.r#test.TempDir.close(move tmp)? } catch { _ => {} } }
         let agent = make_test_agent(tmp.path())?
@@ -1987,7 +1987,7 @@ test "should_curate only triggers on memory-worthy unhandled turns" {
 }
 
 test "curator enforces memory-only whitelist and saves plan and notes" {
-    provide { std.sys.Host, gymclaw.db.sqlite.Sqlite3, gymclaw.agent.turnlog.SqliteSession, std.Unsafe } {
+    provide { std.sys.Host, gymclaw.db.sqlite.Sqlite3, gymclaw.agent.turnlog.SqliteSession } {
         let tmp = std.r#test.TempDir.with_prefix("gymclaw-agent-cur-")?
         defer { try { std.r#test.TempDir.close(move tmp)? } catch { _ => {} } }
         let agent = make_test_agent(tmp.path())?

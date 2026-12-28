@@ -159,7 +159,7 @@ priv fn str_list_json(items: [str]) -> std.json.Value {
 
 priv fn load_or_create_state(
     db: gymclaw.db.sqlite.Connection,
-) -> gymclaw.db.models.OnboardingState needs { gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> gymclaw.db.models.OnboardingState needs { gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     if db.query_opt(
         "SELECT id, completed_fingerprint, interview_json, split_json, plan_text FROM onboarding_state WHERE id = 1",
         [],
@@ -202,7 +202,7 @@ priv fn save_state(
 
 priv fn template_options(
     db: gymclaw.db.sqlite.Connection,
-) -> Vec<std.json.Value> needs { gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> Vec<std.json.Value> needs { gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let rows = db.query("SELECT id, definition_json FROM workout_template ORDER BY id", [])?
     let out: Vec<std.json.Value> = []
     for i in 0..rows.len() {
@@ -227,7 +227,7 @@ priv fn template_options(
 priv fn review_fingerprint(
     db: gymclaw.db.sqlite.Connection,
     row: gymclaw.db.models.OnboardingState,
-) -> str needs { std.sys.Env, std.sys.Clock, std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> str needs { std.sys.Env, std.sys.Clock, std.sys.Random, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let templates: Vec<std.json.Value> = []
     for i in 0..row.split_json.len() {
         let tpl = gymclaw.domain.templates.get_template(db, row.split_json[i])?
@@ -282,7 +282,7 @@ priv fn find_question(key: str) -> Option<Question> {
 /// Interview questions not answered yet; None once setup is finished.
 pub fn unanswered(
     db: gymclaw.db.sqlite.Connection,
-) -> Option<Vec<str>> needs { gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> Option<Vec<str>> needs { gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let row = load_or_create_state(db)?
     if row.completed_fingerprint is .None {
         .Some(missing_keys(row))
@@ -326,7 +326,7 @@ priv fn step_and_instruction(
 /// Setup is done once the owner confirmed the summary; it never restarts.
 pub fn finished(
     db: gymclaw.db.sqlite.Connection,
-) -> bool needs { gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> bool needs { gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let Some(row) = db.query_opt("SELECT completed_fingerprint FROM onboarding_state WHERE id = 1", [])? else {
         return false
     }
@@ -336,7 +336,7 @@ pub fn finished(
 /// Lightweight setup summary for context snapshot (None once finished).
 pub fn prompt_summary(
     db: gymclaw.db.sqlite.Connection,
-) -> Option<str> needs { gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> Option<str> needs { gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let row = load_or_create_state(db)?
     if row.completed_fingerprint is .Some(_) {
         return .None
@@ -384,7 +384,7 @@ priv fn remove_json_keys(v: std.json.Value, drop: [str]) -> std.json.Value {
 
 priv fn runtime_is_enabled(
     db: gymclaw.db.sqlite.Connection,
-) -> bool needs { gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> bool needs { gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     match db.query_opt("SELECT enabled FROM runtime_settings WHERE id = 1", [])? {
         .Some(row) => row.get_bool(0)?
         .None => false
@@ -393,7 +393,7 @@ priv fn runtime_is_enabled(
 
 pub fn status(
     db: gymclaw.db.sqlite.Connection,
-) -> std.json.Value needs { std.sys.Env, std.sys.Clock, std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> std.json.Value needs { std.sys.Env, std.sys.Clock, std.sys.Random, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let row = load_or_create_state(db)?
     let missing = missing_keys(row)
     let ready = row.completed_fingerprint is .Some(_)
@@ -479,7 +479,7 @@ pub fn status(
 priv fn apply_profile(
     db: gymclaw.db.sqlite.Connection,
     changes: std.json.Value,
-) needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let current = gymclaw.domain.profile.get_profile(db)?
     let extra: Vec<(str, std.json.Value)> = []
     if changes.get_view("weekly_target_sessions") is .Some(tv) {
@@ -545,7 +545,7 @@ priv fn apply_profile(
 priv fn enable_runtime_once(
     db: gymclaw.db.sqlite.Connection,
     recipient: Option<str>,
-) needs { gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) needs { gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     if db.query_opt("SELECT id FROM runtime_settings WHERE id = 1", [])? is .Some(_) {
         return
     }
@@ -570,7 +570,7 @@ priv fn mutate(
     intent: std.json.Value,
     now: gymclaw.time.Ts,
     action: () -> std.json.Value from { action } fails E,
-) -> std.json.Value needs { std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error, E } {
+) -> std.json.Value needs { std.sys.Random, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error, E } {
     if request_id.is_empty() || request_id.len() > 200 {
         fail gymclaw.error.domain("REQUEST_ID_REQUIRED", "Mutation requires request ID (1\u{2013}200 characters)")
     }
@@ -621,7 +621,7 @@ pub fn update(
     upd: Update,
     now: gymclaw.time.Ts,
     request_id: str,
-) -> std.json.Value needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> std.json.Value needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let (operation, intent) = match upd {
         .Answer { answers, profile } => (
             "answer",
@@ -804,7 +804,7 @@ pub fn update(
 }
 
 test "interview, plan, review, finish lifecycle" {
-    provide { std.sys.Host, gymclaw.db.sqlite.Sqlite3, std.Unsafe } {
+    provide { std.sys.Host, gymclaw.db.sqlite.Sqlite3 } {
         let db = gymclaw.db.test_db()?
         defer db.close()
         let t0 = gymclaw.time.Ts.parse("2026-10-12T08:00:00+00:00", .None)?
@@ -879,7 +879,7 @@ test "interview, plan, review, finish lifecycle" {
 }
 
 test "four-day routine allows consecutive days and idempotency holds" {
-    provide { std.sys.Host, gymclaw.db.sqlite.Sqlite3, std.Unsafe } {
+    provide { std.sys.Host, gymclaw.db.sqlite.Sqlite3 } {
         let db = gymclaw.db.test_db()?
         defer db.close()
         let t0 = gymclaw.time.Ts.parse("2026-10-12T08:00:00+00:00", .None)?

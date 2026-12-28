@@ -333,7 +333,7 @@ priv fn authorized(
 pub fn render_ics(
     db: gymclaw.db.sqlite.Connection,
     now: gymclaw.time.Ts,
-) -> str needs { std.sys.Env, std.sys.Clock, std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> str needs { std.sys.Env, std.sys.Clock, std.sys.Random, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let profile = gymclaw.domain.profile.get_profile(db)?
     let cutoff = now.hours(-24 * 30)
     let sql = "SELECT ${gymclaw.domain.calendar.PLANNED_SESSION_COLS} FROM planned_session WHERE status NOT IN ('CANCELLED', 'SKIPPED', 'MISSED') AND planned_end_at >= ?1 ORDER BY planned_start_at"
@@ -881,7 +881,7 @@ priv fn ensure_cached_snapshot(
     mut app: DashboardApp,
     kind: str,
     now: gymclaw.time.Ts,
-) needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let minute = div_euclid_60(now.unix_secs())
     if app.snap_probe.is_none() {
         app.snap_probe = .Some(gymclaw.db.open_readonly(app.db_path)?)
@@ -998,7 +998,7 @@ priv fn run_post_write(
     tool: str,
     args: std.json.Value,
     now: gymclaw.time.Ts,
-) -> std.json.Value needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> std.json.Value needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let db = gymclaw.db.open(app.db_path)?
     defer db.close()
     let recipient: Option<str> = match app.auth {
@@ -1036,7 +1036,7 @@ pub fn handle_request(
     mut app: DashboardApp,
     req: WebRequest,
     now: gymclaw.time.Ts,
-) -> WebResponse needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } {
+) -> WebResponse needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3 } {
     if serve_public(mut app, req) is .Some(resp) {
         return resp
     }
@@ -1258,7 +1258,7 @@ priv layer DashboardConnHandler(
     data_dir: str,
     hosts: Vec<str>,
     auth: Option<WebAuth>,
-): http.ConnHandler needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } {
+): http.ConnHandler needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3 } {
     let assets: Map<str, PreparedAsset> = build_prepared_assets()
     fn check_head(_head: http.RequestHead, _rx: [u8], _date: [u8], mut _tx: std.bytes.Bytes) -> bool {
         true
@@ -1320,7 +1320,7 @@ pub fn serve(
     db_path: str,
     data_dir: str,
     auth: Option<WebAuth>,
-) needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Poll, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Poll, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let (ip_u32, port) = parse_addr(addr)?
     let port_str = ""
     std.text.push_u64(mut port_str, port.to_u64())
@@ -1354,7 +1354,7 @@ priv fn test_req(
     host: str,
     hdrs: [(str, str)],
     body: str,
-) -> WebResponse needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } {
+) -> WebResponse needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3 } {
     let (path, query): (str, Option<str>) = match split_once(uri, "?") {
         .Some((p, q)) => (p, .Some(q))
         .None => (uri.clone(), .None)
@@ -1378,7 +1378,7 @@ priv fn test_post(
     path: str,
     body: str,
     site: str,
-) -> WebResponse needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } {
+) -> WebResponse needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3 } {
     test_req(
         mut app,
         http.Method.Post,
@@ -1407,7 +1407,7 @@ priv fn sign_init_data(bot_token: str, user_id: i64, auth_date: i64) -> str {
 }
 
 test "telegram init data auth and ics export" {
-    provide { std.sys.Host, gymclaw.db.sqlite.Sqlite3, std.Unsafe } {
+    provide { std.sys.Host, gymclaw.db.sqlite.Sqlite3 } {
         let tmp = std.r#test.TempDir.with_prefix("gymclaw-web-auth-")?
         defer { try { tmp.close()? } catch { _ => {} } }
         let db_path = std.path.join(tmp.path(), "gym.db")
@@ -1455,7 +1455,7 @@ test "telegram init data auth and ics export" {
 }
 
 test "allowed host and same origin csrf guards" {
-    provide { std.sys.Host, gymclaw.db.sqlite.Sqlite3, std.Unsafe } {
+    provide { std.sys.Host, gymclaw.db.sqlite.Sqlite3 } {
         let tmp = std.r#test.TempDir.with_prefix("gymclaw-web-guard-")?
         defer { try { tmp.close()? } catch { _ => {} } }
         let db_path = std.path.join(tmp.path(), "gym.db")
@@ -1492,7 +1492,7 @@ test "allowed host and same origin csrf guards" {
 }
 
 test "dashboard tool and field allowlists with rollback" {
-    provide { std.sys.Host, gymclaw.db.sqlite.Sqlite3, std.Unsafe } {
+    provide { std.sys.Host, gymclaw.db.sqlite.Sqlite3 } {
         let tmp = std.r#test.TempDir.with_prefix("gymclaw-web-tools-")?
         defer { try { tmp.close()? } catch { _ => {} } }
         let db_path = std.path.join(tmp.path(), "gym.db")
@@ -1556,7 +1556,7 @@ test "dashboard tool and field allowlists with rollback" {
 }
 
 test "gzip etag immutable assets and today endpoint" {
-    provide { std.sys.Host, gymclaw.db.sqlite.Sqlite3, std.Unsafe } {
+    provide { std.sys.Host, gymclaw.db.sqlite.Sqlite3 } {
         let tmp = std.r#test.TempDir.with_prefix("gymclaw-web-gz-")?
         defer { try { tmp.close()? } catch { _ => {} } }
         let db_path = std.path.join(tmp.path(), "gym.db")

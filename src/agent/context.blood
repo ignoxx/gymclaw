@@ -98,7 +98,7 @@ priv fn parse_str_list(v: std.json.Value) -> Vec<str> {
 
 priv fn load_onboarding(
     db: gymclaw.db.sqlite.Connection,
-) -> Option<gymclaw.db.models.OnboardingState> needs { gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> Option<gymclaw.db.models.OnboardingState> needs { gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     match db.query_opt(
         "SELECT id, completed_fingerprint, interview_json, split_json, plan_text FROM onboarding_state WHERE id = 1",
         [],
@@ -141,7 +141,7 @@ priv fn format_notes_section(
 pub fn system(
     db: gymclaw.db.sqlite.Connection,
     now: gymclaw.time.Ts,
-) -> (str, str, Vec<str>) needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> (str, str, Vec<str>) needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let out = SYSTEM_PROMPT.clone()
     out.push("\n\n## Database (sql_query, read-only)\nKey tables/views: lift_history, workout_session, workout_exercise, set_log, exercise_progression, workout_template, planned_session, personal_busy_interval, body_weight, crowd_observation, crowd_feedback, chat_message, agent_note, extension. Use `PRAGMA table_info(<table>)` for columns.")
 
@@ -173,7 +173,7 @@ pub fn system(
 pub fn trigger_system(
     db: gymclaw.db.sqlite.Connection,
     now: gymclaw.time.Ts,
-) -> (str, str, Vec<str>) needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> (str, str, Vec<str>) needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let stable = "You are gymclaw handling a scheduled reminder trigger for the owner in a Telegram DM.\nFollow ONLY the trigger's instruction below, using the current state snapshot.\nKeep any message to one short, direct line with no greeting. If the instruction's condition does not apply right now, stay silent (call reply with no fields).\nDo not comment on unrelated sessions or past chat."
     let (now_state, _shown) = snapshot(db, now)?
     (stable, "\n\n## Now\n$now_state", [])
@@ -184,7 +184,7 @@ pub fn trigger_system(
 pub fn curator_system(
     db: gymclaw.db.sqlite.Connection,
     now: gymclaw.time.Ts,
-) -> str needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> str needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let profile = gymclaw.domain.profile.get_profile(db)?
     let tz = profile.tz()
     let today = fmt_date(gymclaw.time.local_datetime(now, tz).date)
@@ -241,7 +241,7 @@ priv struct TrainedEntry {
 pub fn snapshot(
     db: gymclaw.db.sqlite.Connection,
     now: gymclaw.time.Ts,
-) -> (str, Vec<str>) needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> (str, Vec<str>) needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let profile = gymclaw.domain.profile.get_profile(db)?
     let tz = profile.tz()
     let local = gymclaw.time.local_datetime(now, tz)
@@ -477,7 +477,7 @@ pub fn snapshot(
 pub fn name_sessions(
     db: gymclaw.db.sqlite.Connection,
     text: str,
-) -> str needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> str needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let re = try {
         regex.Matcher.compile(r"\b[0-9a-f]{8}(-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})?\b", regex.CompileOptions {})?
     } catch {
@@ -527,7 +527,7 @@ pub fn name_sessions(
 /// The last `HISTORY` rows of real human-coach conversation as OpenAI messages, oldest first.
 pub fn history(
     db: gymclaw.db.sqlite.Connection,
-) -> Vec<std.json.Value> needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> Vec<std.json.Value> needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let tz = gymclaw.domain.profile.get_profile(db)?.tz()
     let rows = db.query(
         "SELECT at, role, text, meta_json FROM chat_message WHERE ((role = 'owner' AND coalesce(meta_json ->> 'kind', '') != 'set') OR (role = 'assistant' AND coalesce(meta_json ->> 'kind', '') != 'trigger_reminder') OR (role = 'bot' AND meta_json ->> 'kind' = 'agent_actions')) ORDER BY id DESC LIMIT ?1",
@@ -645,7 +645,7 @@ priv fn insert_test_chat(
 }
 
 test "event text names the sessions it points at" {
-    provide { std.sys.Host, gymclaw.db.sqlite.Sqlite3, std.Unsafe } {
+    provide { std.sys.Host, gymclaw.db.sqlite.Sqlite3 } {
         let db = gymclaw.db.test_db()?
         defer db.close()
         let push_id = gymclaw.db.new_id()
@@ -659,7 +659,7 @@ test "event text names the sessions it points at" {
 }
 
 test "history shows what each reply saved" {
-    provide { std.sys.Host, gymclaw.db.sqlite.Sqlite3, std.Unsafe } {
+    provide { std.sys.Host, gymclaw.db.sqlite.Sqlite3 } {
         let db = gymclaw.db.test_db()?
         defer db.close()
         let pull_id = gymclaw.db.new_id()
@@ -701,7 +701,7 @@ test "history shows what each reply saved" {
 }
 
 test "context shows whole messages without workout clutter" {
-    provide { std.sys.Host, gymclaw.db.sqlite.Sqlite3, std.Unsafe } {
+    provide { std.sys.Host, gymclaw.db.sqlite.Sqlite3 } {
         let db = gymclaw.db.test_db()?
         defer db.close()
         let now = gymclaw.time.Ts.parse("2026-11-13T14:00:00+01:00", .None)?
@@ -722,7 +722,7 @@ test "context shows whole messages without workout clutter" {
 }
 
 test "snapshot inlines setup step and weight unit" {
-    provide { std.sys.Host, gymclaw.db.sqlite.Sqlite3, std.Unsafe } {
+    provide { std.sys.Host, gymclaw.db.sqlite.Sqlite3 } {
         let db = gymclaw.db.test_db()?
         defer db.close()
         let now = gymclaw.time.Ts.parse("2026-11-13T14:00:00+01:00", .None)?

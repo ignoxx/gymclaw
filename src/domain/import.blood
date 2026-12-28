@@ -576,7 +576,7 @@ pub fn from_chat(
 
 priv fn plan_specs(
     db: gymclaw.db.sqlite.Connection,
-) -> Vec<gymclaw.domain.templates.ExerciseSpec> needs { gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> Vec<gymclaw.domain.templates.ExerciseSpec> needs { gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let specs: Vec<gymclaw.domain.templates.ExerciseSpec> = []
     let seen: Vec<str> = []
     let ids = gymclaw.domain.templates.template_ids(db)?
@@ -685,7 +685,7 @@ priv fn exercise_names(history: History) -> Vec<(str, u64)> {
 pub fn summary(
     db: gymclaw.db.sqlite.Connection,
     path: str,
-) -> str needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> str needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let zone = gymclaw.domain.profile.get_profile(db)?.tz()
     let raw = try {
         std.sys.Fs.read_text(path)?
@@ -748,7 +748,7 @@ priv fn mutate(
     intent: std.json.Value,
     now: gymclaw.time.Ts,
     action: () -> std.json.Value from { action } fails E,
-) -> std.json.Value needs { std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error, E } {
+) -> std.json.Value needs { std.sys.Random, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error, E } {
     if request_id.is_empty() || request_id.len() > 200 {
         fail gymclaw.error.domain("REQUEST_ID_REQUIRED", "Mutation requires request ID (1\u{2013}200 characters)")
     }
@@ -1012,7 +1012,7 @@ pub fn import(
     dry_run: bool,
     now: gymclaw.time.Ts,
     request_id: str,
-) -> std.json.Value needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> std.json.Value needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     for i in 0..history.workouts.len() {
         let w = history.workouts[i]
         if w.at.ns >= now.ns {
@@ -1258,7 +1258,7 @@ priv fn format_local_dt(ts: gymclaw.time.Ts, zone: time.TimeZone) -> str {
 /// Every logged set of every finished workout as a Strong-format CSV (kg), oldest first.
 pub fn export_csv(
     db: gymclaw.db.sqlite.Connection,
-) -> str needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> str needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let zone = gymclaw.domain.profile.get_profile(db)?.tz()
     let out = "Date,Workout Name,Duration,Exercise Name,Set Order,Weight,Reps,Distance,Seconds,Notes,Workout Notes,RPE\n"
     let w_rows = db.query(
@@ -1339,7 +1339,7 @@ test "strong and hevy exports parse to sets in kg" {
 }
 
 test "import joins plan history once, sets next weights, and export round-trips" {
-    provide { std.sys.Host, gymclaw.db.sqlite.Sqlite3, std.Unsafe } {
+    provide { std.sys.Host, gymclaw.db.sqlite.Sqlite3 } {
         let db = gymclaw.db.test_db()?
         defer db.close()
         let tpl = gymclaw.domain.templates.TemplateDef.from_json(gymclaw.json_util.parse("{\"id\":\"push\",\"name\":\"Push\",\"exercises\":[{\"id\":\"bench\",\"name\":\"Bench\",\"role\":\"press\",\"guide_id\":\"bench-press\",\"primary\":true,\"target_weight\":60,\"warmup_weight\":30}]}")?)?
@@ -1390,7 +1390,7 @@ test "import joins plan history once, sets next weights, and export round-trips"
 }
 
 test "assisted import keeps its load" {
-    provide { std.sys.Host, gymclaw.db.sqlite.Sqlite3, std.Unsafe } {
+    provide { std.sys.Host, gymclaw.db.sqlite.Sqlite3 } {
         let db = gymclaw.db.test_db()?
         defer db.close()
         let csv = "\"title\",\"start_time\",\"end_time\",\"description\",\"exercise_title\",\"superset_id\",\"exercise_notes\",\"set_index\",\"set_type\",\"weight_lbs\",\"reps\",\"distance_miles\",\"duration_seconds\",\"rpe\"\n\"Pull\",\"22 Dec 2025, 08:00\",\"22 Dec 2025, 08:37\",\"\",\"Assisted Pull-up\",,\"\",0,\"normal\",40,8,,0,\n\"Pull\",\"22 Dec 2025, 08:00\",\"22 Dec 2025, 08:37\",\"\",\"Assisted Pull-up\",,\"\",1,\"normal\",30,8,,0,\n"

@@ -15,7 +15,6 @@ pub layer AgentTurnRunner(
     std.sys.Random,
     gymclaw.db.sqlite.Sqlite3,
     gymclaw.agent.turnlog.SqliteSession,
-    std.Unsafe,
 } {
     fn run_turn(input: gymclaw.runtime.bot.TurnInput) -> gymclaw.runtime.bot.Outcome {
         let a_in = gymclaw.agent.TurnInput {
@@ -209,7 +208,7 @@ priv fn positional_args(args: [str], value_flags: [str]) -> Vec<str> {
 
 priv fn cmd_call(sub_args: [str]) -> std.json.Value needs {
     std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio,
-    gymclaw.db.sqlite.Sqlite3, std.Unsafe,
+    gymclaw.db.sqlite.Sqlite3,
 } fails { gymclaw.error.Error } {
     let pos = positional_args(sub_args, ["--now", "--request-id"])
     if pos.is_empty() {
@@ -270,7 +269,7 @@ priv fn cmd_call(sub_args: [str]) -> std.json.Value needs {
 
 priv fn cmd_doctor() -> std.json.Value needs {
     std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, http.Client,
-    gymclaw.db.sqlite.Sqlite3, std.Unsafe,
+    gymclaw.db.sqlite.Sqlite3,
 } {
     let (_, db_path) = gymclaw.config.paths()
     let db_exists = std.sys.Fs.exists(db_path) ?? false
@@ -369,7 +368,7 @@ priv fn cmd_doctor() -> std.json.Value needs {
 
 priv fn cmd_serve() needs {
     http.Client, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs,
-    std.sys.Random, std.sys.Stdio, gymclaw.db.sqlite.Sqlite3, gymclaw.agent.turnlog.SqliteSession, std.Unsafe,
+    std.sys.Random, std.sys.Stdio, gymclaw.db.sqlite.Sqlite3, gymclaw.agent.turnlog.SqliteSession,
 } fails { gymclaw.error.Error } {
     let cfg = gymclaw.config.from_env()?
     let conn = gymclaw.db.open(cfg.db_path)?
@@ -415,7 +414,7 @@ priv fn cmd_serve() needs {
 priv fn dispatch(args: [str]) -> u8 needs {
     http.Client, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs,
     std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio,
-    gymclaw.db.sqlite.Sqlite3, gymclaw.agent.turnlog.SqliteSession, std.Unsafe,
+    gymclaw.db.sqlite.Sqlite3, gymclaw.agent.turnlog.SqliteSession,
 } {
     if args.is_empty() || args[0] == "-h" || args[0] == "--help" || args[0] == "help" {
         write_stdout(usage_text())
@@ -707,7 +706,6 @@ pub fn main() -> u8 {
         http.ClientFetch(http.ClientFetchConfig.default()),
         gymclaw.db.sqlite.Sqlite3,
         gymclaw.agent.turnlog.SqliteSession,
-        std.Unsafe,
     } {
         let args = std.os.args()
         dispatch(args.view_of())

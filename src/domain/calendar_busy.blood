@@ -6,7 +6,7 @@ pub fn personal_blocks(
     db: gymclaw.db.sqlite.Connection,
     start: gymclaw.time.Ts,
     end: gymclaw.time.Ts,
-) -> Vec<gymclaw.domain.availability.Interval> needs { gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> Vec<gymclaw.domain.availability.Interval> needs { gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let rows = db.query(
         "SELECT start_at, end_at FROM personal_busy_interval WHERE start_at < ?1 AND end_at > ?2 ORDER BY rowid",
         [gymclaw.db.sqlite.val_ts(end), gymclaw.db.sqlite.val_ts(start)],
@@ -26,7 +26,7 @@ pub fn busy_intervals(
     db: gymclaw.db.sqlite.Connection,
     start: gymclaw.time.Ts,
     end: gymclaw.time.Ts,
-) -> Vec<gymclaw.domain.availability.Interval> needs { gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> Vec<gymclaw.domain.availability.Interval> needs { gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let result = gymclaw.domain.availability.blocks(db, start, end)?
     let personal = personal_blocks(db, start, end)?
     for i in 0..personal.len() {
@@ -36,7 +36,7 @@ pub fn busy_intervals(
 }
 
 test "busy_intervals merges availability blocks and personal calendar intervals" {
-    provide { std.sys.Host, gymclaw.db.sqlite.Sqlite3, std.Unsafe } {
+    provide { std.sys.Host, gymclaw.db.sqlite.Sqlite3 } {
         let db = gymclaw.db.test_db()?
         defer db.close()
         let base = gymclaw.time.Ts.parse("2026-10-12T08:00:00+00:00", .None)?

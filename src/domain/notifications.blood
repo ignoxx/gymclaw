@@ -50,7 +50,7 @@ pub fn schedule_session_jobs(
     db: gymclaw.db.sqlite.Connection,
     session: gymclaw.db.models.PlannedSession,
     now: gymclaw.time.Ts,
-) needs { std.sys.Env, std.sys.Clock, std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) needs { std.sys.Env, std.sys.Clock, std.sys.Random, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     if session.status != gymclaw.db.models.SessionStatus.Committed {
         return
     }
@@ -159,7 +159,7 @@ pub fn schedule_session_jobs(
 }
 
 test "schedule_session_jobs reconciles revisions, reminders, and blocks" {
-    provide { std.sys.Host, gymclaw.db.sqlite.Sqlite3, std.Unsafe } {
+    provide { std.sys.Host, gymclaw.db.sqlite.Sqlite3 } {
         let db = gymclaw.db.test_db()?
         defer db.close()
         let now = gymclaw.time.Ts.parse("2026-10-12T08:00:00Z", .None)?

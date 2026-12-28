@@ -28,7 +28,7 @@ pub fn Authority.to_json(a: Authority) -> std.json.Value {
     ])
 }
 
-priv fn get_runtime_settings(db: gymclaw.db.sqlite.Connection) -> Option<gymclaw.db.models.RuntimeSettings> needs { gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+priv fn get_runtime_settings(db: gymclaw.db.sqlite.Connection) -> Option<gymclaw.db.models.RuntimeSettings> needs { gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     match db.query_opt("SELECT id, recipient, enabled, crowd_polling_enabled FROM runtime_settings WHERE id = 1", [])? {
         .Some(r) => .Some(gymclaw.db.models.RuntimeSettings {
             id: r.get_i64(0)?,
@@ -40,7 +40,7 @@ priv fn get_runtime_settings(db: gymclaw.db.sqlite.Connection) -> Option<gymclaw
     }
 }
 
-priv fn planning_template(db: gymclaw.db.sqlite.Connection) -> Option<str> needs { gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+priv fn planning_template(db: gymclaw.db.sqlite.Connection) -> Option<str> needs { gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     match db.query_opt("SELECT split_json FROM onboarding_state WHERE id = 1", [])? {
         .Some(r) => {
             let v = r.get_json(0)?
@@ -54,7 +54,7 @@ priv fn planning_template(db: gymclaw.db.sqlite.Connection) -> Option<str> needs
 }
 
 /// What the runtime may do: send (enabled), plan with which template, poll the gym.
-pub fn runtime_authority(db: gymclaw.db.sqlite.Connection) -> Authority needs { gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+pub fn runtime_authority(db: gymclaw.db.sqlite.Connection) -> Authority needs { gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let tpl = planning_template(db)?
     match get_runtime_settings(db)? {
         .None => Authority {
@@ -110,7 +110,7 @@ pub fn resolve_delivery(
     delivery_id: str,
     sent: bool,
     now: gymclaw.time.Ts,
-) -> std.json.Value needs { std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> std.json.Value needs { std.sys.Random, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let Some(r) = db.query_opt(
         "SELECT id, notification_job_id, agent_event_id, recipient, message, result_json, status, created_at, handled_at, external_message_id FROM notification_delivery WHERE id = ?1",
         [gymclaw.db.sqlite.val_text(delivery_id)],
@@ -165,7 +165,7 @@ pub fn resolve_delivery(
     delivery_data(updated)
 }
 
-priv fn settings_or_err(cx: gymclaw.tools.Ctx) -> gymclaw.db.models.RuntimeSettings needs { gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+priv fn settings_or_err(cx: gymclaw.tools.Ctx) -> gymclaw.db.models.RuntimeSettings needs { gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     match get_runtime_settings(cx.db)? {
         .Some(s) => s
         .None => fail gymclaw.error.domain("RUNTIME_NOT_CONFIGURED", "No runtime authority configured")
@@ -175,7 +175,7 @@ priv fn settings_or_err(cx: gymclaw.tools.Ctx) -> gymclaw.db.models.RuntimeSetti
 pub fn run_deliveries(
     cx: gymclaw.tools.Ctx,
     args: std.json.Value,
-) -> std.json.Value needs { gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> std.json.Value needs { gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let status_opt = gymclaw.tools.opt_str_field("deliveries", args, "status")?
     let rows = match status_opt {
         .Some(s) => {
@@ -205,7 +205,7 @@ pub fn run_deliveries(
 pub fn run_delivery_resolve(
     cx: gymclaw.tools.Ctx,
     args: std.json.Value,
-) -> std.json.Value needs { std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> std.json.Value needs { std.sys.Random, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let delivery_id = gymclaw.tools.req_str_field("delivery_resolve", args, "delivery_id")?
     let outcome = gymclaw.tools.req_str_field("delivery_resolve", args, "outcome")?
     let sent = match outcome {
@@ -218,7 +218,7 @@ pub fn run_delivery_resolve(
 
 pub fn run_runtime_status(
     cx: gymclaw.tools.Ctx,
-) -> std.json.Value needs { gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> std.json.Value needs { gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let authority = runtime_authority(cx.db)?
     let pending = cx.db.query_i64("SELECT count(*) FROM notification_delivery WHERE status = 'PENDING'", [])?
     let sending = cx.db.query_i64("SELECT count(*) FROM notification_delivery WHERE status = 'SENDING'", [])?
@@ -249,7 +249,7 @@ pub fn run_runtime_status(
 
 pub fn run_runtime_pause(
     cx: gymclaw.tools.Ctx,
-) -> std.json.Value needs { gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> std.json.Value needs { gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let _ = settings_or_err(cx)?
     let _ = cx.db.execute("UPDATE runtime_settings SET enabled = 0 WHERE id = 1", [])?
     runtime_authority(cx.db)?.to_json()
@@ -258,7 +258,7 @@ pub fn run_runtime_pause(
 pub fn run_runtime_resume(
     cx: gymclaw.tools.Ctx,
     args: std.json.Value,
-) -> std.json.Value needs { gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> std.json.Value needs { gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let owner_asked = gymclaw.tools.req_bool_field("runtime_resume", args, "owner_asked")?
     let crowd_polling = gymclaw.tools.opt_bool_field("runtime_resume", args, "crowd_polling")?
     if !owner_asked || cx.background() {
@@ -293,7 +293,7 @@ pub fn run_runtime_resume(
 pub fn run_delivery(
     cx: gymclaw.tools.Ctx,
     args: std.json.Value,
-) -> std.json.Value needs { std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> std.json.Value needs { std.sys.Random, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let action = gymclaw.tools.req_str_field("delivery", args, "action")?
     match action {
         "list" => run_deliveries(cx, args)?
@@ -305,7 +305,7 @@ pub fn run_delivery(
 pub fn run_runtime(
     cx: gymclaw.tools.Ctx,
     args: std.json.Value,
-) -> std.json.Value needs { gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> std.json.Value needs { gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let action = gymclaw.tools.req_str_field("runtime", args, "action")?
     match action {
         "pause" => run_runtime_pause(cx)?
@@ -456,7 +456,7 @@ pub fn call_tool(
     cx: gymclaw.tools.Ctx,
     name: str,
     args: std.json.Value,
-) -> Option<std.json.Value> needs { std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> Option<std.json.Value> needs { std.sys.Random, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     match name {
         "delivery" => .Some(run_delivery(cx, args)?)
         "runtime" => .Some(run_runtime(cx, args)?)
@@ -470,7 +470,7 @@ pub fn call_tool(
 }
 
 test "resume needs the owner" {
-    provide { std.sys.Host, gymclaw.db.sqlite.Sqlite3, std.Unsafe } {
+    provide { std.sys.Host, gymclaw.db.sqlite.Sqlite3 } {
         let db = gymclaw.db.test_db()?
         defer db.close()
         let _ = db.execute("INSERT INTO runtime_settings (id, recipient, enabled, crowd_polling_enabled) VALUES (1, '42', 1, 0)", [])?

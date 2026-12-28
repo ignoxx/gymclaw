@@ -33,7 +33,7 @@ pub fn evidence(
     conn: gymclaw.db.sqlite.Connection,
     now: gymclaw.time.Ts,
     tz: time.TimeZone,
-) -> Vec<Point> needs { gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> Vec<Point> needs { gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let since = now.hours(-24 * HISTORY_DAYS)
     let points: Vec<Point> = []
 
@@ -128,7 +128,7 @@ pub fn affinity(points: [Point], minute: f64) -> f64 {
 }
 
 test "a chain of moves counts its ends" {
-    provide { std.sys.Host, gymclaw.db.sqlite.Sqlite3, std.Unsafe } {
+    provide { std.sys.Host, gymclaw.db.sqlite.Sqlite3 } {
         let conn = gymclaw.db.test_db()?
         defer conn.close()
         let now = gymclaw.time.Ts.parse("2026-10-11T12:00:00+00:00", .None)?

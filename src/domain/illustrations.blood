@@ -711,7 +711,7 @@ priv fn sorted_words_key(name: str) -> str {
 /// `scripts/new-illustration`, plan exercises first, then by logged sets. Not missing: a logged
 /// exercise whose plan entry (same id) has a picture (early workouts predate guide_ids), a name that
 /// is a catalog name in other words ("Triceps pushdown"), and the demo plan.
-pub fn Catalog.missing(cat: Catalog, conn: gymclaw.db.sqlite.Connection) -> Vec<Missing> needs { gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+pub fn Catalog.missing(cat: Catalog, conn: gymclaw.db.sqlite.Connection) -> Vec<Missing> needs { gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let pictured: Set<str> = Set.new()
     let named: Set<str> = Set.new()
     for i in 0..cat.slugs.len() {
@@ -932,7 +932,7 @@ pub fn primary_muscle(guide_id: Option<str>) -> Option<str> needs { std.sys.Env,
     Catalog.load()?.primary_muscle(guide_id)
 }
 
-pub fn missing(conn: gymclaw.db.sqlite.Connection) -> Vec<Missing> needs { std.sys.Env, std.sys.Fs, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+pub fn missing(conn: gymclaw.db.sqlite.Connection) -> Vec<Missing> needs { std.sys.Env, std.sys.Fs, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     Catalog.load()?.missing(conn)?
 }
 
@@ -1004,7 +1004,7 @@ test "other apps names match the catalog" {
 }
 
 test "missing lists plan and logged exercises without a picture" {
-    provide { std.sys.Host, gymclaw.db.sqlite.Sqlite3, std.Unsafe } {
+    provide { std.sys.Host, gymclaw.db.sqlite.Sqlite3 } {
         let cat = Catalog.load()?
         let conn = gymclaw.db.test_db()?
         defer conn.close()

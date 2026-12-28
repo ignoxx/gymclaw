@@ -398,7 +398,7 @@ priv fn is_secret_table(name: str) -> bool {
 /// Read them with `changes` before the transaction commits, and call `session.close()`.
 pub fn record(
     conn: gymclaw.db.sqlite.Connection,
-) -> Session needs { gymclaw.db.sqlite.Sqlite3, SqliteSession, std.Unsafe } fails { gymclaw.error.Error } {
+) -> Session needs { gymclaw.db.sqlite.Sqlite3, SqliteSession } fails { gymclaw.error.Error } {
     let tables = conn.query(
         "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'",
         [],
@@ -434,21 +434,16 @@ pub fn record(
     }
 }
 
-priv fn read_raw_bytes(addr: u64, len: u64) -> Vec<u8> needs { std.Unsafe } {
-    let out: Vec<u8> = Vec.with_capacity(len)
+priv fn read_raw_bytes(addr: u64, len: u64) -> Vec<u8> needs { gymclaw.db.sqlite.Sqlite3 } {
     if len == 0 || addr == 0 {
-        return out
+        return []
     }
-    let p = std.ffi.Ptr.from_raw<u8>(addr)
-    let i: u64 = 0
-    while i < len {
-        out.push(p.read_at(i))
-        i += 1
-    }
+    let out = Vec.filled<u8>(len, 0u8)
+    let _ = gymclaw.db.sqlite.Sqlite3.copy_bytes(addr, mut out.items.slice_mut(0, len), len)
     out
 }
 
-priv fn sqlite_val_to_json(val: u64) -> std.json.Value needs { SqliteSession, std.Unsafe } {
+priv fn sqlite_val_to_json(val: u64) -> std.json.Value needs { gymclaw.db.sqlite.Sqlite3, SqliteSession } {
     if val == 0 {
         return gymclaw.json_util.null_val()
     }
@@ -464,17 +459,11 @@ priv fn sqlite_val_to_json(val: u64) -> std.json.Value needs { SqliteSession, st
         if nbytes <= 0 {
             gymclaw.json_util.str_val("")
         } else {
-            match SqliteSession.value_text(val) {
-                .Some(p) => {
-                    let raw: Vec<u8> = Vec.with_capacity(nbytes.to_u64())
-                    for i in 0..nbytes.to_u64() {
-                        raw.push(p.read_at(i))
-                    }
-                    let text = try { std.text.from_utf8(raw)? } catch { _ => "" }
-                    gymclaw.json_util.str_val(text)
-                }
-                .None => gymclaw.json_util.str_val("")
-            }
+            let n = nbytes.to_u64()
+            let raw = Vec.filled<u8>(n, 0u8)
+            let _ = gymclaw.db.sqlite.Sqlite3.value_copy(val, mut raw.items.slice_mut(0, n), n)
+            let text = try { std.text.from_utf8(raw)? } catch { _ => "" }
+            gymclaw.json_util.str_val(text)
         }
     } else {
         let nbytes = SqliteSession.value_bytes(val)
@@ -485,7 +474,7 @@ priv fn sqlite_val_to_json(val: u64) -> std.json.Value needs { SqliteSession, st
 /// What a recording changed: `{rows: [{table, op, pk}], changeset, inverse}` (both base64), or None.
 pub fn changes(
     session: Session,
-) -> Option<std.json.Value> needs { SqliteSession, std.Unsafe } fails { gymclaw.error.Error } {
+) -> Option<std.json.Value> needs { gymclaw.db.sqlite.Sqlite3, SqliteSession } fails { gymclaw.error.Error } {
     let n_cs: i32 = 0
     let p_cs: u64 = 0
     let rc = SqliteSession.session_changeset(session.handle, mut n_cs, mut p_cs)
@@ -553,8 +542,9 @@ pub fn changes(
         }
         let pk_vals: Vec<std.json.Value> = []
         if pk_ptr is .Some(p) {
-            for col in 0..pk_ncol.to_u64() {
-                if p.read_at(col) != 0u8 {
+            let pk_flags = read_raw_bytes(p.raw(), pk_ncol.to_u64())
+            for col in 0..pk_flags.len() {
+                if pk_flags[col] != 0u8 {
                     let val_handle: u64 = 0
                     let vrc = if op_code == SQLITE_INSERT {
                         SqliteSession.changeset_new(iter, col.to_i32(), mut val_handle)
@@ -591,7 +581,7 @@ pub fn changes(
     ]))
 }
 
-priv fn sqlite_val_to_sqlval(val: u64) -> gymclaw.db.sqlite.SqlVal needs { SqliteSession, std.Unsafe } {
+priv fn sqlite_val_to_sqlval(val: u64) -> gymclaw.db.sqlite.SqlVal needs { gymclaw.db.sqlite.Sqlite3, SqliteSession } {
     if val == 0 {
         return gymclaw.db.sqlite.val_null()
     }
@@ -607,33 +597,21 @@ priv fn sqlite_val_to_sqlval(val: u64) -> gymclaw.db.sqlite.SqlVal needs { Sqlit
         if nbytes <= 0 {
             gymclaw.db.sqlite.val_text("")
         } else {
-            match SqliteSession.value_text(val) {
-                .Some(p) => {
-                    let raw: Vec<u8> = Vec.with_capacity(nbytes.to_u64())
-                    for i in 0..nbytes.to_u64() {
-                        raw.push(p.read_at(i))
-                    }
-                    let text = try { std.text.from_utf8(raw)? } catch { _ => "" }
-                    gymclaw.db.sqlite.val_text(text)
-                }
-                .None => gymclaw.db.sqlite.val_text("")
-            }
+            let n = nbytes.to_u64()
+            let raw = Vec.filled<u8>(n, 0u8)
+            let _ = gymclaw.db.sqlite.Sqlite3.value_copy(val, mut raw.items.slice_mut(0, n), n)
+            let text = try { std.text.from_utf8(raw)? } catch { _ => "" }
+            gymclaw.db.sqlite.val_text(text)
         }
     } else {
         let nbytes = SqliteSession.value_bytes(val)
         if nbytes <= 0 {
             gymclaw.db.sqlite.SqlVal.Blob([])
         } else {
-            match SqliteSession.value_blob(val) {
-                .Some(p) => {
-                    let raw: Vec<u8> = Vec.with_capacity(nbytes.to_u64())
-                    for i in 0..nbytes.to_u64() {
-                        raw.push(p.read_at(i))
-                    }
-                    gymclaw.db.sqlite.SqlVal.Blob(move raw)
-                }
-                .None => gymclaw.db.sqlite.SqlVal.Blob([])
-            }
+            let n = nbytes.to_u64()
+            let raw = Vec.filled<u8>(n, 0u8)
+            let _ = gymclaw.db.sqlite.Sqlite3.value_copy(val, mut raw.items.slice_mut(0, n), n)
+            gymclaw.db.sqlite.SqlVal.Blob(move raw)
         }
     }
 }
@@ -646,7 +624,7 @@ priv fn apply_changeset_strict(
     conn: gymclaw.db.sqlite.Connection,
     cs: [u8],
     run: str,
-) needs { gymclaw.db.sqlite.Sqlite3, SqliteSession, std.Unsafe } fails { gymclaw.error.Error } {
+) needs { gymclaw.db.sqlite.Sqlite3, SqliteSession } fails { gymclaw.error.Error } {
     let iter: u64 = 0
     let src = SqliteSession.changeset_start(mut iter, cs.len().to_i32(), cs)
     if src != SQLITE_OK || iter == 0 {
@@ -758,7 +736,7 @@ pub fn rewind(
     conn: gymclaw.db.sqlite.Connection,
     events: [std.json.Value],
     run: str,
-) -> u64 needs { gymclaw.db.sqlite.Sqlite3, SqliteSession, std.Unsafe } fails { gymclaw.error.Error } {
+) -> u64 needs { gymclaw.db.sqlite.Sqlite3, SqliteSession } fails { gymclaw.error.Error } {
     let found_run = false
     for i in 0..events.len() {
         if gymclaw.json_util.get_str(events[i], "run") == .Some(run.clone()) {
@@ -865,7 +843,7 @@ test "turnlog writes jsonl and deduplicates blobs" {
 }
 
 test "changes rewind and skip secrets" {
-    provide { std.sys.Host, gymclaw.db.sqlite.Sqlite3, SqliteSession, std.Unsafe } {
+    provide { std.sys.Host, gymclaw.db.sqlite.Sqlite3, SqliteSession } {
         let db = gymclaw.db.test_db()?
         defer db.close()
         let _ = db.execute(

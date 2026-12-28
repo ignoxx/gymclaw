@@ -114,7 +114,7 @@ pub fn planner_inputs(
     db: gymclaw.db.sqlite.Connection,
     week_start: std.time.Date,
     profile: gymclaw.domain.profile.Profile,
-) -> gymclaw.domain.planning.Inputs needs { std.sys.Fs, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> gymclaw.domain.planning.Inputs needs { std.sys.Fs, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let tz = profile.tz()
     let start = midnight_ts(std.time.add_days(week_start, -1), tz)?
     let end = midnight_ts(std.time.add_days(week_start, 8), tz)?
@@ -181,7 +181,7 @@ pub fn draft_week(
     template_id: Option<str>,
     rotate: bool,
     fixture_signals: [gymclaw.domain.planning.SlotSignal],
-) -> Draft needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> Draft needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let week_str = std.time.format_date(week_start)
     let request = gymclaw.json_util.obj_val([
         ("week_start", gymclaw.json_util.str_val(week_str)),
@@ -273,7 +273,7 @@ priv struct RotSlot {
 pub fn rotation(
     db: gymclaw.db.sqlite.Connection,
     mut new_sessions: Vec<gymclaw.db.models.PlannedSession>,
-) needs { gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) needs { gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let ob_row = db.query_opt("SELECT split_json FROM onboarding_state WHERE id = 1", [])?
     let split: Vec<str> = []
     if ob_row is .Some(r) {
@@ -362,7 +362,7 @@ pub fn rotation(
     }
 }
 
-priv fn insert_short_template(db: gymclaw.db.sqlite.Connection) needs { std.sys.Clock, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+priv fn insert_short_template(db: gymclaw.db.sqlite.Connection) needs { std.sys.Clock, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let raw = """
         {"id":"short","name":"Short","exercises":[{"id":"bench","name":"Bench","role":"press","primary":true,"working_sets":2,"target_weight":80,"warmup_weight":50}]}
         """
@@ -377,7 +377,7 @@ priv fn test_week() -> std.time.Date {
 }
 
 test "busy block and locked session preserved" {
-    provide { std.sys.Host, gymclaw.db.sqlite.Sqlite3, std.Unsafe } {
+    provide { std.sys.Host, gymclaw.db.sqlite.Sqlite3 } {
         let db = gymclaw.db.test_db()?
         defer db.close()
         let _ = gymclaw.domain.profile.get_profile(db)?
@@ -413,7 +413,7 @@ test "busy block and locked session preserved" {
 }
 
 test "skipped slot is not refilled" {
-    provide { std.sys.Host, gymclaw.db.sqlite.Sqlite3, std.Unsafe } {
+    provide { std.sys.Host, gymclaw.db.sqlite.Sqlite3 } {
         let db = gymclaw.db.test_db()?
         defer db.close()
         insert_short_template(db)?
@@ -431,7 +431,7 @@ test "skipped slot is not refilled" {
 }
 
 test "replays a key stored by an older release" {
-    provide { std.sys.Host, gymclaw.db.sqlite.Sqlite3, std.Unsafe } {
+    provide { std.sys.Host, gymclaw.db.sqlite.Sqlite3 } {
         let db = gymclaw.db.test_db()?
         defer db.close()
         insert_short_template(db)?

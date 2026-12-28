@@ -53,7 +53,7 @@ priv fn load_workout(
     db: gymclaw.db.sqlite.Connection,
     workout_id: str,
     now: Option<gymclaw.time.Ts>,
-) -> gymclaw.db.models.WorkoutSession needs { gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> gymclaw.db.models.WorkoutSession needs { gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let Some(row) = db.query_opt(
         "SELECT id, planned_session_id, template_id, template_snapshot, last_action_at, started_at, started_by_button, completed_at, status, initial_eta, final_eta, actual_duration_seconds, crowd_feedback, waited_for_equipment_count FROM workout_session WHERE id = ?1",
         [gymclaw.db.sqlite.val_text(workout_id)],
@@ -131,7 +131,7 @@ priv fn ex_from_row(row: gymclaw.db.sqlite.Row) -> gymclaw.db.models.WorkoutExer
 priv fn exercises(
     db: gymclaw.db.sqlite.Connection,
     workout_id: str,
-) -> Vec<gymclaw.db.models.WorkoutExercise> needs { gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> Vec<gymclaw.db.models.WorkoutExercise> needs { gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let rows = db.query(
         "SELECT id, workout_session_id, exercise_id, position, status, planned_working_sets, rep_min, rep_max, target_weight, rest_seconds, substituted_from_exercise_id, deferred_reason, config_json FROM workout_exercise WHERE workout_session_id = ?1 ORDER BY position, id",
         [gymclaw.db.sqlite.val_text(workout_id)],
@@ -208,7 +208,7 @@ priv fn ex_muscle(
 priv fn working_count(
     db: gymclaw.db.sqlite.Connection,
     exercise_row_id: str,
-) -> i64 needs { gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> i64 needs { gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     db.query_i64(
         "SELECT count(*) FROM set_log WHERE workout_exercise_id = ?1 AND set_type = 'WORKING'",
         [gymclaw.db.sqlite.val_text(exercise_row_id)],
@@ -218,7 +218,7 @@ priv fn working_count(
 priv fn any_logs(
     db: gymclaw.db.sqlite.Connection,
     exercise_row_id: str,
-) -> bool needs { gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> bool needs { gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     db.query_i64(
         "SELECT count(*) FROM set_log WHERE workout_exercise_id = ?1",
         [gymclaw.db.sqlite.val_text(exercise_row_id)],
@@ -228,7 +228,7 @@ priv fn any_logs(
 priv fn warmup_pending(
     db: gymclaw.db.sqlite.Connection,
     e: gymclaw.db.models.WorkoutExercise,
-) -> bool needs { gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> bool needs { gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let req = gymclaw.json_util.get_bool(e.config_json, "warmup_required") ?? false
     if !req || e.target_weight <= 0.0 { return false }
     db.query_i64(
@@ -239,7 +239,7 @@ priv fn warmup_pending(
 
 priv fn logged_exercise_ids(
     db: gymclaw.db.sqlite.Connection,
-) -> Set<str> needs { gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> Set<str> needs { gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let rows = db.query(
         "SELECT DISTINCT e.exercise_id FROM workout_exercise e JOIN set_log s ON s.workout_exercise_id = e.id",
         [],
@@ -287,7 +287,7 @@ priv fn choose_next(
     db: gymclaw.db.sqlite.Connection,
     mut workout: gymclaw.db.models.WorkoutSession,
     prefer_muscle: Option<str>,
-) needs { std.sys.Env, std.sys.Fs, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) needs { std.sys.Env, std.sys.Fs, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let rows = exercises(db, workout.id)?
     let ready: Vec<u64> = []
     for i in 0..rows.len() {
@@ -337,7 +337,7 @@ priv fn make_exercise(
     position: i64,
     warmup: bool,
     working_sets_opt: Option<i64>,
-) -> gymclaw.db.models.WorkoutExercise needs { std.sys.Env, std.sys.Clock, std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> gymclaw.db.models.WorkoutExercise needs { std.sys.Env, std.sys.Clock, std.sys.Random, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let prof = gymclaw.domain.profile.get_profile(db)?
     let prog_weight: Option<f64> = match db.query_opt(
         "SELECT next_weight FROM exercise_progression WHERE exercise_id = ?1",
@@ -399,7 +399,7 @@ priv fn touch(
     db: gymclaw.db.sqlite.Connection,
     mut workout: gymclaw.db.models.WorkoutSession,
     now: gymclaw.time.Ts,
-) -> std.json.Value needs { gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> std.json.Value needs { gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     workout.last_action_at = .Some(now)
     update_workout(db, workout)?
     let rows = exercises(db, workout.id)?
@@ -443,7 +443,7 @@ priv fn mutate(
     intent: std.json.Value,
     now: gymclaw.time.Ts,
     action: () -> std.json.Value from { action } fails E,
-) -> std.json.Value needs { std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error, E } {
+) -> std.json.Value needs { std.sys.Random, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error, E } {
     if request_id.is_empty() || request_id.len() > 200 {
         fail gymclaw.error.domain("REQUEST_ID_REQUIRED", "Mutation requires request ID (1\u{2013}200 characters)")
     }
@@ -491,7 +491,7 @@ priv fn mutate(
 priv fn active_exercise(
     db: gymclaw.db.sqlite.Connection,
     workout_id: str,
-) -> gymclaw.db.models.WorkoutExercise needs { gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> gymclaw.db.models.WorkoutExercise needs { gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let rows = exercises(db, workout_id)?
     for i in 0..rows.len() {
         if rows[i].status == gymclaw.db.models.ExerciseStatus.Active {
@@ -506,7 +506,7 @@ pub fn find_exercise(
     db: gymclaw.db.sqlite.Connection,
     workout_id: str,
     exercise_id: Option<str>,
-) -> gymclaw.db.models.WorkoutExercise needs { gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> gymclaw.db.models.WorkoutExercise needs { gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let Some(eid) = exercise_id else { return active_exercise(db, workout_id)? }
     let rows = exercises(db, workout_id)?
     for i in 0..rows.len() {
@@ -550,7 +550,7 @@ pub fn machine_busy(
     exercise_id: Option<str>,
     now: gymclaw.time.Ts,
     request_id: str,
-) -> std.json.Value needs { std.sys.Env, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> std.json.Value needs { std.sys.Env, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let intent = gymclaw.json_util.obj_val([
         ("workout_id", gymclaw.json_util.str_val(workout_id)),
         ("exercise_id", gymclaw.json_util.opt_str_val(exercise_id)),
@@ -584,7 +584,7 @@ pub fn machine_free(
     exercise_id: str,
     now: gymclaw.time.Ts,
     request_id: str,
-) -> std.json.Value needs { std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> std.json.Value needs { std.sys.Random, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let intent = gymclaw.json_util.obj_val([
         ("workout_id", gymclaw.json_util.str_val(workout_id)),
         ("exercise_id", gymclaw.json_util.str_val(exercise_id)),
@@ -627,7 +627,7 @@ pub fn machine_free(
 priv fn swapped_away(
     db: gymclaw.db.sqlite.Connection,
     workout_id: str,
-) -> Vec<gymclaw.db.models.WorkoutExercise> needs { gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> Vec<gymclaw.db.models.WorkoutExercise> needs { gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let rows: Vec<gymclaw.db.models.WorkoutExercise> = []
     let all = exercises(db, workout_id)?
     for i in 0..all.len() {
@@ -677,7 +677,7 @@ priv fn replacement_spec(
     workout: gymclaw.db.models.WorkoutSession,
     original: gymclaw.db.models.WorkoutExercise,
     substitute_id: str,
-) -> gymclaw.domain.templates.ExerciseSpec needs { std.sys.Env, std.sys.Fs, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> gymclaw.domain.templates.ExerciseSpec needs { std.sys.Env, std.sys.Fs, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let away = swapped_away(db, workout.id)?
     for i in 0..away.len() {
         if away[i].exercise_id == substitute_id {
@@ -717,7 +717,7 @@ pub fn substitute(
     substitute_id: str,
     now: gymclaw.time.Ts,
     request_id: str,
-) -> std.json.Value needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> std.json.Value needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let intent = gymclaw.json_util.obj_val([
         ("workout_id", gymclaw.json_util.str_val(workout_id)),
         ("exercise_id", gymclaw.json_util.str_val(exercise_id)),
@@ -796,7 +796,7 @@ priv fn swap_context(
     db: gymclaw.db.sqlite.Connection,
     workout_id: str,
     exercise_id: Option<str>,
-) -> SwapContext needs { std.sys.Env, std.sys.Fs, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> SwapContext needs { std.sys.Env, std.sys.Fs, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let workout = load_workout(db, workout_id, .None)?
     let exercise = find_exercise(db, workout_id, exercise_id)?
     let earlier = swapped_away(db, workout_id)?
@@ -897,7 +897,7 @@ pub fn alternatives(
     workout_id: str,
     exercise_id: Option<str>,
     limit: u64,
-) -> Vec<SwapOption> needs { std.sys.Env, std.sys.Fs, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> Vec<SwapOption> needs { std.sys.Env, std.sys.Fs, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let ctx = swap_context(db, workout_id, exercise_id)?
     let top = ctx.top
     if ctx.picture is .Some(pic) {
@@ -918,7 +918,7 @@ pub fn tiered_alternatives(
     db: gymclaw.db.sqlite.Connection,
     workout_id: str,
     exercise_id: Option<str>,
-) -> SwapTiers needs { std.sys.Env, std.sys.Fs, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> SwapTiers needs { std.sys.Env, std.sys.Fs, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let ctx = swap_context(db, workout_id, exercise_id)?
     let top = ctx.top
     let exclude = ctx.exclude
@@ -972,7 +972,7 @@ pub fn next_exercise(
     exercise_id: str,
     now: gymclaw.time.Ts,
     request_id: str,
-) -> std.json.Value needs { std.sys.Env, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> std.json.Value needs { std.sys.Env, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let intent = gymclaw.json_util.obj_val([
         ("workout_id", gymclaw.json_util.str_val(workout_id)),
         ("exercise_id", gymclaw.json_util.str_val(exercise_id)),
@@ -1002,7 +1002,7 @@ pub fn skip_exercise(
     reason: str,
     now: gymclaw.time.Ts,
     request_id: str,
-) -> std.json.Value needs { std.sys.Env, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> std.json.Value needs { std.sys.Env, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     if reason.trim().is_empty() {
         fail gymclaw.error.domain("REASON_REQUIRED", "Explicit skip requires reason")
     }
@@ -1040,7 +1040,7 @@ priv fn remember_swap(
     template_id: str,
     original_id: str,
     replacement: gymclaw.domain.templates.ExerciseSpec,
-) needs { std.sys.Clock, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) needs { std.sys.Clock, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let tpl = gymclaw.domain.templates.get_template(db, template_id)?
     let idx: Option<u64> = .None
     for i in 0..tpl.exercises.len() {
@@ -1056,7 +1056,7 @@ priv fn resolve_exercise(
     workout: gymclaw.db.models.WorkoutSession,
     query: str,
     current: Option<gymclaw.db.models.WorkoutExercise>,
-) -> (Option<gymclaw.db.models.WorkoutExercise>, gymclaw.domain.templates.ExerciseSpec) needs { std.sys.Env, std.sys.Fs, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> (Option<gymclaw.db.models.WorkoutExercise>, gymclaw.domain.templates.ExerciseSpec) needs { std.sys.Env, std.sys.Fs, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let key = std.text.ascii_lower_str(query.trim())
     let rows = exercises(db, workout.id)?
     let row_keys: Vec<(Option<str>, Option<str>, Option<str>)> = []
@@ -1166,7 +1166,7 @@ priv fn apply_switch(
     query: str,
     remember: bool,
     now: gymclaw.time.Ts,
-) -> std.json.Value needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> std.json.Value needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let workout = load_workout(db, workout_id, .Some(now))?
     ensure_running(workout)?
     let rows = exercises(db, workout_id)?
@@ -1260,7 +1260,7 @@ pub fn switch_to(
     remember: bool,
     now: gymclaw.time.Ts,
     request_id: str,
-) -> std.json.Value needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> std.json.Value needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let intent = gymclaw.json_util.obj_val([
         ("workout_id", gymclaw.json_util.str_val(workout_id)),
         ("to", gymclaw.json_util.str_val(query)),
@@ -1287,7 +1287,7 @@ priv fn select_relabel_target(
     db: gymclaw.db.sqlite.Connection,
     workout_id: str,
     which: Option<str>,
-) -> (gymclaw.db.models.WorkoutExercise, bool) needs { gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> (gymclaw.db.models.WorkoutExercise, bool) needs { gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let all = exercises(db, workout_id)?
     let rows: Vec<gymclaw.db.models.WorkoutExercise> = []
     let lasts: Vec<Option<gymclaw.time.Ts>> = []
@@ -1364,7 +1364,7 @@ pub fn relabel(
     which: Option<str>,
     now: gymclaw.time.Ts,
     request_id: str,
-) -> std.json.Value needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> std.json.Value needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let intent = gymclaw.json_util.obj_val([
         ("workout_id", gymclaw.json_util.str_val(workout_id)),
         ("to", gymclaw.json_util.str_val(query)),
@@ -1480,7 +1480,7 @@ priv fn seed_workout(
     tpl: gymclaw.domain.templates.TemplateDef,
     wid: str,
     t0: gymclaw.time.Ts,
-) needs { std.sys.Env, std.sys.Clock, std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) needs { std.sys.Env, std.sys.Clock, std.sys.Random, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let _ = gymclaw.domain.templates.upsert_template(db, tpl.clone())?
     let _ = db.execute(
         "INSERT INTO workout_session (id, template_id, template_snapshot, last_action_at, started_at, started_by_button, status, waited_for_equipment_count) VALUES (?1, ?2, ?3, ?4, ?4, 0, 'SET_ACTIVE', 0)",
@@ -1501,7 +1501,7 @@ priv fn seed_workout(
 }
 
 test "swap alternatives, partial volume substitution, machine_busy, machine_free, and skip" {
-    provide { std.sys.Host, gymclaw.db.sqlite.Sqlite3, std.Unsafe } {
+    provide { std.sys.Host, gymclaw.db.sqlite.Sqlite3 } {
         let db = gymclaw.db.test_db()?
         defer db.close()
         let t0 = gymclaw.time.Ts.parse("2026-10-12T10:00:00+00:00", .None)?
@@ -1544,7 +1544,7 @@ test "swap alternatives, partial volume substitution, machine_busy, machine_free
 }
 
 test "mid-workout switch rejects ambiguous variants and relabel switches zero-set active" {
-    provide { std.sys.Host, gymclaw.db.sqlite.Sqlite3, std.Unsafe } {
+    provide { std.sys.Host, gymclaw.db.sqlite.Sqlite3 } {
         let db = gymclaw.db.test_db()?
         defer db.close()
         let t0 = gymclaw.time.Ts.parse("2026-10-12T10:00:00+00:00", .None)?

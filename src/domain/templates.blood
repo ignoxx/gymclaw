@@ -865,7 +865,7 @@ pub fn TemplateDef.from_json(v: std.json.Value) -> TemplateDef fails { gymclaw.e
 }
 
 /// Save a whole template (new or replacing its id). Normalizes informal muscles and validates.
-pub fn upsert_template(db: gymclaw.db.sqlite.Connection, template: TemplateDef) -> std.json.Value needs { std.sys.Clock, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+pub fn upsert_template(db: gymclaw.db.sqlite.Connection, template: TemplateDef) -> std.json.Value needs { std.sys.Clock, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let tpl = template.clone()
     for i in 0..tpl.exercises.len() {
         if tpl.exercises[i].muscle is .Some(m) {
@@ -900,7 +900,7 @@ pub fn upsert_template(db: gymclaw.db.sqlite.Connection, template: TemplateDef) 
     def_val
 }
 
-pub fn template_ids(db: gymclaw.db.sqlite.Connection) -> Vec<str> needs { gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+pub fn template_ids(db: gymclaw.db.sqlite.Connection) -> Vec<str> needs { gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let rows = db.query("SELECT id FROM workout_template ORDER BY id", [])?
     let out: Vec<str> = []
     for i in 0..rows.len() {
@@ -909,7 +909,7 @@ pub fn template_ids(db: gymclaw.db.sqlite.Connection) -> Vec<str> needs { gymcla
     out
 }
 
-pub fn get_template(db: gymclaw.db.sqlite.Connection, template_id: str) -> TemplateDef needs { gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+pub fn get_template(db: gymclaw.db.sqlite.Connection, template_id: str) -> TemplateDef needs { gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let Some(row) = db.query_opt("SELECT definition_json FROM workout_template WHERE id = ?1", [gymclaw.db.sqlite.val_text(template_id)])? else {
         let ids = std.text.join(template_ids(db)?, ", ")
         fail gymclaw.error.domain("TEMPLATE_UNKNOWN", "Unknown workout template: $template_id. Templates: $ids")
@@ -918,7 +918,7 @@ pub fn get_template(db: gymclaw.db.sqlite.Connection, template_id: str) -> Templ
     TemplateDef.from_json(val)?
 }
 
-pub fn list_templates(db: gymclaw.db.sqlite.Connection) -> Vec<TemplateDef> needs { gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+pub fn list_templates(db: gymclaw.db.sqlite.Connection) -> Vec<TemplateDef> needs { gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let rows = db.query("SELECT definition_json FROM workout_template ORDER BY id", [])?
     let out: Vec<TemplateDef> = []
     for i in 0..rows.len() {
@@ -1059,7 +1059,7 @@ pub fn pick(key: str, candidates: [(Option<str>, Option<str>, Option<str>)]) -> 
 }
 
 /// Warning when an edit or import drops exercise ids that have logged history.
-pub fn orphaned_history(db: gymclaw.db.sqlite.Connection, before: TemplateDef, after: TemplateDef) -> Option<str> needs { gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+pub fn orphaned_history(db: gymclaw.db.sqlite.Connection, before: TemplateDef, after: TemplateDef) -> Option<str> needs { gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let orphaned: Vec<str> = []
     let all_before: Vec<ExerciseSpec> = []
     for i in 0..before.exercises.len() { all_before.push(before.exercises[i].clone()) }
@@ -1082,7 +1082,7 @@ pub fn orphaned_history(db: gymclaw.db.sqlite.Connection, before: TemplateDef, a
 }
 
 test "template roundtrip, validation, and CRUD" {
-    provide { std.sys.Host, gymclaw.db.sqlite.Sqlite3, std.Unsafe } {
+    provide { std.sys.Host, gymclaw.db.sqlite.Sqlite3 } {
         let db = gymclaw.db.test_db()?
         defer db.close()
         let raw = std.sys.Fs.read_text("src/domain/testdata/template.json")?

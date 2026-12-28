@@ -57,8 +57,11 @@ pub shareable extern service Sqlite3 {
     fn column_int64(stmt: u64, col: i32) -> i64 = "sqlite3_column_int64"
     fn column_double(stmt: u64, col: i32) -> f64 = "sqlite3_column_double"
     fn column_bytes(stmt: u64, col: i32) -> i32 = "sqlite3_column_bytes"
-    fn column_text(stmt: u64, col: i32) -> Option<std.ffi.Ptr<u8>> = "sqlite3_column_text"
-    fn column_blob(stmt: u64, col: i32) -> Option<std.ffi.Ptr<u8>> = "sqlite3_column_blob"
+    fn column_copy(stmt: u64, col: i32, @ptr mut dst: [u8], cap: u64) -> i64 = "gymclaw_sqlite_column_copy"
+    fn value_copy(val: u64, @ptr mut dst: [u8], cap: u64) -> i64 = "gymclaw_sqlite_value_copy"
+    fn copy_bytes(src_addr: u64, @ptr mut dst: [u8], len: u64) -> i64 = "gymclaw_sqlite_copy_bytes"
+    fn set_readonly_authorizer(db: u64) -> i32 = "gymclaw_sqlite_set_readonly_authorizer"
+    fn clear_authorizer(db: u64) -> i32 = "gymclaw_sqlite_clear_authorizer"
     fn column_name(stmt: u64, col: i32) -> Option<std.ffi.CStr> = "sqlite3_column_name"
 }
 
@@ -211,14 +214,17 @@ priv fn db_errmsg(handle: u64) -> str needs { Sqlite3 } {
     try { c.to_str()? } catch { _ => "sqlite error" }
 }
 
-priv fn read_ptr_bytes(p: std.ffi.Ptr<u8>, len: u64) -> Vec<u8> needs { std.Unsafe } {
-    let out: Vec<u8> = Vec.with_capacity(len)
-    let i: u64 = 0
-    while i < len {
-        out.push(p.read_at(i))
-        i += 1
+/// Install the SQLite engine-level read-only authorizer (blocks writes, blocks `personal_calendar_state`,
+/// and returns `SQLITE_IGNORE` for `user_profile.ics_token` even through `SELECT *` or CTE renames).
+pub fn Connection.set_readonly_authorizer(c: Connection) needs { Sqlite3 } fails { gymclaw.error.Error } {
+    let rc = Sqlite3.set_readonly_authorizer(c.handle)
+    if rc != SQLITE_OK {
+        fail gymclaw.error.db(db_errmsg(c.handle))
     }
-    out
+}
+
+pub fn Connection.clear_authorizer(c: Connection) needs { Sqlite3 } {
+    let _ = Sqlite3.clear_authorizer(c.handle)
 }
 
 pub fn Connection.open_flags(path: str, flags: i32) -> Connection needs { Sqlite3 } fails { gymclaw.error.Error } {
@@ -306,7 +312,7 @@ priv fn bind_params(stmt: u64, params: [SqlVal]) -> i32 needs { Sqlite3 } {
     SQLITE_OK
 }
 
-priv fn read_row(stmt: u64) -> Row needs { Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+priv fn read_row(stmt: u64) -> Row needs { Sqlite3 } fails { gymclaw.error.Error } {
     let ncol = Sqlite3.column_count(stmt)
     let cols: Vec<SqlVal> = Vec.with_capacity(ncol.to_u64())
     let col: i32 = 0
@@ -323,28 +329,25 @@ priv fn read_row(stmt: u64) -> Row needs { Sqlite3, std.Unsafe } fails { gymclaw
             if nbytes <= 0 {
                 cols.push(SqlVal.Text(""))
             } else {
-                match Sqlite3.column_text(stmt, col) {
-                    .Some(p) => {
-                        let raw = read_ptr_bytes(p, nbytes.to_u64())
-                        let text = try {
-                            std.text.from_utf8(raw)?
-                        } catch {
-                            _ => fail gymclaw.error.db("invalid UTF-8 in sqlite text column")
-                        }
-                        cols.push(SqlVal.Text(move text))
-                    }
-                    .None => cols.push(SqlVal.Text(""))
+                let n = nbytes.to_u64()
+                let raw = Vec.filled<u8>(n, 0u8)
+                let _ = Sqlite3.column_copy(stmt, col, mut raw.items.slice_mut(0, n), n)
+                let text = try {
+                    std.text.from_utf8(raw)?
+                } catch {
+                    _ => fail gymclaw.error.db("invalid UTF-8 in sqlite text column")
                 }
+                cols.push(SqlVal.Text(move text))
             }
         } else {
             let nbytes = Sqlite3.column_bytes(stmt, col)
             if nbytes <= 0 {
                 cols.push(SqlVal.Blob([]))
             } else {
-                match Sqlite3.column_blob(stmt, col) {
-                    .Some(p) => cols.push(SqlVal.Blob(read_ptr_bytes(p, nbytes.to_u64())))
-                    .None => cols.push(SqlVal.Blob([]))
-                }
+                let n = nbytes.to_u64()
+                let raw = Vec.filled<u8>(n, 0u8)
+                let _ = Sqlite3.column_copy(stmt, col, mut raw.items.slice_mut(0, n), n)
+                cols.push(SqlVal.Blob(move raw))
             }
         }
         col += 1
@@ -376,7 +379,7 @@ pub fn Connection.execute(c: Connection, sql: str, params: [SqlVal]) -> i64 need
 }
 
 /// Query all rows and column names for a statement.
-pub fn Connection.query_with_names(c: Connection, sql: str, params: [SqlVal]) -> (Vec<str>, Vec<Row>) needs { Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+pub fn Connection.query_with_names(c: Connection, sql: str, params: [SqlVal]) -> (Vec<str>, Vec<Row>) needs { Sqlite3 } fails { gymclaw.error.Error } {
     let sql_bytes = std.bytes.of_str(sql)
     let stmt: u64 = 0
     let tail: u64 = 0
@@ -417,13 +420,13 @@ pub fn Connection.query_with_names(c: Connection, sql: str, params: [SqlVal]) ->
 }
 
 /// Query all rows.
-pub fn Connection.query(c: Connection, sql: str, params: [SqlVal]) -> Vec<Row> needs { Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+pub fn Connection.query(c: Connection, sql: str, params: [SqlVal]) -> Vec<Row> needs { Sqlite3 } fails { gymclaw.error.Error } {
     let (_, rows) = c.query_with_names(sql, params)?
     rows
 }
 
 /// Query the first row, or `.None`.
-pub fn Connection.query_opt(c: Connection, sql: str, params: [SqlVal]) -> Option<Row> needs { Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+pub fn Connection.query_opt(c: Connection, sql: str, params: [SqlVal]) -> Option<Row> needs { Sqlite3 } fails { gymclaw.error.Error } {
     let rows = c.query(sql, params)?
     if rows.is_empty() {
         .None
@@ -433,7 +436,7 @@ pub fn Connection.query_opt(c: Connection, sql: str, params: [SqlVal]) -> Option
 }
 
 /// Query a single scalar `i64`.
-pub fn Connection.query_i64(c: Connection, sql: str, params: [SqlVal]) -> i64 needs { Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+pub fn Connection.query_i64(c: Connection, sql: str, params: [SqlVal]) -> i64 needs { Sqlite3 } fails { gymclaw.error.Error } {
     match c.query_opt(sql, params)? {
         .Some(row) => row.get_i64(0)?
         .None => fail gymclaw.error.db("query returned no rows")
@@ -441,7 +444,7 @@ pub fn Connection.query_i64(c: Connection, sql: str, params: [SqlVal]) -> i64 ne
 }
 
 /// Query a single scalar `str`.
-pub fn Connection.query_str(c: Connection, sql: str, params: [SqlVal]) -> str needs { Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+pub fn Connection.query_str(c: Connection, sql: str, params: [SqlVal]) -> str needs { Sqlite3 } fails { gymclaw.error.Error } {
     match c.query_opt(sql, params)? {
         .Some(row) => row.get_str(0)?
         .None => fail gymclaw.error.db("query returned no rows")
@@ -449,7 +452,7 @@ pub fn Connection.query_str(c: Connection, sql: str, params: [SqlVal]) -> str ne
 }
 
 test "sqlite wrapper executes full gymclaw schema and lift_history view" {
-    provide { std.sys.Host, Sqlite3, std.Unsafe } {
+    provide { std.sys.Host, Sqlite3 } {
         let conn = Connection.open_memory()?
         defer conn.close()
         let schema = std.sys.Fs.read_text("src/db/schema.sql")?

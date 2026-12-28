@@ -18,7 +18,7 @@ priv const GLYPH_ADVANCE: u32 = 18
 pub fn last_set(
     db: gymclaw.db.sqlite.Connection,
     exercise_id: str,
-) -> Option<gymclaw.db.models.SetLog> needs { gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> Option<gymclaw.db.models.SetLog> needs { gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let opt = db.query_opt(
         "SELECT id, workout_exercise_id, set_number, set_type, weight, reps, logged_at, rest_due_at, seconds, meters FROM set_log WHERE set_type = 'WORKING' AND workout_exercise_id IN (SELECT id FROM workout_exercise WHERE exercise_id = ?1) ORDER BY logged_at DESC LIMIT 1",
         [gymclaw.db.sqlite.val_text(exercise_id)],
@@ -43,7 +43,7 @@ pub fn last_set(
 pub fn plan_lines(
     db: gymclaw.db.sqlite.Connection,
     session: gymclaw.db.models.PlannedSession,
-) -> Vec<str> needs { std.sys.Env, std.sys.Clock, std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> Vec<str> needs { std.sys.Env, std.sys.Clock, std.sys.Random, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let unit = gymclaw.domain.profile.get_profile(db)?.weight_unit
     let tmpl_id = session.workout_template_id ?? ""
     let template = gymclaw.domain.templates.get_template(db, tmpl_id)?
@@ -122,7 +122,7 @@ pub fn session_preview(
     now: gymclaw.time.Ts,
     planned_session_id: Option<str>,
     data_dir: str,
-) -> gymclaw.domain.view.Card needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> gymclaw.domain.view.Card needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let cols = gymclaw.domain.calendar.PLANNED_SESSION_COLS
     let row_opt = match planned_session_id {
         .Some(id) => db.query_opt("SELECT $cols FROM planned_session WHERE id = ?1", [gymclaw.db.sqlite.val_text(id)])?

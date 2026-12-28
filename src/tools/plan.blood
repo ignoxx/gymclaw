@@ -12,7 +12,7 @@ priv fn local_midnight(d: std.time.Date, tz: time.TimeZone) -> gymclaw.time.Ts f
 priv fn monday_of(
     cx: gymclaw.tools.Ctx,
     day: Option<str>,
-) -> std.time.Date needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> std.time.Date needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let tz = gymclaw.domain.profile.get_profile(cx.db)?.tz()
     match day {
         .Some(d) => {
@@ -28,7 +28,7 @@ priv fn monday_of(
 priv fn session_id(
     cx: gymclaw.tools.Ctx,
     raw_id: str,
-) -> str needs { gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> str needs { gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let id = raw_id.trim()
     let exact = cx.db.query_opt("SELECT id FROM planned_session WHERE id = ?1", [gymclaw.db.sqlite.val_text(id)])?
     if exact is .Some(_) || id.len() < 6 {
@@ -66,7 +66,7 @@ priv fn parse_session_patch(
     tool: str,
     obj: std.json.Value,
     require_start_and_template: bool,
-) -> gymclaw.domain.replanning.SessionPatch needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> gymclaw.domain.replanning.SessionPatch needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     gymclaw.tools.deny_unknown_fields(tool, obj, ["start", "end", "template_id", "status"])?
     let start_str: Option<str> = if require_start_and_template {
         Option<str>.Some(gymclaw.tools.req_str_field(tool, obj, "start")?)
@@ -94,7 +94,7 @@ priv fn parse_session_patch(
 pub fn run_get_week(
     cx: gymclaw.tools.Ctx,
     args: std.json.Value,
-) -> std.json.Value needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> std.json.Value needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let day = gymclaw.tools.opt_str_field("get_week", args, "day")?
     let week = monday_of(cx, day)?
     let data = gymclaw.domain.calendar.get_week(cx.db, week)?
@@ -115,7 +115,7 @@ pub fn run_get_week(
 pub fn run_session_create(
     cx: gymclaw.tools.Ctx,
     args: std.json.Value,
-) -> std.json.Value needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> std.json.Value needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let patch = parse_session_patch(cx, "session_create", args, true)?
     gymclaw.domain.replanning.edit_session(cx.db, .None, patch, cx.now, cx.request_id)?
 }
@@ -123,7 +123,7 @@ pub fn run_session_create(
 pub fn run_session_update(
     cx: gymclaw.tools.Ctx,
     args: std.json.Value,
-) -> std.json.Value needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> std.json.Value needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     gymclaw.tools.deny_unknown_fields("session_update", args, ["session_id", "fields"])?
     let sid_raw = gymclaw.tools.req_str_field("session_update", args, "session_id")?
     let Some(fields_val) = args.get_view("fields") else {
@@ -137,7 +137,7 @@ pub fn run_session_update(
 pub fn run_week_set(
     cx: gymclaw.tools.Ctx,
     args: std.json.Value,
-) -> std.json.Value needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> std.json.Value needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     gymclaw.tools.deny_unknown_fields("week_set", args, ["day", "sessions", "replace_open"])?
     let day = gymclaw.tools.req_str_field("week_set", args, "day")?
     let replace_open = gymclaw.tools.opt_bool_field("week_set", args, "replace_open")? ?? true
@@ -203,7 +203,7 @@ pub fn run_week_set(
 pub fn run_profile_update(
     cx: gymclaw.tools.Ctx,
     args: std.json.Value,
-) -> std.json.Value needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> std.json.Value needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let Some(changes) = args.get_view("changes") else {
         fail gymclaw.error.domain("INVALID_ARGUMENTS", "profile_update: missing field 'changes'")
     }
@@ -221,7 +221,7 @@ pub fn run_profile_update(
 pub fn run_availability_add(
     cx: gymclaw.tools.Ctx,
     args: std.json.Value,
-) -> std.json.Value needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> std.json.Value needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let kind = gymclaw.db.models.BlockKind.parse(gymclaw.tools.req_str_field("availability_add", args, "kind")?)?
     let start_opt = gymclaw.tools.opt_str_field("availability_add", args, "start")?
     let from_date = gymclaw.tools.opt_str_field("availability_add", args, "from_date")?
@@ -252,7 +252,7 @@ pub fn run_availability_add(
 pub fn run_availability_remove(
     cx: gymclaw.tools.Ctx,
     args: std.json.Value,
-) -> std.json.Value needs { std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> std.json.Value needs { std.sys.Random, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let block_id = gymclaw.tools.req_str_field("availability_remove", args, "block_id")?
     gymclaw.domain.availability.retract(cx.db, block_id, cx.now, cx.request_id)?
 }
@@ -260,7 +260,7 @@ pub fn run_availability_remove(
 pub fn run_availability(
     cx: gymclaw.tools.Ctx,
     args: std.json.Value,
-) -> std.json.Value needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> std.json.Value needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let action = gymclaw.tools.req_str_field("availability", args, "action")?
     match action {
         "add" => run_availability_add(cx, args)?
@@ -272,7 +272,7 @@ pub fn run_availability(
 pub fn run_crowd_feedback(
     cx: gymclaw.tools.Ctx,
     args: std.json.Value,
-) -> std.json.Value needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> std.json.Value needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let workout_id = gymclaw.tools.req_str_field("crowd_feedback", args, "workout_id")?
     let rating = gymclaw.tools.req_str_field("crowd_feedback", args, "rating")?
     gymclaw.domain.crowd.record_feedback(cx.db, workout_id, rating, cx.now, cx.request_id)?
@@ -280,7 +280,7 @@ pub fn run_crowd_feedback(
 
 pub fn run_crowd_status(
     cx: gymclaw.tools.Ctx,
-) -> std.json.Value needs { gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> std.json.Value needs { gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let polling = gymclaw.domain.crowd.polling_health(cx.db, cx.now)?
     let sh = gymclaw.domain.crowd.source_health(cx.db, cx.now)?
     let sources = match sh.get_view("sources") {
@@ -296,7 +296,7 @@ pub fn run_crowd_status(
 pub fn run_crowd_forecast(
     cx: gymclaw.tools.Ctx,
     args: std.json.Value,
-) -> std.json.Value needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> std.json.Value needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let at_opt = gymclaw.tools.opt_str_field("crowd_forecast", args, "at")?
     let at = cx.local_opt(at_opt)? ?? cx.now
     let model = gymclaw.domain.crowd.CrowdModel.new(cx.db, cx.now)?
@@ -314,7 +314,7 @@ pub fn run_crowd_forecast(
 pub fn run_crowd(
     cx: gymclaw.tools.Ctx,
     args: std.json.Value,
-) -> std.json.Value needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> std.json.Value needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let action = gymclaw.tools.req_str_field("crowd", args, "action")?
     match action {
         "feedback" => run_crowd_feedback(cx, args)?
@@ -328,14 +328,14 @@ pub fn run_personal_calendar_connect_with(
     cx: gymclaw.tools.Ctx,
     url: str,
     send: (gymclaw.providers.ics.FetchRequest) -> Result<gymclaw.providers.ics.FetchResponse, gymclaw.error.Error>,
-) -> std.json.Value needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> std.json.Value needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     gymclaw.domain.personal_calendar.connect(cx.db, url, cx.now, send)?
 }
 
 pub fn run_personal_calendar_connect(
     cx: gymclaw.tools.Ctx,
     args: std.json.Value,
-) -> std.json.Value needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> std.json.Value needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let url = gymclaw.tools.req_str_field("personal_calendar_connect", args, "url")?
     run_personal_calendar_connect_with(cx, url) { _req =>
         Result<gymclaw.providers.ics.FetchResponse, gymclaw.error.Error>.Err(
@@ -346,20 +346,20 @@ pub fn run_personal_calendar_connect(
 
 pub fn run_personal_calendar_status(
     cx: gymclaw.tools.Ctx,
-) -> std.json.Value needs { gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> std.json.Value needs { gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     gymclaw.domain.personal_calendar.status(cx.db)?
 }
 
 pub fn run_personal_calendar_disconnect(
     cx: gymclaw.tools.Ctx,
-) -> std.json.Value needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> std.json.Value needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     gymclaw.domain.personal_calendar.disconnect(cx.db, cx.now)?
 }
 
 pub fn run_personal_calendar(
     cx: gymclaw.tools.Ctx,
     args: std.json.Value,
-) -> std.json.Value needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> std.json.Value needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let action = gymclaw.tools.req_str_field("personal_calendar", args, "action")?
     match action {
         "connect" => run_personal_calendar_connect(cx, args)?
@@ -642,7 +642,7 @@ pub fn call_tool(
     cx: gymclaw.tools.Ctx,
     name: str,
     args: std.json.Value,
-) -> Option<std.json.Value> needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> Option<std.json.Value> needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     match name {
         "get_week" => .Some(run_get_week(cx, args)?)
         "session_create" => .Some(run_session_create(cx, args)?)
@@ -664,7 +664,7 @@ pub fn call_tool(
     }
 }
 
-priv fn insert_short_template(db: gymclaw.db.sqlite.Connection) needs { std.sys.Clock, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+priv fn insert_short_template(db: gymclaw.db.sqlite.Connection) needs { std.sys.Clock, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let tpl = gymclaw.domain.templates.TemplateDef.from_json(gymclaw.json_util.obj_val([
         ("id", gymclaw.json_util.str_val("short")),
         ("name", gymclaw.json_util.str_val("Short")),
@@ -683,7 +683,7 @@ priv fn insert_short_template(db: gymclaw.db.sqlite.Connection) needs { std.sys.
 }
 
 test "week_set is idempotent on retry and preserves locked slots" {
-    provide { std.sys.Host, gymclaw.db.sqlite.Sqlite3, std.Unsafe } {
+    provide { std.sys.Host, gymclaw.db.sqlite.Sqlite3 } {
         let db = gymclaw.db.test_db()?
         defer db.close()
         insert_short_template(db)?
@@ -742,7 +742,7 @@ test "week_set is idempotent on retry and preserves locked slots" {
 }
 
 test "session edits reconcile reminders and allow past-end skip" {
-    provide { std.sys.Host, gymclaw.db.sqlite.Sqlite3, std.Unsafe } {
+    provide { std.sys.Host, gymclaw.db.sqlite.Sqlite3 } {
         let db = gymclaw.db.test_db()?
         defer db.close()
         insert_short_template(db)?
@@ -838,7 +838,7 @@ test "session edits reconcile reminders and allow past-end skip" {
 }
 
 test "profile window change reports conflicts and dedupes wake events" {
-    provide { std.sys.Host, gymclaw.db.sqlite.Sqlite3, std.Unsafe } {
+    provide { std.sys.Host, gymclaw.db.sqlite.Sqlite3 } {
         let db = gymclaw.db.test_db()?
         defer db.close()
         insert_short_template(db)?

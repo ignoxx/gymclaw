@@ -52,7 +52,7 @@ pub fn open(opts: OpenOptions, started_at: gymclaw.time.Ts) -> Runtime {
 pub fn run_until_stopped(
     move rt: Runtime,
     stop: std.sync.Atomic<bool>,
-) needs { http.Client, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, gymclaw.telegram.Telegram, gymclaw.runtime.bot.TurnRunner, std.Unsafe } {
+) needs { http.Client, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, gymclaw.telegram.Telegram, gymclaw.runtime.bot.TurnRunner } {
     let offset: i64 = 0
     let last_tick_at: Option<gymclaw.time.Ts> = .None
     let next_job_at: gymclaw.time.Ts = rt.started_at
@@ -193,7 +193,7 @@ priv layer NoopTurnRunner(): gymclaw.runtime.bot.TurnRunner {
 
 test "open and run_until_stopped exits cleanly when stop flag is set" {
     let config = http.ClientStubConfig.empty()
-    provide { std.sys.Host, std.tasks.PoolTasks, gymclaw.db.sqlite.Sqlite3, std.Unsafe, http.Client.Stub(move config), NoopTelegram(), NoopTurnRunner() } {
+    provide { std.sys.Host, std.tasks.PoolTasks, gymclaw.db.sqlite.Sqlite3, http.Client.Stub(move config), NoopTelegram(), NoopTurnRunner() } {
         let dir = std.r#test.TempDir.with_prefix("gymclaw-rt-")?
         defer { try { std.r#test.TempDir.close(move dir)? } catch { _ => {} } }
         let path = std.path.join(dir.path(), "test.db")

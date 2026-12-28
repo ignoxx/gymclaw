@@ -13,7 +13,7 @@ pub fn overlaps(start: gymclaw.time.Ts, end: gymclaw.time.Ts, other: Interval) -
 }
 
 /// Active blocks overlapping `[start, end)`.
-pub fn blocks(db: gymclaw.db.sqlite.Connection, start: gymclaw.time.Ts, end: gymclaw.time.Ts) -> Vec<Interval> needs { gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+pub fn blocks(db: gymclaw.db.sqlite.Connection, start: gymclaw.time.Ts, end: gymclaw.time.Ts) -> Vec<Interval> needs { gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let rows = db.query(
         "SELECT start_at, end_at FROM availability_block WHERE status = 'ACTIVE' AND start_at < ?1 AND end_at > ?2",
         [gymclaw.db.sqlite.val_ts(end), gymclaw.db.sqlite.val_ts(start)],
@@ -33,14 +33,14 @@ pub fn expanded(session: gymclaw.db.models.PlannedSession, profile: gymclaw.doma
 }
 
 /// A block covers the session including prep and travel.
-pub fn session_blocked(db: gymclaw.db.sqlite.Connection, session: gymclaw.db.models.PlannedSession) -> bool needs { std.sys.Env, std.sys.Clock, std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+pub fn session_blocked(db: gymclaw.db.sqlite.Connection, session: gymclaw.db.models.PlannedSession) -> bool needs { std.sys.Env, std.sys.Clock, std.sys.Random, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let prof = gymclaw.domain.profile.get_profile(db)?
     let (prep, home) = expanded(session, prof)
     !blocks(db, prep, home)?.is_empty()
 }
 
 /// This week, next week and every week with an upcoming open session (sorted, deduplicated).
-pub fn affected_weeks(db: gymclaw.db.sqlite.Connection, now: gymclaw.time.Ts) -> Vec<std.time.Date> needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+pub fn affected_weeks(db: gymclaw.db.sqlite.Connection, now: gymclaw.time.Ts) -> Vec<std.time.Date> needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let tz = gymclaw.domain.profile.get_profile(db)?.tz()
     let weeks: Vec<std.time.Date> = [
         gymclaw.domain.calendar.week_of(now, tz),
@@ -80,7 +80,7 @@ priv fn check_idempotent(
     operation: str,
     request_id: str,
     intent: std.json.Value,
-) -> Option<std.json.Value> needs { gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> Option<std.json.Value> needs { gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     if request_id.is_empty() || request_id.len() > 200 {
         fail gymclaw.error.domain("REQUEST_ID_REQUIRED", "Mutation requires request ID (1-200 characters)")
     }
@@ -152,7 +152,7 @@ pub fn add(
     cancel_sessions: bool,
     now: gymclaw.time.Ts,
     request_id: str,
-) -> std.json.Value needs { std.sys.Env, std.sys.Clock, std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> std.json.Value needs { std.sys.Env, std.sys.Clock, std.sys.Random, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     if start >= end {
         fail gymclaw.error.domain("INVALID_INTERVAL", "Interval end must follow start")
     }
@@ -220,7 +220,7 @@ pub fn add(
 
 /// Auto-lift any active time-off block covering `now` when the owner chooses to start a workout.
 /// Rules are defaults, never lockouts.
-pub fn resume_if_blocked(db: gymclaw.db.sqlite.Connection, now: gymclaw.time.Ts) -> u64 needs { gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+pub fn resume_if_blocked(db: gymclaw.db.sqlite.Connection, now: gymclaw.time.Ts) -> u64 needs { gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let rows = db.query(
         "SELECT id FROM availability_block WHERE status = 'ACTIVE' AND start_at <= ?1 AND end_at > ?1 ORDER BY start_at",
         [gymclaw.db.sqlite.val_ts(now)],
@@ -237,7 +237,7 @@ pub fn resume_if_blocked(db: gymclaw.db.sqlite.Connection, now: gymclaw.time.Ts)
 
 /// After an active time-off block ends, if the owner hasn't trained since it began and has no
 /// upcoming sessions in the next 7 days, emit one gentle check-in wake (deduplicated).
-pub fn check_ended_pauses(db: gymclaw.db.sqlite.Connection, now: gymclaw.time.Ts) -> Vec<str> needs { std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+pub fn check_ended_pauses(db: gymclaw.db.sqlite.Connection, now: gymclaw.time.Ts) -> Vec<str> needs { std.sys.Random, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let window = now.hours(-48)
     let next_week = now.days(7)
     let rows = db.query(
@@ -293,7 +293,7 @@ pub fn retract(
     block_id: str,
     now: gymclaw.time.Ts,
     request_id: str,
-) -> std.json.Value needs { std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> std.json.Value needs { std.sys.Random, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let intent = gymclaw.json_util.obj_val([("block_id", gymclaw.json_util.str_val(block_id))])
     if check_idempotent(db, "availability.retracted", request_id, intent)? is .Some(prev) {
         return prev
@@ -322,7 +322,7 @@ pub fn retract(
 }
 
 test "availability add, cancel sessions, check_ended_pauses dedup, resume_if_blocked, and retract" {
-    provide { std.sys.Host, gymclaw.db.sqlite.Sqlite3, std.Unsafe } {
+    provide { std.sys.Host, gymclaw.db.sqlite.Sqlite3 } {
         let db = gymclaw.db.test_db()?
         defer db.close()
         let sun = gymclaw.time.Ts.parse("2026-10-11T17:00:00+00:00", .None)?

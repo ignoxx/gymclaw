@@ -1020,7 +1020,7 @@ test "consumed tracks retired and unknown tapped but not refreshed" {
 
 test "record_cards persists chat_message rows with card metadata" {
     let t0 = ts("2026-10-02T18:00:00Z")?
-    provide { std.sys.Host, gymclaw.db.sqlite.Sqlite3, std.Unsafe, FakeTelegram(false, false) } {
+    provide { std.sys.Host, gymclaw.db.sqlite.Sqlite3, FakeTelegram(false, false) } {
         let db = gymclaw.db.test_db()?
         let coach = Coach.new(1)
         let card = gymclaw.domain.view.Card {

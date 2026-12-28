@@ -121,7 +121,7 @@ priv fn div_euclid(a: i64, b: i64) -> i64 {
     if r < 0 { q - 1 } else { q }
 }
 
-priv fn profile_weight_unit(conn: gymclaw.db.sqlite.Connection) -> gymclaw.db.models.WeightUnit needs { gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+priv fn profile_weight_unit(conn: gymclaw.db.sqlite.Connection) -> gymclaw.db.models.WeightUnit needs { gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     match conn.query_opt("SELECT weight_unit FROM user_profile WHERE id = 1", [])? {
         .Some(row) => {
             let s = row.get_str(0)?
@@ -133,7 +133,7 @@ priv fn profile_weight_unit(conn: gymclaw.db.sqlite.Connection) -> gymclaw.db.mo
 
 /// Kilograms moved in a workout's working sets. Time and distance sets have no reps, so they add
 /// nothing; an assisted machine's weight is help, not load.
-priv fn volume(conn: gymclaw.db.sqlite.Connection, workout_id: str) -> f64 needs { gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+priv fn volume(conn: gymclaw.db.sqlite.Connection, workout_id: str) -> f64 needs { gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     match conn.query_opt(
         "SELECT coalesce(sum(s.weight * s.reps), 0) FROM set_log s JOIN workout_exercise e ON e.id = s.workout_exercise_id WHERE e.workout_session_id = ?1 AND s.set_type = 'WORKING' AND coalesce(json_extract(e.config_json, '$.load'), '') != 'assisted'",
         [gymclaw.db.sqlite.val_text(workout_id)],
@@ -268,7 +268,7 @@ priv fn read_workout_session(r: gymclaw.db.sqlite.Row) -> gymclaw.db.models.Work
     }
 }
 
-pub fn workout(conn: gymclaw.db.sqlite.Connection, workout_id: str) -> Highlights needs { gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+pub fn workout(conn: gymclaw.db.sqlite.Connection, workout_id: str) -> Highlights needs { gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let .Some(s_row) = conn.query_opt(
         "SELECT id, planned_session_id, template_id, template_snapshot, last_action_at, started_at, started_by_button, completed_at, status, initial_eta, final_eta, actual_duration_seconds, crowd_feedback, waited_for_equipment_count FROM workout_session WHERE id = ?1",
         [gymclaw.db.sqlite.val_text(workout_id)],
@@ -393,7 +393,7 @@ pub fn finished_in(
     conn: gymclaw.db.sqlite.Connection,
     week: std.time.Date,
     tz: time.TimeZone,
-) -> Vec<gymclaw.db.models.WorkoutSession> needs { gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> Vec<gymclaw.db.models.WorkoutSession> needs { gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let rows = conn.query(
         "SELECT id, planned_session_id, template_id, template_snapshot, last_action_at, started_at, started_by_button, completed_at, status, initial_eta, final_eta, actual_duration_seconds, crowd_feedback, waited_for_equipment_count FROM workout_session WHERE status = 'PLAN_UPDATED' AND started_at IS NOT NULL ORDER BY started_at",
         [],
@@ -414,7 +414,7 @@ pub fn finished_in(
 pub fn total_volume(
     conn: gymclaw.db.sqlite.Connection,
     workouts: [gymclaw.db.models.WorkoutSession],
-) -> f64 needs { gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> f64 needs { gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let total: f64 = 0.0
     for i in 0..workouts.len() {
         total += volume(conn, workouts[i].id)?
@@ -461,7 +461,7 @@ test "records beat everything before and progress beats last time" {
 }
 
 test "workout highlights computes volume, assisted counterweight, and records" {
-    provide { std.sys.Host, gymclaw.db.sqlite.Sqlite3, std.Unsafe } {
+    provide { std.sys.Host, gymclaw.db.sqlite.Sqlite3 } {
         let conn = gymclaw.db.test_db()?
         defer conn.close()
         conn.execute_batch(

@@ -67,7 +67,7 @@ pub fn workout_name(session: gymclaw.db.models.PlannedSession) -> str {
 }
 
 /// Average seconds per set from completed (`PLAN_UPDATED`) workout history, else `default_seconds`.
-pub fn historical_set_duration(db: gymclaw.db.sqlite.Connection, default_seconds: f64) -> f64 needs { gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+pub fn historical_set_duration(db: gymclaw.db.sqlite.Connection, default_seconds: f64) -> f64 needs { gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let sql = "SELECT workout_exercise_id, logged_at, rest_due_at FROM set_log WHERE workout_exercise_id IN (SELECT e.id FROM workout_exercise e JOIN workout_session w ON w.id = e.workout_session_id WHERE w.status = 'PLAN_UPDATED') ORDER BY workout_exercise_id, logged_at"
     let rows = db.query(sql, [])?
     let sum: f64 = 0.0
@@ -107,7 +107,7 @@ priv fn extract_crowd_keys(plan: std.json.Value) -> std.json.Value {
 
 /// Fit the session's workout into its slot: `workout_plan_json` becomes the compressed plan
 /// (or an `error` entry if it can't fit), keeping any `crowd_*` keys. Caller saves the session.
-pub fn allocation(db: gymclaw.db.sqlite.Connection, mut session: gymclaw.db.models.PlannedSession) needs { std.sys.Env, std.sys.Clock, std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+pub fn allocation(db: gymclaw.db.sqlite.Connection, mut session: gymclaw.db.models.PlannedSession) needs { std.sys.Env, std.sys.Clock, std.sys.Random, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let Some(template_id) = session.workout_template_id else {
         return
     }
@@ -185,7 +185,7 @@ pub fn session_to_json(s: gymclaw.db.models.PlannedSession) -> std.json.Value {
 }
 
 /// Every session of the week starting `week_start` (any status).
-pub fn get_week(db: gymclaw.db.sqlite.Connection, week_start: std.time.Date) -> std.json.Value needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+pub fn get_week(db: gymclaw.db.sqlite.Connection, week_start: std.time.Date) -> std.json.Value needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     require_monday(week_start)?
     let tz = gymclaw.domain.profile.get_profile(db)?.tz()
     let rows = db.query("SELECT $PLANNED_SESSION_COLS FROM planned_session ORDER BY planned_start_at", [])?
@@ -277,7 +277,7 @@ priv fn plan_description_lines(s: gymclaw.db.models.PlannedSession) -> Vec<str> 
 }
 
 /// Generate a read-only RFC 5545 ICS calendar feed of active/completed sessions from the last 30 days onward.
-pub fn generate_ics(db: gymclaw.db.sqlite.Connection, now: gymclaw.time.Ts) -> str needs { std.sys.Env, std.sys.Clock, std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+pub fn generate_ics(db: gymclaw.db.sqlite.Connection, now: gymclaw.time.Ts) -> str needs { std.sys.Env, std.sys.Clock, std.sys.Random, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let profile = gymclaw.domain.profile.get_profile(db)?
     let cutoff = now.days(-30)
     let sql = "SELECT $PLANNED_SESSION_COLS FROM planned_session WHERE status NOT IN ('CANCELLED', 'SKIPPED', 'MISSED') AND planned_end_at >= ?1 ORDER BY planned_start_at"
@@ -317,7 +317,7 @@ pub fn generate_ics(db: gymclaw.db.sqlite.Connection, now: gymclaw.time.Ts) -> s
 }
 
 test "week_of, workout_name, allocation, and ICS feed generation" {
-    provide { std.sys.Host, gymclaw.db.sqlite.Sqlite3, std.Unsafe } {
+    provide { std.sys.Host, gymclaw.db.sqlite.Sqlite3 } {
         let db = gymclaw.db.test_db()?
         defer db.close()
         let berlin = gymclaw.time.zone("Europe/Berlin")?

@@ -384,7 +384,7 @@ pub fn dedup_images(images: Vec<gymclaw.telegram.Media>) -> Vec<gymclaw.telegram
 pub fn owner_active(
     db: gymclaw.db.sqlite.Connection,
     now: gymclaw.time.Ts,
-) -> bool needs { gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> bool needs { gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let Some(r) = db.query_opt("SELECT at FROM chat_message WHERE role = 'owner' ORDER BY id DESC LIMIT 1", [])? else {
         return false
     }
@@ -398,7 +398,7 @@ pub fn status_text(
     health: gymclaw.runtime.scheduler.Health,
     model: str,
     now: gymclaw.time.Ts,
-) -> str needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) -> str needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let authority = gymclaw.runtime.outbox.runtime_authority(db)?
     let tz = gymclaw.domain.profile.get_profile(db)?.tz()
     let pending_n = db.query_i64("SELECT count(*) FROM notification_delivery WHERE status = 'PENDING'", [])?
@@ -517,7 +517,7 @@ pub fn Bot.handle(
     mut b: Bot,
     update: gymclaw.telegram.Update,
     now: gymclaw.time.Ts,
-) needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, gymclaw.telegram.Telegram, TurnRunner, std.Unsafe } {
+) needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, gymclaw.telegram.Telegram, TurnRunner } {
     if update.dm_user_id() != .Some(b.owner) {
         if update.message is .Some(m) {
             if m.chat.kind == "private" && m.from.is_some() {
@@ -545,7 +545,7 @@ priv fn Bot.callback(
     mut b: Bot,
     q: gymclaw.telegram.CallbackQuery,
     now: gymclaw.time.Ts,
-) needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, gymclaw.telegram.Telegram, TurnRunner, std.Unsafe } {
+) needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, gymclaw.telegram.Telegram, TurnRunner } {
     let data = q.data ?? ""
     if data.starts_with("gc:") {
         b.tap(q, now)
@@ -595,7 +595,7 @@ priv fn Bot.with_reply(
     b: Bot,
     text: str,
     quoted: Option<gymclaw.telegram.Message>,
-) -> str needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } {
+) -> str needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3 } {
     let Some(q) = quoted else { return text.clone() }
     let context: Option<str> = try {
         let conn = gymclaw.db.open(b.db_path)?
@@ -660,7 +660,7 @@ priv fn Bot.download_media(
 priv fn Bot.download_export(
     b: Bot,
     msg: gymclaw.telegram.Message,
-) -> Option<str> needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, gymclaw.telegram.Telegram, std.Unsafe } {
+) -> Option<str> needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, gymclaw.telegram.Telegram } {
     let Some(doc) = msg.document else { return .None }
     if !is_csv_document(doc) {
         return .None
@@ -734,7 +734,7 @@ pub fn Bot.message(
     mut b: Bot,
     msg: gymclaw.telegram.Message,
     now: gymclaw.time.Ts,
-) needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, gymclaw.telegram.Telegram, TurnRunner, std.Unsafe } {
+) needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, gymclaw.telegram.Telegram, TurnRunner } {
     let is_album = msg.media_group_id.is_some()
     if is_album {
         b.album_until = .Some(gymclaw.time.Ts { ns: now.ns + ALBUM_WAIT_MS * 1_000_000 })
@@ -852,7 +852,7 @@ pub fn Bot.reaction(
     mut b: Bot,
     reaction: gymclaw.telegram.MessageReaction,
     now: gymclaw.time.Ts,
-) needs { std.sys.Fs, gymclaw.db.sqlite.Sqlite3, gymclaw.telegram.Telegram, TurnRunner, std.Unsafe } {
+) needs { std.sys.Fs, gymclaw.db.sqlite.Sqlite3, gymclaw.telegram.Telegram, TurnRunner } {
     let message_id = reaction.message_id
     let sent_opt: Option<(i64, str, str, std.json.Value)> = try {
         let conn = gymclaw.db.open(b.db_path)?
@@ -925,7 +925,7 @@ pub fn Bot.reaction(
 priv fn Bot.send_start(
     b: Bot,
     now: gymclaw.time.Ts,
-) needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, gymclaw.telegram.Telegram, std.Unsafe } {
+) needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, gymclaw.telegram.Telegram } {
     let st_opt: Option<std.json.Value> = try {
         let conn = gymclaw.db.open(b.db_path)?
         defer conn.close()
@@ -1041,7 +1041,7 @@ priv fn Bot.send_help(
 priv fn Bot.send_status(
     b: Bot,
     now: gymclaw.time.Ts,
-) needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, gymclaw.telegram.Telegram, std.Unsafe } {
+) needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, gymclaw.telegram.Telegram } {
     let text = try {
         let conn = gymclaw.db.open(b.db_path)?
         defer conn.close()
@@ -1056,7 +1056,7 @@ priv fn Bot.handle_extensions(
     b: Bot,
     text: str,
     now: gymclaw.time.Ts,
-) needs { std.sys.Fs, gymclaw.db.sqlite.Sqlite3, gymclaw.telegram.Telegram, std.Unsafe } {
+) needs { std.sys.Fs, gymclaw.db.sqlite.Sqlite3, gymclaw.telegram.Telegram } {
     let trimmed = text.trim()
     let args = match try { Option<u64>.Some(trimmed.find(" ")?) } catch { _ => .None } {
         .Some(idx) => trimmed[idx + 1..trimmed.len()].trim()
@@ -1096,7 +1096,7 @@ priv fn Bot.tap(
     mut b: Bot,
     q: gymclaw.telegram.CallbackQuery,
     now: gymclaw.time.Ts,
-) needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, gymclaw.telegram.Telegram, TurnRunner, std.Unsafe } {
+) needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, gymclaw.telegram.Telegram, TurnRunner } {
     let data = q.data ?? ""
     let parts = data.split(":")
     let action = if parts.len() > 1 { parts[1].clone() } else { "" }
@@ -1210,7 +1210,7 @@ priv fn Bot.set_text(
     text: str,
     reply: Option<gymclaw.telegram.Message>,
     now: gymclaw.time.Ts,
-) needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, gymclaw.telegram.Telegram, TurnRunner, std.Unsafe } {
+) needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, gymclaw.telegram.Telegram, TurnRunner } {
     let request_id = "tg-msg:$message_id"
     let res: Result<gymclaw.domain.view.CoachView, gymclaw.error.Error> = try {
         let conn = gymclaw.db.open(b.db_path)?
@@ -1386,7 +1386,7 @@ priv fn parse_coach_view(v: std.json.Value) -> gymclaw.domain.view.CoachView {
 pub fn Bot.poll_app_views(
     mut b: Bot,
     now: gymclaw.time.Ts,
-) needs { std.sys.Fs, gymclaw.db.sqlite.Sqlite3, gymclaw.telegram.Telegram, std.Unsafe } {
+) needs { std.sys.Fs, gymclaw.db.sqlite.Sqlite3, gymclaw.telegram.Telegram } {
     let app_view_kind = gymclaw.domain.coach.app.APP_VIEW
     let claimed: Vec<(gymclaw.time.Ts, std.json.Value)> = try {
         let conn = gymclaw.db.open(b.db_path)?
@@ -1452,7 +1452,7 @@ pub fn Bot.poll_app_views(
 pub fn Bot.tick_coach(
     mut b: Bot,
     now: gymclaw.time.Ts,
-) needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, gymclaw.telegram.Telegram, std.Unsafe } {
+) needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, gymclaw.telegram.Telegram } {
     if b.coach.tick(now) == gymclaw.telegram.coach.TickOutcome.RestOver {
         let view_opt: Option<gymclaw.domain.view.CoachView> = try {
             let conn = gymclaw.db.open(b.db_path)?
@@ -1475,7 +1475,7 @@ pub fn Bot.tick_coach(
 pub fn Bot.flush_inbox(
     mut b: Bot,
     now: gymclaw.time.Ts,
-) -> bool needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, gymclaw.telegram.Telegram, TurnRunner, std.Unsafe } {
+) -> bool needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, gymclaw.telegram.Telegram, TurnRunner } {
     if b.inbox.is_empty() {
         return false
     }
@@ -1495,7 +1495,7 @@ pub fn Bot.flush_inbox(
 pub fn Bot.event_turn(
     mut b: Bot,
     now: gymclaw.time.Ts,
-) needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, gymclaw.telegram.Telegram, TurnRunner, std.Unsafe } fails { gymclaw.error.Error } {
+) needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, gymclaw.telegram.Telegram, TurnRunner } fails { gymclaw.error.Error } {
     let batch_opt: Option<gymclaw.db.models.AgentEvent> = {
         let conn = gymclaw.db.open(b.db_path)?
         defer conn.close()
@@ -1608,7 +1608,7 @@ pub fn Bot.event_turn(
     }
 }
 
-priv fn Bot.setup_finished(mut b: Bot) -> bool needs { std.sys.Fs, gymclaw.db.sqlite.Sqlite3, std.Unsafe } {
+priv fn Bot.setup_finished(mut b: Bot) -> bool needs { std.sys.Fs, gymclaw.db.sqlite.Sqlite3 } {
     if b.setup_done {
         return true
     }
@@ -1628,7 +1628,7 @@ priv fn Bot.setup_finished(mut b: Bot) -> bool needs { std.sys.Fs, gymclaw.db.sq
 priv fn Bot.send_recap(
     b: Bot,
     now: gymclaw.time.Ts,
-) needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, gymclaw.telegram.Telegram, std.Unsafe } {
+) needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, gymclaw.telegram.Telegram } {
     try {
         let queued: Option<str> = {
             let conn = gymclaw.db.open(b.db_path)?
@@ -1651,7 +1651,7 @@ pub fn Bot.turn(
     batch: Vec<Inbound>,
     review: bool,
     now: gymclaw.time.Ts,
-) -> bool needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, gymclaw.telegram.Telegram, TurnRunner, std.Unsafe } {
+) -> bool needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, gymclaw.telegram.Telegram, TurnRunner } {
     if batch.is_empty() {
         return false
     }
@@ -1924,7 +1924,7 @@ pub fn run_poll_loop(
     mut b: Bot,
     stop: std.sync.Atomic<bool>,
     shared_health: std.sync.Mutex<gymclaw.runtime.scheduler.Health>,
-) needs { std.tasks.Tasks, std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, gymclaw.telegram.Telegram, TurnRunner, std.Unsafe } {
+) needs { std.tasks.Tasks, std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, gymclaw.telegram.Telegram, TurnRunner } {
     let offset: i64 = 0
     while !stop.load(std.sync.Ordering.Acquire) {
         // Sync latest scheduler health for `/status`.
@@ -2160,7 +2160,7 @@ test "route classifies sets, commands, and agent text" {
 }
 
 test "event wake obeys authority, retries failure, acks success, and skips typing" {
-    provide { std.sys.Host, gymclaw.db.sqlite.Sqlite3, std.Unsafe, BotMockTelegram(), FakeTurnRunner(true, "") } {
+    provide { std.sys.Host, gymclaw.db.sqlite.Sqlite3, BotMockTelegram(), FakeTurnRunner(true, "") } {
         let dir = std.r#test.TempDir.with_prefix("gymclaw-bot-ev-")?
         defer { try { std.r#test.TempDir.close(move dir)? } catch { _ => {} } }
         let path = std.path.join(dir.path(), "test.db")
@@ -2206,7 +2206,7 @@ test "event wake obeys authority, retries failure, acks success, and skips typin
 }
 
 test "owner activity defers background events and shows typing on owner turn" {
-    provide { std.sys.Host, gymclaw.db.sqlite.Sqlite3, std.Unsafe, BotMockTelegram(), FakeTurnRunner(false, "Which one drops?") } {
+    provide { std.sys.Host, gymclaw.db.sqlite.Sqlite3, BotMockTelegram(), FakeTurnRunner(false, "Which one drops?") } {
         let dir = std.r#test.TempDir.with_prefix("gymclaw-bot-act-")?
         defer { try { std.r#test.TempDir.close(move dir)? } catch { _ => {} } }
         let path = std.path.join(dir.path(), "test.db")
@@ -2271,7 +2271,7 @@ test "owner activity defers background events and shows typing on owner turn" {
 }
 
 test "album photos batch into one turn with dedup" {
-    provide { std.sys.Host, gymclaw.db.sqlite.Sqlite3, std.Unsafe, BotMockTelegram(), FakeTurnRunner(false, "Got it.") } {
+    provide { std.sys.Host, gymclaw.db.sqlite.Sqlite3, BotMockTelegram(), FakeTurnRunner(false, "Got it.") } {
         let dir = std.r#test.TempDir.with_prefix("gymclaw-bot-alb-")?
         defer { try { std.r#test.TempDir.close(move dir)? } catch { _ => {} } }
         let path = std.path.join(dir.path(), "test.db")
@@ -2314,7 +2314,7 @@ test "album photos batch into one turn with dedup" {
 }
 
 test "reaction labels assistant turn and routes thumbs down on latest reply" {
-    provide { std.sys.Host, gymclaw.db.sqlite.Sqlite3, std.Unsafe, BotMockTelegram(), FakeTurnRunner(false, "Fixed.") } {
+    provide { std.sys.Host, gymclaw.db.sqlite.Sqlite3, BotMockTelegram(), FakeTurnRunner(false, "Fixed.") } {
         let dir = std.r#test.TempDir.with_prefix("gymclaw-bot-react-")?
         defer { try { std.r#test.TempDir.close(move dir)? } catch { _ => {} } }
         let path = std.path.join(dir.path(), "test.db")

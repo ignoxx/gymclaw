@@ -118,7 +118,7 @@ priv fn insert_planned(
 
 priv fn seed_profile_and_push(
     db: gymclaw.db.sqlite.Connection,
-) needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let _ = gymclaw.domain.profile.update_profile(
         db,
         gymclaw.json_util.obj_val([("timezone", gymclaw.json_util.str_val("Europe/Berlin"))]),
@@ -151,7 +151,7 @@ priv fn setup_case(
     name: str,
     db: gymclaw.db.sqlite.Connection,
     now: gymclaw.time.Ts,
-) needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     if name == "onboarding_no_raw_json" {
         push_owner_message(db, "I want to build muscle 3x a week", now)?
     } else if name == "move_session_general" {
@@ -207,7 +207,7 @@ priv fn grade_case(
     name: str,
     db: gymclaw.db.sqlite.Connection,
     outcome: gymclaw.agent.TurnOutcome,
-) needs { std.sys.Env, std.sys.Clock, std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+) needs { std.sys.Env, std.sys.Clock, std.sys.Random, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     if outcome.failed {
         fail gymclaw.error.domain("EVAL_FAILED", "turn failed")
     }
@@ -307,7 +307,7 @@ priv layer CostTracker(): gymclaw.agent.ChatModel, CostCtrl needs { gymclaw.agen
 pub fn run_suite(
     chat_model: str,
     filter: Option<str>,
-) -> Vec<CaseResult> needs { gymclaw.agent.ChatModel, std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, gymclaw.agent.turnlog.SqliteSession, std.Unsafe } fails { gymclaw.error.Error } {
+) -> Vec<CaseResult> needs { gymclaw.agent.ChatModel, std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, gymclaw.agent.turnlog.SqliteSession } fails { gymclaw.error.Error } {
     let all = cases()
     let selected: Vec<Case> = []
     for i in 0..all.len() {
@@ -476,7 +476,7 @@ priv layer EvalScripted(replies: Vec<gymclaw.agent.openrouter.ModelReply>): gymc
 }
 
 test "eval harness grades passing and failing cases deterministically" {
-    provide { std.sys.Host, gymclaw.db.sqlite.Sqlite3, gymclaw.agent.turnlog.SqliteSession, std.Unsafe } {
+    provide { std.sys.Host, gymclaw.db.sqlite.Sqlite3, gymclaw.agent.turnlog.SqliteSession } {
         provide { EvalScripted([reply_call(gymclaw.json_util.obj_val([
             ("message", gymclaw.json_util.obj_val([
                 ("text", gymclaw.json_util.str_val("Great goal! Which days of the week work best for you?")),

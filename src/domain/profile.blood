@@ -386,7 +386,7 @@ pub fn Profile.from_json(v: std.json.Value) -> Profile fails { gymclaw.error.Err
     }
 }
 
-priv fn load_profile_row(db: gymclaw.db.sqlite.Connection) -> Option<Profile> needs { gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+priv fn load_profile_row(db: gymclaw.db.sqlite.Connection) -> Option<Profile> needs { gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let sql = "SELECT timezone, weekly_min_sessions, weekly_target_sessions, weekly_max_sessions, weekdays_allowed, minimum_full_rest_days_between_sessions, earliest_workout_start, latest_workout_finish, preferred_workout_minutes, minimum_workout_minutes, prep_minutes, commute_to_gym_minutes, commute_home_minutes, rest_seconds, crowd_preference_weight, gym_address, weight_unit, session_reminders FROM user_profile WHERE id = 1"
     let Some(row) = db.query_opt(sql, [])? else {
         return .None
@@ -438,7 +438,7 @@ priv fn reminders_json_str(rems: [gymclaw.db.models.SessionReminder]) -> str {
 }
 
 /// The profile, created with defaults (timezone from `GYMCLAW_TIMEZONE`) on first use.
-pub fn get_profile(db: gymclaw.db.sqlite.Connection) -> Profile needs { std.sys.Env, std.sys.Clock, std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+pub fn get_profile(db: gymclaw.db.sqlite.Connection) -> Profile needs { std.sys.Env, std.sys.Clock, std.sys.Random, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     if load_profile_row(db)? is .Some(p) {
         return p
     }
@@ -479,7 +479,7 @@ pub fn get_profile(db: gymclaw.db.sqlite.Connection) -> Profile needs { std.sys.
 }
 
 /// Apply `changes` (a JSON object of profile fields) and validate the result as a whole.
-pub fn update_profile(db: gymclaw.db.sqlite.Connection, changes: std.json.Value) -> Profile needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+pub fn update_profile(db: gymclaw.db.sqlite.Connection, changes: std.json.Value) -> Profile needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let current = get_profile(db)?
     let merged = gymclaw.json_util.merge_objects(current.to_json(), changes)
     let p = Profile.from_json(merged)?
@@ -512,7 +512,7 @@ pub fn update_profile(db: gymclaw.db.sqlite.Connection, changes: std.json.Value)
 }
 
 /// Secret token for the read-only `/calendar/<token>.ics` feed, if initialized.
-pub fn ics_token(db: gymclaw.db.sqlite.Connection) -> Option<str> needs { gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+pub fn ics_token(db: gymclaw.db.sqlite.Connection) -> Option<str> needs { gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let Some(row) = db.query_opt("SELECT ics_token FROM user_profile WHERE id = 1", [])? else {
         return .None
     }
@@ -523,7 +523,7 @@ pub fn ics_token(db: gymclaw.db.sqlite.Connection) -> Option<str> needs { gymcla
 }
 
 test "update_profile trims valid timezone and rejects invalid" {
-    provide { std.sys.Host, gymclaw.db.sqlite.Sqlite3, std.Unsafe } {
+    provide { std.sys.Host, gymclaw.db.sqlite.Sqlite3 } {
         let db = gymclaw.db.test_db()?
         defer db.close()
         let changes = gymclaw.json_util.obj_val([("timezone", gymclaw.json_util.str_val(" America/New_York "))])
@@ -546,7 +546,7 @@ test "update_profile trims valid timezone and rejects invalid" {
 }
 
 test "profile validation catches bad bounds, duplicates, and unknown fields" {
-    provide { std.sys.Host, gymclaw.db.sqlite.Sqlite3, std.Unsafe } {
+    provide { std.sys.Host, gymclaw.db.sqlite.Sqlite3 } {
         let db = gymclaw.db.test_db()?
         defer db.close()
         let p = get_profile(db)?
