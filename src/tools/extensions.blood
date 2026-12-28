@@ -1,0 +1,233 @@
+/// Scheduled reminder trigger tools (`gymclaw.domain.extensions`).
+namespace gymclaw.tools.extensions
+
+priv fn author(cx: gymclaw.tools.Ctx) -> gymclaw.domain.extensions.Author {
+    if cx.request_id.starts_with("dashboard:") || cx.request_id.starts_with("cli:") {
+        gymclaw.domain.extensions.Author.Owner
+    } else {
+        gymclaw.domain.extensions.Author.Agent
+    }
+}
+
+priv fn shown(e: gymclaw.domain.extensions.Extension) -> std.json.Value {
+    gymclaw.json_util.obj_val([
+        ("id", gymclaw.json_util.i64_val(e.id)),
+        ("kind", gymclaw.json_util.str_val(e.kind)),
+        ("name", gymclaw.json_util.str_val(e.name)),
+        ("enabled", gymclaw.json_util.bool_val(e.enabled)),
+        ("version", gymclaw.json_util.i64_val(e.version)),
+    ])
+}
+
+priv fn schema_when() -> std.json.Value {
+    gymclaw.json_util.obj_val([
+        ("type", gymclaw.json_util.str_val("object")),
+        ("required", gymclaw.json_util.list_val([gymclaw.json_util.str_val("on")])),
+        ("properties", gymclaw.json_util.obj_val([
+            ("on", gymclaw.json_util.obj_val([
+                ("type", gymclaw.json_util.str_val("string")),
+                ("enum", gymclaw.json_util.list_val([
+                    gymclaw.json_util.str_val("daily"),
+                    gymclaw.json_util.str_val("weekly"),
+                    gymclaw.json_util.str_val("once"),
+                    gymclaw.json_util.str_val("before_session"),
+                    gymclaw.json_util.str_val("after_session"),
+                    gymclaw.json_util.str_val("workout_finished"),
+                ])),
+            ])),
+            ("at", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("string")), ("description", gymclaw.json_util.str_val("Local time HH:MM."))])),
+            ("day", gymclaw.json_util.obj_val([
+                ("type", gymclaw.json_util.str_val("string")),
+                ("enum", gymclaw.json_util.list_val([
+                    gymclaw.json_util.str_val("mon"),
+                    gymclaw.json_util.str_val("tue"),
+                    gymclaw.json_util.str_val("wed"),
+                    gymclaw.json_util.str_val("thu"),
+                    gymclaw.json_util.str_val("fri"),
+                    gymclaw.json_util.str_val("sat"),
+                    gymclaw.json_util.str_val("sun"),
+                ])),
+            ])),
+            ("date", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("string")), ("description", gymclaw.json_util.str_val("Local date YYYY-MM-DD (for once)."))])),
+            ("minutes", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("integer")), ("description", gymclaw.json_util.str_val("Minutes before/after session."))])),
+            ("workout", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("string")), ("description", gymclaw.json_util.str_val("Optional template id filter."))])),
+        ])),
+    ])
+}
+
+pub fn schema_trigger_save() -> std.json.Value {
+    gymclaw.json_util.obj_val([
+        ("type", gymclaw.json_util.str_val("object")),
+        ("required", gymclaw.json_util.list_val([gymclaw.json_util.str_val("name"), gymclaw.json_util.str_val("when")])),
+        ("properties", gymclaw.json_util.obj_val([
+            ("name", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("string")), ("description", gymclaw.json_util.str_val("Short stable name, e.g. \"vitamins\" or \"weigh-in\". Saving the same name creates a new version."))])),
+            ("when", schema_when()),
+            ("message", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("string")), ("description", gymclaw.json_util.str_val("Fixed text sent directly via outbox with 0 LLM tokens (preferred for plain reminders)."))])),
+            ("instruction", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("string")), ("description", gymclaw.json_util.str_val("Instruction for the agent when a decision/check is needed (required if `message` is omitted)."))])),
+            ("skip_on_workout_day", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("boolean")), ("description", gymclaw.json_util.str_val("For direct `message` triggers: skip on days with a planned or finished workout."))])),
+            ("mid_workout", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("boolean")), ("description", gymclaw.json_util.str_val("Fire even during a live workout (default false: waits until workout ends)."))])),
+        ])),
+    ])
+}
+
+pub fn schema_extension_edit() -> std.json.Value {
+    gymclaw.json_util.obj_val([
+        ("type", gymclaw.json_util.str_val("object")),
+        ("required", gymclaw.json_util.list_val([gymclaw.json_util.str_val("id")])),
+        ("properties", gymclaw.json_util.obj_val([
+            ("id", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("integer"))])),
+            ("enabled", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("boolean")), ("description", gymclaw.json_util.str_val("Turn it off, or back on (only when the owner asks)."))])),
+            ("restore_version", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("integer")), ("description", gymclaw.json_util.str_val("Roll back to this earlier version (history: sql_query extension_version)."))])),
+        ])),
+    ])
+}
+
+pub fn schema_extension() -> std.json.Value {
+    gymclaw.json_util.obj_val([
+        ("type", gymclaw.json_util.str_val("object")),
+        ("required", gymclaw.json_util.list_val([gymclaw.json_util.str_val("action")])),
+        ("properties", gymclaw.json_util.obj_val([
+            ("action", gymclaw.json_util.obj_val([
+                ("type", gymclaw.json_util.str_val("string")),
+                ("enum", gymclaw.json_util.list_val([gymclaw.json_util.str_val("save"), gymclaw.json_util.str_val("edit")])),
+            ])),
+            ("name", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("string")), ("description", gymclaw.json_util.str_val("Short stable name, e.g. \"vitamins\" or \"weigh-in\". Saving the same name creates a new version."))])),
+            ("when", schema_when()),
+            ("message", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("string")), ("description", gymclaw.json_util.str_val("Fixed text sent directly via outbox with 0 LLM tokens (preferred for plain reminders)."))])),
+            ("instruction", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("string")), ("description", gymclaw.json_util.str_val("Instruction for the agent when a decision/check is needed (required if `message` is omitted)."))])),
+            ("skip_on_workout_day", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("boolean")), ("description", gymclaw.json_util.str_val("For direct `message` triggers: skip on days with a planned or finished workout."))])),
+            ("mid_workout", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("boolean")), ("description", gymclaw.json_util.str_val("Fire even during a live workout (default false: waits until workout ends)."))])),
+            ("id", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("integer"))])),
+            ("enabled", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("boolean")), ("description", gymclaw.json_util.str_val("Turn it off, or back on (only when the owner asks)."))])),
+            ("restore_version", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("integer")), ("description", gymclaw.json_util.str_val("Roll back to this earlier version (history: sql_query extension_version)."))])),
+        ])),
+    ])
+}
+
+pub fn tools() -> Vec<gymclaw.tools.ToolDef> {
+    [
+        gymclaw.tools.ToolDef {
+            name: "extension",
+            description: "Save or toggle a scheduled reminder trigger (daily/weekly/once/session/workout_finished). Set `message` (+ optional `skip_on_workout_day`) for instant zero-LLM reminders; use `instruction` only when a check/decision is needed.",
+            listed: gymclaw.tools.Listed.Always,
+            schema: schema_extension(),
+        },
+        gymclaw.tools.ToolDef {
+            name: "extension_edit",
+            description: "Turn a trigger off or on, or roll it back to an earlier version.",
+            listed: gymclaw.tools.Listed.Never,
+            schema: schema_extension_edit(),
+        },
+    ]
+}
+
+pub fn run_trigger_save(
+    cx: gymclaw.tools.Ctx,
+    args: std.json.Value,
+) -> std.json.Value needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+    let name = gymclaw.tools.req_str_field("trigger_save", args, "name")?
+    let Some(when_val) = args.get_view("when") else {
+        fail gymclaw.error.domain("INVALID_ARGUMENTS", "trigger_save: missing field 'when'")
+    }
+    let when = gymclaw.domain.extensions.When.from_json(when_val)?
+    let message = gymclaw.tools.opt_str_field("trigger_save", args, "message")?
+    let instruction = gymclaw.tools.opt_str_field("trigger_save", args, "instruction")? ?? ""
+    let skip_on_workout_day = gymclaw.tools.opt_bool_field("trigger_save", args, "skip_on_workout_day")? ?? false
+    let mid_workout = gymclaw.tools.opt_bool_field("trigger_save", args, "mid_workout")? ?? false
+    let spec = gymclaw.domain.extensions.Spec {
+        when,
+        instruction,
+        message,
+        skip_on_workout_day,
+        mid_workout,
+    }
+    let saved = gymclaw.domain.extensions.save(cx.db, name, spec, author(cx), cx.now)?
+    shown(saved)
+}
+
+pub fn run_extension_edit(
+    cx: gymclaw.tools.Ctx,
+    args: std.json.Value,
+) -> std.json.Value needs { gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+    let id = gymclaw.tools.req_i64_field("extension_edit", args, "id")?
+    let enabled_opt = gymclaw.tools.opt_bool_field("extension_edit", args, "enabled")?
+    let restore_opt = gymclaw.tools.opt_i64_field("extension_edit", args, "restore_version")?
+    let auth = author(cx)
+    let current: Option<gymclaw.domain.extensions.Extension> = .None
+    if restore_opt is .Some(version) {
+        current = .Some(gymclaw.domain.extensions.restore(cx.db, id, version, auth, cx.now)?)
+    }
+    if enabled_opt is .Some(enabled) {
+        if enabled && cx.background() {
+            fail gymclaw.error.domain("OWNER_REQUIRED", "Turning a trigger back on needs the owner's request")
+        }
+        current = .Some(gymclaw.domain.extensions.set_enabled(cx.db, id, enabled, auth, cx.now)?)
+    }
+    match current {
+        .Some(e) => shown(e)
+        .None => fail gymclaw.error.domain("NOTHING_TO_CHANGE", "Pass enabled or restore_version")
+    }
+}
+
+pub fn run_extension(
+    cx: gymclaw.tools.Ctx,
+    args: std.json.Value,
+) -> std.json.Value needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+    let action = gymclaw.tools.req_str_field("extension", args, "action")?
+    match action {
+        "save" => run_trigger_save(cx, args)?
+        "edit" => run_extension_edit(cx, args)?
+        _ => fail gymclaw.error.domain("INVALID_ARGUMENTS", "extension: unknown action '$action' (expected save or edit)")
+    }
+}
+
+pub fn call_tool(
+    cx: gymclaw.tools.Ctx,
+    name: str,
+    args: std.json.Value,
+) -> Option<std.json.Value> needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+    match name {
+        "extension" => .Some(run_extension(cx, args)?)
+        "trigger_save" => .Some(run_trigger_save(cx, args)?)
+        "extension_edit" => .Some(run_extension_edit(cx, args)?)
+        _ => .None
+    }
+}
+
+test "extension save and edit enforce background owner check" {
+    provide { std.sys.Host, gymclaw.db.sqlite.Sqlite3, std.Unsafe } {
+        let db = gymclaw.db.test_db()?
+        defer db.close()
+        let now = gymclaw.time.Ts.parse("2026-10-13T10:00:00Z", .None)?
+        let cx = gymclaw.tools.Ctx.test(db, now, "r1", "/tmp")
+        let saved = run_extension(cx, gymclaw.json_util.obj_val([
+            ("action", gymclaw.json_util.str_val("save")),
+            ("name", gymclaw.json_util.str_val("vitamins")),
+            ("when", gymclaw.json_util.obj_val([("on", gymclaw.json_util.str_val("daily")), ("at", gymclaw.json_util.str_val("09:00"))])),
+            ("message", gymclaw.json_util.str_val("Take vitamins")),
+        ]))?
+        let id = gymclaw.json_util.get_i64(saved, "id") ?? 0
+        assert id > 0
+        assert gymclaw.json_util.get_bool(saved, "enabled") == .Some(true)
+
+        let bg = gymclaw.tools.Ctx.test(db, now, "event-123", "/tmp")
+        let disabled = run_extension(bg, gymclaw.json_util.obj_val([
+            ("action", gymclaw.json_util.str_val("edit")),
+            ("id", gymclaw.json_util.i64_val(id)),
+            ("enabled", gymclaw.json_util.bool_val(false)),
+        ]))?
+        assert gymclaw.json_util.get_bool(disabled, "enabled") == .Some(false)
+
+        let code = try {
+            let _ = run_extension(bg, gymclaw.json_util.obj_val([
+                ("action", gymclaw.json_util.str_val("edit")),
+                ("id", gymclaw.json_util.i64_val(id)),
+                ("enabled", gymclaw.json_util.bool_val(true)),
+            ]))?
+            ""
+        } catch {
+            e => e.code()
+        }
+        assert code == "OWNER_REQUIRED"
+    }
+}

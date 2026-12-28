@@ -1,0 +1,1046 @@
+/// Renders `CoachView`s in the owner chat.
+///
+/// Keeps one "live" card (current set or rest countdown) and "extras" (swap options). Old buttons
+/// disappear as soon as the workout moves on. Rest cards are edited every 5 s and, at
+/// `rest_until` (+50 ms, so the domain sees the rest as due), the countdown is deleted and a fresh
+/// set card is sent so the phone notifies.
+namespace gymclaw.telegram.coach
+
+pub const TICK_MS: i64 = 5_000
+pub const CONSUMED_LIMIT: u64 = 64
+
+priv fn pad2(n: i64) -> str {
+    if n < 10 { "0$n" } else { "$n" }
+}
+
+/// "⏱ 1:25 until Bench set 2/2" for rest cards; other cards as they are.
+pub fn with_rest(card: gymclaw.domain.view.Card, now: gymclaw.time.Ts) -> str {
+    let Some(until) = card.rest_until else { return card.text.clone() }
+    let diff_ns = until.ns - now.ns
+    let ms = if diff_ns <= 0 { 0 } else { diff_ns / 1_000_000 }
+    let left = (ms + 999) / 1000
+    "⏱ ${left / 60}:${pad2(left % 60)} ${card.text}"
+}
+
+/// The message a button was tapped on. `text` is its visible text, for messages from before a restart.
+@derive(Eq, Show)
+pub struct Tapped {
+    pub message_id: i64
+    pub text: Option<str>
+}
+
+pub fn Tapped.default() -> Tapped {
+    Tapped { message_id: 0, text: .None }
+}
+
+/// A card that was sent to Telegram, paired with the full text to store in `chat_message`
+/// (for `Preview` cards, the Telegram photo goes out without a caption while history keeps `card.text`).
+@derive(Eq, Show)
+pub struct RecordedCard {
+    pub card: gymclaw.domain.view.Card
+    pub text: str
+    pub message_id: i64
+}
+
+/// Persist recorded coach cards into `chat_message`.
+pub fn record_cards(
+    db: gymclaw.db.sqlite.Connection,
+    cards: Vec<RecordedCard>,
+    now: gymclaw.time.Ts,
+) needs { gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
+    for r in cards {
+        let meta = r.card.meta().encode()
+        let _ = db.execute(
+            "INSERT INTO chat_message (at, role, text, telegram_message_id, meta_json) VALUES (?1, 'bot', ?2, ?3, ?4)",
+            [
+                gymclaw.db.sqlite.SqlVal.Text(now.db()),
+                gymclaw.db.sqlite.SqlVal.Text(r.text.clone()),
+                gymclaw.db.sqlite.SqlVal.Int(r.message_id),
+                gymclaw.db.sqlite.SqlVal.Text(meta),
+            ],
+        )?
+    }
+}
+
+@derive(Eq, Show)
+pub struct Entry {
+    pub message_id: i64
+    pub card: gymclaw.domain.view.Card
+    /// Identity of the running countdown (0 = none). A step whose id no longer matches stops.
+    pub countdown: u64
+}
+
+/// Countdowns and swap options are throwaway: deleted once replaced, so the chat stays clean.
+pub fn Entry.throwaway(e: Entry) -> bool {
+    e.card.kind == gymclaw.domain.view.CardKind.Rest
+        || e.card.kind == gymclaw.domain.view.CardKind.Option
+}
+
+/// Result of one countdown tick.
+@derive(Copy, Eq, Show)
+pub enum TickOutcome {
+    /// No active rest countdown.
+    Idle
+    /// Rest still running; live countdown message was edited (or non-fatal edit error skipped).
+    Edited
+    /// Live countdown message was deleted by the owner; live state cleared, do not fire rest-over.
+    Gone
+    /// Rest reached `rest_until`; caller should invoke `handle_rest_over` and `apply` the result.
+    RestOver
+}
+
+@derive(Eq, Show)
+pub struct Coach {
+    pub chat: i64
+    pub live: Option<Entry>
+    pub extras: Vec<Entry>
+    pub next_countdown: u64
+    /// Messages whose buttons have already been retired or removed, so in-flight duplicate taps
+    /// do not replay the action.
+    pub consumed_ids: Vec<i64>
+}
+
+pub fn Coach.new(chat: i64) -> Coach {
+    Coach {
+        chat,
+        live: .None,
+        extras: [],
+        next_countdown: 0u64,
+        consumed_ids: [],
+    }
+}
+
+/// True once this message's buttons have been retired or removed, so a duplicate tap in flight
+/// does not replay the action.
+pub fn Coach.consumed(c: Coach, message_id: i64) -> bool {
+    c.consumed_ids.contains(message_id)
+}
+
+priv fn Coach.mark_consumed(mut c: Coach, message_id: i64) {
+    if message_id == 0 || c.consumed_ids.contains(message_id) {
+        return
+    }
+    if c.consumed_ids.len() >= CONSUMED_LIMIT {
+        let trimmed: Vec<i64> = []
+        for i in 1..c.consumed_ids.len() {
+            trimmed.push(c.consumed_ids[i])
+        }
+        c.consumed_ids = move trimmed
+    }
+    c.consumed_ids.push(message_id)
+}
+
+/// The live card's text and how many extras are up.
+pub fn Coach.shown(c: Coach) -> (Option<str>, u64) {
+    let text: Option<str> = match c.live {
+        .Some(l) => .Some(l.card.text.clone())
+        .None => .None
+    }
+    (text, c.extras.len())
+}
+
+priv fn Coach.send_card(
+    c: Coach,
+    text: str,
+    card: gymclaw.domain.view.Card,
+    mut recorded: Vec<RecordedCard>,
+) -> i64 needs { gymclaw.telegram.Telegram } fails { gymclaw.error.Error } {
+    let caption = if card.kind == gymclaw.domain.view.CardKind.Preview { "" } else { text.clone() }
+    let id = gymclaw.telegram.Telegram.send(
+        c.chat,
+        caption,
+        card.photo.clone(),
+        card.buttons.clone(),
+        card.effect.clone(),
+    )?
+    recorded.push(RecordedCard { card: card.clone(), text: text.clone(), message_id: id })
+    id
+}
+
+/// Photo cards are edited as captions; a text edit on them fails first and costs a round trip.
+priv fn Coach.edit_entry(
+    c: Coach,
+    entry: Entry,
+    text: str,
+    buttons: Vec<Vec<gymclaw.domain.view.Button>>,
+) needs { gymclaw.telegram.Telegram } fails { gymclaw.error.Error } {
+    gymclaw.telegram.Telegram.edit(c.chat, entry.message_id, text, buttons, entry.card.photo.is_some())?
+}
+
+priv fn Coach.remove_entry(mut c: Coach, entry: Entry) needs { gymclaw.telegram.Telegram } {
+    c.mark_consumed(entry.message_id)
+    try {
+        gymclaw.telegram.Telegram.remove(c.chat, entry.message_id)?
+    } catch {
+        _ => {}
+    }
+}
+
+priv fn Coach.retire_entry(mut c: Coach, entry: Entry, ack: Option<str>) needs { gymclaw.telegram.Telegram } {
+    if entry.throwaway() {
+        c.remove_entry(entry)
+        return
+    }
+    c.mark_consumed(entry.message_id)
+    let text = match ack {
+        .Some(a) => "${entry.card.text}\n$a"
+        .None => entry.card.text.clone()
+    }
+    try {
+        c.edit_entry(entry, text, [])?
+    } catch {
+        _ => {}
+    }
+}
+
+priv fn Coach.clear_extras(mut c: Coach) needs { gymclaw.telegram.Telegram } {
+    let old = std.mem.take(mut c.extras)
+    for entry in old {
+        c.remove_entry(entry)
+    }
+}
+
+priv fn Coach.bump_countdown(mut c: Coach) {
+    if c.live is .Some(live) {
+        c.next_countdown += 1
+        let updated = Entry {
+            message_id: live.message_id,
+            card: live.card.clone(),
+            countdown: c.next_countdown,
+        }
+        c.live = .Some(move updated)
+    }
+}
+
+/// Milliseconds to wait before the next countdown tick (`0..=5000`, adding 50 ms past `rest_until`
+/// so the domain sees the rest as due), or `.None` when no live rest countdown is active.
+pub fn Coach.next_tick_ms(c: Coach, now: gymclaw.time.Ts) -> Option<u64> {
+    let Some(live) = c.live else { return .None }
+    let Some(until) = live.card.rest_until else { return .None }
+    let diff_ms = (until.ns - now.ns) / 1_000_000 + 50
+    let clamped = if diff_ms < 0 {
+        0
+    } else if diff_ms > TICK_MS {
+        TICK_MS
+    } else {
+        diff_ms
+    }
+    .Some(clamped.to_u64())
+}
+
+/// Advance the active rest countdown at `now`.
+pub fn Coach.tick(mut c: Coach, now: gymclaw.time.Ts) -> TickOutcome needs { gymclaw.telegram.Telegram } {
+    let Some(live) = c.live.clone() else { return TickOutcome.Idle }
+    let Some(until) = live.card.rest_until else { return TickOutcome.Idle }
+    if until.ns > now.ns {
+        let gone = try {
+            c.edit_entry(live.clone(), with_rest(live.card.clone(), now), live.card.buttons.clone())?
+            false
+        } catch {
+            e => gymclaw.telegram.is_gone(e)
+        }
+        if gone {
+            // The countdown is gone, so is its job: stop, and never announce the rest it was showing.
+            c.live = .None
+            return TickOutcome.Gone
+        }
+        return TickOutcome.Edited
+    }
+    TickOutcome.RestOver
+}
+
+/// Apply one coach result. `tapped` is the pressed message; `inbound` a typed set to react to.
+/// Returns every card sent (with its full history text and Telegram message id) for `chat_message`.
+pub fn Coach.apply(
+    mut c: Coach,
+    view: gymclaw.domain.view.CoachView,
+    tapped: Option<Tapped>,
+    inbound: Option<i64>,
+    now: gymclaw.time.Ts,
+) -> Vec<RecordedCard> needs { gymclaw.telegram.Telegram } fails { gymclaw.error.Error } {
+    let recorded: Vec<RecordedCard> = []
+    if inbound is .Some(message) && view.react is .Some(emoji) {
+        try {
+            gymclaw.telegram.Telegram.react(c.chat, message, .Some(emoji.clone()))?
+        } catch {
+            _ => {}
+        }
+    }
+    for edit in view.edits {
+        // Old messages can be gone or unchanged; the change behind the edit is saved either way.
+        try {
+            gymclaw.telegram.Telegram.edit(
+                c.chat,
+                edit.message_id,
+                edit.card.text,
+                edit.card.buttons,
+                edit.card.photo.is_some(),
+            )?
+        } catch {
+            _ => {}
+        }
+    }
+    if view.standalone {
+        // Previews etc. are their own messages; the live workout card stays as it is.
+        for card in view.cards {
+            let _ = c.send_card(card.text.clone(), card, mut recorded)?
+        }
+        return recorded
+    }
+    if view.live_buttons is .Some(buttons) {
+        // Swap: the current card's buttons become wait/later, options go below it.
+        if c.live is .Some(live) {
+            try {
+                c.edit_entry(live.clone(), with_rest(live.card.clone(), now), buttons)?
+            } catch {
+                _ => {}
+            }
+        }
+        c.clear_extras()
+        for card in view.cards {
+            let message_id = c.send_card(card.text.clone(), card.clone(), mut recorded)?
+            c.extras.push(Entry { message_id, card: card.clone(), countdown: 0u64 })
+        }
+        return recorded
+    }
+    if view.refresh && c.live.is_some() && !view.cards.is_empty() {
+        // Same message, new content (rest shortened): the running countdown picks up the new time.
+        let Some(old_live) = c.live.clone() else { return recorded }
+        let new_card = view.cards[0].clone()
+        let updated = Entry {
+            message_id: old_live.message_id,
+            card: new_card.clone(),
+            countdown: old_live.countdown,
+        }
+        c.live = .Some(updated.clone())
+        try {
+            c.edit_entry(updated, with_rest(new_card.clone(), now), new_card.buttons.clone())?
+        } catch {
+            _ => {}
+        }
+        if new_card.rest_until.is_some() {
+            c.bump_countdown()
+        }
+        return recorded
+    }
+    if view.keep && view.cards.is_empty() {
+        return recorded
+    }
+    if view.restore {
+        c.clear_extras()
+        if c.live is .Some(live) {
+            try {
+                c.edit_entry(live.clone(), with_rest(live.card.clone(), now), live.card.buttons.clone())?
+            } catch {
+                _ => {}
+            }
+        }
+        return recorded
+    }
+
+    let entries: Vec<Entry> = []
+    if c.live is .Some(l) {
+        entries.push(l.clone())
+    }
+    for e in c.extras {
+        entries.push(e.clone())
+    }
+    let known: Option<Entry> = match tapped {
+        .Some(t) => {
+            let found: Option<Entry> = .None
+            for e in entries {
+                if e.message_id == t.message_id {
+                    found = .Some(e.clone())
+                    break
+                }
+            }
+            found
+        }
+        .None => .None
+    }
+
+    if view.delete {
+        for entry in entries {
+            c.remove_entry(entry)
+        }
+        if tapped is .Some(t) && known.is_none() {
+            c.mark_consumed(t.message_id)
+            try {
+                gymclaw.telegram.Telegram.remove(c.chat, t.message_id)?
+            } catch {
+                _ => {}
+            }
+        }
+    } else {
+        let target: Option<Entry> = match known.clone() {
+            .Some(k) => .Some(k)
+            .None => if tapped.is_some() { .None } else { c.live.clone() }
+        }
+        if target is .Some(tgt) {
+            c.retire_entry(tgt, view.ack.clone())
+        } else if tapped is .Some(t) && view.ack is .Some(ack) {
+            // Message from before a restart (or a reminder): we only know its visible text.
+            c.mark_consumed(t.message_id)
+            let base = t.text ?? ""
+            let text = "$base\n$ack"
+            try {
+                gymclaw.telegram.Telegram.edit(c.chat, t.message_id, text, [], false)?
+            } catch {
+                _ => {}
+            }
+        }
+        for entry in entries {
+            let is_target = match target {
+                .Some(tgt) => tgt.message_id == entry.message_id
+                .None => false
+            }
+            if !is_target {
+                c.retire_entry(entry, .None)
+            }
+        }
+    }
+
+    c.live = .None
+    c.extras.clear()
+    for card in view.cards {
+        let message_id = c.send_card(with_rest(card.clone(), now), card.clone(), mut recorded)?
+        c.live = .Some(Entry { message_id, card: card.clone(), countdown: 0u64 })
+        if card.rest_until.is_some() {
+            c.bump_countdown()
+        }
+    }
+    recorded
+}
+
+// ---- Test harness & tests ----
+
+@derive(Eq, Show)
+pub enum Call {
+    Send { text: str, buttons: Vec<Vec<gymclaw.domain.view.Button>> }
+    Edit { message: i64, text: str, buttons: Vec<Vec<gymclaw.domain.view.Button>>, caption: bool }
+    Buttons { message: i64, buttons: Vec<Vec<gymclaw.domain.view.Button>> }
+    Remove { message: i64 }
+    Pin { message: i64, pinned: bool }
+    Effect { effect: str }
+    React { message: i64, emoji: Option<str> }
+    Typing
+    Answer { id: str, text: Option<str> }
+}
+
+priv struct FakeState {
+    calls: Vec<Call>
+    sent_count: i64
+    gone: bool
+    fail_send: bool
+}
+
+priv shareable service FakeCtrl {
+    fn calls() -> Vec<Call>
+}
+
+priv fn fake_store_new(gone: bool, fail_send: bool) -> std.sync.Shared<std.sync.Mutex<FakeState>> {
+    std.sync.Shared.new(
+        std.sync.Mutex.new(FakeState { calls: [], sent_count: 0, gone, fail_send }),
+    )
+}
+
+priv layer FakeTelegram(gone: bool, fail_send: bool): gymclaw.telegram.Telegram, FakeCtrl {
+    let store: std.sync.Shared<std.sync.Mutex<FakeState>> = fake_store_new(gone, fail_send)
+
+    fn send(
+        chat: i64,
+        text: str,
+        photo: Option<str>,
+        buttons: Vec<Vec<gymclaw.domain.view.Button>>,
+        effect: Option<str>,
+    ) -> i64 fails { gymclaw.error.Error } {
+        let _ = chat
+        let _ = photo
+        let failed = std.sync.Shared.with_mutex<FakeState, bool>(store, |mut st: FakeState| -> bool {
+            st.fail_send
+        })
+        if failed {
+            fail gymclaw.error.domain("TELEGRAM_ERROR", "sendMessage: timeout")
+        }
+        std.sync.Shared.with_mutex<FakeState, i64>(store, |mut st: FakeState| -> i64 {
+            if effect is .Some(eff) {
+                st.calls.push(Call.Effect { effect: eff.clone() })
+            }
+            st.calls.push(Call.Send { text: text.clone(), buttons: buttons.clone() })
+            st.sent_count += 1
+            99 + st.sent_count
+        })
+    }
+    fn edit(chat: i64, message: i64, text: str, buttons: Vec<Vec<gymclaw.domain.view.Button>>, caption: bool) fails { gymclaw.error.Error } {
+        let _ = chat
+        let is_g = std.sync.Shared.with_mutex<FakeState, bool>(store, |mut st: FakeState| -> bool {
+            st.calls.push(Call.Edit { message, text: text.clone(), buttons: buttons.clone(), caption })
+            st.gone
+        })
+        if is_g {
+            fail gymclaw.error.domain("TELEGRAM_ERROR", "editMessageText: Bad Request: message to edit not found")
+        }
+    }
+    fn edit_buttons(chat: i64, message: i64, buttons: Vec<Vec<gymclaw.domain.view.Button>>) fails { gymclaw.error.Error } {
+        let _ = chat
+        std.sync.Shared.with_mutex<FakeState, ()>(store, |mut st: FakeState| {
+            st.calls.push(Call.Buttons { message, buttons: buttons.clone() })
+        })
+    }
+    fn remove(chat: i64, message: i64) fails { gymclaw.error.Error } {
+        let _ = chat
+        std.sync.Shared.with_mutex<FakeState, ()>(store, |mut st: FakeState| {
+            st.calls.push(Call.Remove { message })
+        })
+    }
+    fn pin(chat: i64, message: i64, pinned: bool) fails { gymclaw.error.Error } {
+        let _ = chat
+        std.sync.Shared.with_mutex<FakeState, ()>(store, |mut st: FakeState| {
+            st.calls.push(Call.Pin { message, pinned })
+        })
+    }
+    fn react(chat: i64, message: i64, emoji: Option<str>) fails { gymclaw.error.Error } {
+        let _ = chat
+        std.sync.Shared.with_mutex<FakeState, ()>(store, |mut st: FakeState| {
+            st.calls.push(Call.React { message, emoji: emoji.clone() })
+        })
+    }
+    fn typing(chat: i64) fails { gymclaw.error.Error } {
+        let _ = chat
+        std.sync.Shared.with_mutex<FakeState, ()>(store, |mut st: FakeState| {
+            st.calls.push(Call.Typing)
+        })
+    }
+    fn answer_callback(callback_id: str, text: Option<str>) fails { gymclaw.error.Error } {
+        std.sync.Shared.with_mutex<FakeState, ()>(store, |mut st: FakeState| {
+            st.calls.push(Call.Answer { id: callback_id.clone(), text: text.clone() })
+        })
+    }
+    fn updates(offset: i64, timeout_secs: u64) -> Vec<gymclaw.telegram.Update> fails { gymclaw.error.Error } {
+        let _ = offset
+        let _ = timeout_secs
+        []
+    }
+    fn download(file_id: str) -> Vec<u8> fails { gymclaw.error.Error } {
+        std.bytes.of_str(file_id)
+    }
+    fn calls() -> Vec<Call> {
+        let out: Vec<Call> = []
+        std.sync.Shared.with_mutex<FakeState, ()>(store, |mut st: FakeState| {
+            for i in 0..st.calls.len() {
+                out.push(st.calls[i].clone())
+            }
+        })
+        out
+    }
+}
+
+priv fn ts(text: str) -> gymclaw.time.Ts fails { gymclaw.error.Error } {
+    gymclaw.time.Ts.parse(text, .None)?
+}
+
+priv fn make_card(text: str) -> gymclaw.domain.view.Card {
+    let c = gymclaw.domain.view.Card.default()
+    gymclaw.domain.view.Card {
+        text: text.clone(),
+        photo: c.photo,
+        buttons: [[gymclaw.domain.view.Button { text: "✅ 10 × 40 kg", data: "gc:log:abcd1234:40:10" }]],
+        rest_until: c.rest_until,
+        kind: c.kind,
+        effect: c.effect,
+        workout_id: c.workout_id,
+        exercise_id: c.exercise_id,
+    }
+}
+
+priv fn make_rest(text: str, until: gymclaw.time.Ts) -> gymclaw.domain.view.Card {
+    let c = make_card(text)
+    gymclaw.domain.view.Card {
+        text: c.text,
+        photo: c.photo,
+        buttons: c.buttons,
+        rest_until: .Some(until),
+        kind: gymclaw.domain.view.CardKind.Rest,
+        effect: c.effect,
+        workout_id: c.workout_id,
+        exercise_id: c.exercise_id,
+    }
+}
+
+priv fn make_view(cards: Vec<gymclaw.domain.view.Card>) -> gymclaw.domain.view.CoachView {
+    let v = gymclaw.domain.view.CoachView.default()
+    gymclaw.domain.view.CoachView {
+        handled: true,
+        react: v.react,
+        ack: v.ack,
+        cards: cards.clone(),
+        delete: v.delete,
+        refresh: v.refresh,
+        keep: v.keep,
+        restore: v.restore,
+        standalone: v.standalone,
+        live_buttons: v.live_buttons,
+        edits: v.edits,
+    }
+}
+
+test "rest countdown text" {
+    let t0 = ts("2026-10-02T18:00:00Z")?
+    let rest = make_rest("until **Bench** set 2/2", t0)
+    let before = gymclaw.time.Ts { ns: t0.mins(-1).ns - 25 * gymclaw.time.NS_PER_SEC }
+    assert with_rest(rest.clone(), before) == "⏱ 1:25 until **Bench** set 2/2"
+    let after = gymclaw.time.Ts { ns: t0.ns + 1_000_000 }
+    assert with_rest(rest, after) == "⏱ 0:00 until **Bench** set 2/2"
+}
+
+test "typed set then countdown then fresh card" {
+    let t0 = ts("2026-10-02T18:00:00Z")?
+    let until = ts("2026-10-02T18:01:30Z")?
+    provide { FakeTelegram(false, false) } {
+        let coach = Coach.new(1)
+        let _ = coach.apply(make_view([make_card("Bench · set 1")]), .None, .None, t0)?
+        let v0 = make_view([make_rest("until Bench set 2/2", until)])
+        let resting = gymclaw.domain.view.CoachView {
+            handled: v0.handled,
+            react: .Some("👍"),
+            ack: .Some("✅ 10 × 40 kg"),
+            cards: v0.cards,
+            delete: v0.delete,
+            refresh: v0.refresh,
+            keep: v0.keep,
+            restore: v0.restore,
+            standalone: v0.standalone,
+            live_buttons: v0.live_buttons,
+            edits: v0.edits,
+        }
+        let _ = coach.apply(resting, .None, .Some(7), t0)?
+        let calls = FakeCtrl.calls()
+        assert calls[1] == Call.React { message: 7, emoji: .Some("👍") }
+        assert calls[2] == Call.Edit { message: 100, text: "Bench · set 1\n✅ 10 × 40 kg", buttons: [], caption: false }
+        match calls[3].clone() {
+            .Send { text, .. } => assert text == "⏱ 1:30 until Bench set 2/2"
+            _ => assert false
+        }
+
+        // Tick at +5s
+        assert coach.next_tick_ms(t0) == .Some(5000u64)
+        let t5 = gymclaw.time.Ts { ns: t0.secs(5).ns + 1_000_000 }
+        assert coach.tick(t5) == TickOutcome.Edited
+        let calls2 = FakeCtrl.calls()
+        match calls2[calls2.len() - 1].clone() {
+            .Edit { message, text, .. } => {
+                assert message == 101
+                assert text == "⏱ 1:25 until Bench set 2/2"
+            }
+            _ => assert false
+        }
+
+        // Tick at rest_until -> RestOver, then apply fresh set card with delete=true
+        let t_done = t0.secs(90)
+        assert coach.tick(t_done) == TickOutcome.RestOver
+        let v_next = make_view([make_card("Bench · set 2")])
+        let next_view = gymclaw.domain.view.CoachView {
+            handled: v_next.handled,
+            react: v_next.react,
+            ack: v_next.ack,
+            cards: v_next.cards,
+            delete: true,
+            refresh: v_next.refresh,
+            keep: v_next.keep,
+            restore: v_next.restore,
+            standalone: v_next.standalone,
+            live_buttons: v_next.live_buttons,
+            edits: v_next.edits,
+        }
+        let _ = coach.apply(next_view, .None, .None, t_done)?
+        let calls3 = FakeCtrl.calls()
+        assert calls3[calls3.len() - 2] == Call.Remove { message: 101 }
+        match calls3[calls3.len() - 1].clone() {
+            .Send { text, .. } => assert text == "Bench · set 2"
+            _ => assert false
+        }
+        assert coach.shown() == (.Some("Bench · set 2"), 0u64)
+    }
+}
+
+test "next_tick_ms lands at rest_until plus 50ms" {
+    let t0 = ts("2026-10-02T18:00:00Z")?
+    let until = ts("2026-10-02T18:00:07Z")?
+    provide { FakeTelegram(false, false) } {
+        let coach = Coach.new(1)
+        let _ = coach.apply(make_view([make_rest("until Bench set 2/2", until)]), .None, .None, t0)?
+        assert coach.next_tick_ms(t0) == .Some(5000u64)
+        let t5 = t0.secs(5)
+        assert coach.tick(t5) == TickOutcome.Edited
+        assert coach.next_tick_ms(t5) == .Some(2050u64)
+        let t_end = gymclaw.time.Ts { ns: t5.ns + 2_050_000_000 }
+        assert coach.tick(t_end) == TickOutcome.RestOver
+    }
+}
+
+test "shortened rest edits the same countdown" {
+    let t0 = ts("2026-10-02T18:00:00Z")?
+    provide { FakeTelegram(false, false) } {
+        let coach = Coach.new(1)
+        let _ = coach.apply(make_view([make_rest("until Bench set 2/2", ts("2026-10-02T18:01:30Z")?)]), .None, .None, t0)?
+        let v_short = make_view([make_rest("until Bench set 2/2", ts("2026-10-02T18:01:00Z")?)])
+        let shorter = gymclaw.domain.view.CoachView {
+            handled: v_short.handled,
+            react: v_short.react,
+            ack: v_short.ack,
+            cards: v_short.cards,
+            delete: v_short.delete,
+            refresh: true,
+            keep: v_short.keep,
+            restore: v_short.restore,
+            standalone: v_short.standalone,
+            live_buttons: v_short.live_buttons,
+            edits: v_short.edits,
+        }
+        let _ = coach.apply(shorter, .None, .None, t0)?
+        let calls = FakeCtrl.calls()
+        match calls[calls.len() - 1].clone() {
+            .Edit { message, text, .. } => {
+                assert message == 100
+                assert text == "⏱ 1:00 until Bench set 2/2"
+            }
+            _ => assert false
+        }
+        let keep_v = gymclaw.domain.view.CoachView {
+            handled: true,
+            react: .None,
+            ack: .None,
+            cards: [],
+            delete: false,
+            refresh: false,
+            keep: true,
+            restore: false,
+            standalone: false,
+            live_buttons: .None,
+            edits: [],
+        }
+        let _ = coach.apply(keep_v, .None, .None, t0)?
+        assert coach.shown() == (.Some("until Bench set 2/2"), 0u64)
+    }
+}
+
+test "swap menu restore and choice" {
+    let t0 = ts("2026-10-02T18:00:00Z")?
+    provide { FakeTelegram(false, false) } {
+        let coach = Coach.new(1)
+        let _ = coach.apply(make_view([make_card("Cable fly")]), .None, .None, t0)?
+        let menu: Vec<Vec<gymclaw.domain.view.Button>> = [[gymclaw.domain.view.Button { text: "⏳ I'll wait", data: "gc:wait:abcd1234" }]]
+        let opt_a = gymclaw.domain.view.Card {
+            text: "Option A",
+            photo: .None,
+            buttons: make_card("Option A").buttons,
+            rest_until: .None,
+            kind: gymclaw.domain.view.CardKind.Option,
+            effect: .None,
+            workout_id: .None,
+            exercise_id: .None,
+        }
+        let opt_b = gymclaw.domain.view.Card {
+            text: "Option B",
+            photo: .None,
+            buttons: make_card("Option B").buttons,
+            rest_until: .None,
+            kind: gymclaw.domain.view.CardKind.Option,
+            effect: .None,
+            workout_id: .None,
+            exercise_id: .None,
+        }
+        let swap = gymclaw.domain.view.CoachView {
+            handled: true,
+            react: .None,
+            ack: .None,
+            cards: [opt_a, opt_b],
+            delete: false,
+            refresh: false,
+            keep: true,
+            restore: false,
+            standalone: false,
+            live_buttons: .Some(menu.clone()),
+            edits: [],
+        }
+        let _ = coach.apply(swap.clone(), .Some(Tapped { message_id: 100, text: .None }), .None, t0)?
+        assert FakeCtrl.calls()[1] == Call.Edit { message: 100, text: "Cable fly", buttons: menu, caption: false }
+        assert coach.shown().1 == 2u64
+
+        let restore = gymclaw.domain.view.CoachView {
+            handled: true,
+            react: .None,
+            ack: .None,
+            cards: [],
+            delete: false,
+            refresh: false,
+            keep: false,
+            restore: true,
+            standalone: false,
+            live_buttons: .None,
+            edits: [],
+        }
+        let _ = coach.apply(restore, .Some(Tapped { message_id: 100, text: .None }), .None, t0)?
+        let calls = FakeCtrl.calls()
+        assert calls[calls.len() - 3] == Call.Remove { message: 101 }
+        assert calls[calls.len() - 2] == Call.Remove { message: 102 }
+        match calls[calls.len() - 1].clone() {
+            .Edit { message, buttons, .. } => {
+                assert message == 100
+                assert buttons.len() == 1
+                assert buttons[0][0].data.starts_with("gc:log")
+            }
+            _ => assert false
+        }
+
+        let _ = coach.apply(swap, .Some(Tapped { message_id: 100, text: .None }), .None, t0)?
+        let chosen = gymclaw.domain.view.CoachView {
+            handled: true,
+            react: .None,
+            ack: .None,
+            cards: [make_card("Option A · set 1")],
+            delete: true,
+            refresh: false,
+            keep: false,
+            restore: false,
+            standalone: false,
+            live_buttons: .None,
+            edits: [],
+        }
+        let _ = coach.apply(chosen, .Some(Tapped { message_id: 104, text: .None }), .None, t0)?
+        let removed: Vec<i64> = []
+        for call in FakeCtrl.calls() {
+            if call is .Remove { message } {
+                removed.push(message)
+            }
+        }
+        let n = removed.len()
+        assert removed[n - 3] == 100
+        assert removed[n - 2] == 103
+        assert removed[n - 1] == 104
+        assert coach.shown() == (.Some("Option A · set 1"), 0u64)
+    }
+}
+
+test "standalone preview leaves live card and records full plan text" {
+    let t0 = ts("2026-10-02T18:00:00Z")?
+    provide { FakeTelegram(false, false) } {
+        let coach = Coach.new(1)
+        let _ = coach.apply(make_view([make_card("Bench · set 1")]), .None, .None, t0)?
+        let preview = gymclaw.domain.view.Card {
+            text: "Pull · Mon 10:30",
+            photo: .Some("/x/pull.png"),
+            buttons: make_card("Pull · Mon 10:30").buttons,
+            rest_until: .None,
+            kind: gymclaw.domain.view.CardKind.Preview,
+            effect: .None,
+            workout_id: .None,
+            exercise_id: .None,
+        }
+        let standalone = gymclaw.domain.view.CoachView {
+            handled: true,
+            react: .None,
+            ack: .None,
+            cards: [preview],
+            delete: false,
+            refresh: false,
+            keep: false,
+            restore: false,
+            standalone: true,
+            live_buttons: .None,
+            edits: [],
+        }
+        let recorded = coach.apply(standalone, .None, .None, t0)?
+        let calls = FakeCtrl.calls()
+        match calls[1].clone() {
+            .Send { text, .. } => assert text.is_empty()
+            _ => assert false
+        }
+        assert recorded.len() == 1
+        assert recorded[0].text == "Pull · Mon 10:30"
+        assert recorded[0].message_id == 101
+        assert coach.shown() == (.Some("Bench · set 1"), 0u64)
+    }
+}
+
+test "gone countdown stops without a second card" {
+    let t0 = ts("2026-10-02T18:00:00Z")?
+    provide { FakeTelegram(true, false) } {
+        let coach = Coach.new(1)
+        let _ = coach.apply(make_view([make_rest("until Leg press set 2/2", ts("2026-10-02T18:02:16Z")?)]), .None, .None, t0)?
+        assert coach.tick(t0.secs(5)) == TickOutcome.Gone
+        assert coach.shown().0 is .None
+        assert coach.tick(t0.secs(180)) == TickOutcome.Idle
+    }
+}
+
+test "edits of old cards leave live card and survive gone message" {
+    let t0 = ts("2026-10-02T18:00:00Z")?
+    provide { FakeTelegram(true, false) } {
+        let coach = Coach.new(1)
+        let _ = coach.apply(make_view([make_card("Bench · set 1")]), .None, .None, t0)?
+        let fixed = gymclaw.domain.view.Card {
+            text: "🏁 Push done\n>> Dips 12 reps",
+            photo: .None,
+            buttons: make_card("🏁 Push done\n>> Dips 12 reps").buttons,
+            rest_until: .None,
+            kind: gymclaw.domain.view.CardKind.Finish,
+            effect: .None,
+            workout_id: .None,
+            exercise_id: .None,
+        }
+        let edit_view = gymclaw.domain.view.CoachView {
+            handled: true,
+            react: .None,
+            ack: .None,
+            cards: [],
+            delete: false,
+            refresh: false,
+            keep: true,
+            restore: false,
+            standalone: false,
+            live_buttons: .None,
+            edits: [gymclaw.domain.view.Edit { message_id: 42, card: fixed.clone() }],
+        }
+        let _ = coach.apply(edit_view, .None, .None, t0)?
+        let calls = FakeCtrl.calls()
+        assert calls[calls.len() - 1] == Call.Edit { message: 42, text: fixed.text, buttons: fixed.buttons, caption: false }
+        assert coach.shown() == (.Some("Bench · set 1"), 0u64)
+    }
+}
+
+test "photo cards are edited as captions and old taps get ack" {
+    let t0 = ts("2026-10-02T18:00:00Z")?
+    provide { FakeTelegram(false, false) } {
+        let coach = Coach.new(1)
+        let photo = gymclaw.domain.view.Card {
+            text: "Bench · set 1",
+            photo: .Some("/x/bench.png"),
+            buttons: make_card("Bench · set 1").buttons,
+            rest_until: .None,
+            kind: gymclaw.domain.view.CardKind.Set,
+            effect: .None,
+            workout_id: .None,
+            exercise_id: .None,
+        }
+        let _ = coach.apply(make_view([photo]), .None, .None, t0)?
+        let resting = gymclaw.domain.view.CoachView {
+            handled: true,
+            react: .None,
+            ack: .Some("✅ 10 × 40 kg"),
+            cards: [make_rest("until Bench set 2/2", ts("2099-01-01T00:00:00Z")?)],
+            delete: false,
+            refresh: false,
+            keep: false,
+            restore: false,
+            standalone: false,
+            live_buttons: .None,
+            edits: [],
+        }
+        let _ = coach.apply(resting, .None, .None, t0)?
+        assert FakeCtrl.calls()[1] == Call.Edit { message: 100, text: "Bench · set 1\n✅ 10 × 40 kg", buttons: [], caption: true }
+
+        let old = Tapped { message_id: 42, text: .Some("Squat · set 3") }
+        let next = gymclaw.domain.view.CoachView {
+            handled: true,
+            react: .None,
+            ack: .Some("✅ 5 × 100 kg"),
+            cards: [make_card("Squat · set 4")],
+            delete: false,
+            refresh: false,
+            keep: false,
+            restore: false,
+            standalone: false,
+            live_buttons: .None,
+            edits: [],
+        }
+        let _ = coach.apply(next, .Some(old), .None, t0)?
+        let calls = FakeCtrl.calls()
+        assert calls.contains(Call.Edit { message: 42, text: "Squat · set 3\n✅ 5 × 100 kg", buttons: [], caption: false })
+        assert calls.contains(Call.Remove { message: 101 })
+    }
+}
+
+test "consumed tracks retired and unknown tapped but not refreshed" {
+    let t0 = ts("2026-10-02T18:00:00Z")?
+    provide { FakeTelegram(false, false) } {
+        let coach = Coach.new(1)
+        let start = Tapped { message_id: 42, text: .Some("⏰ Pull was planned") }
+        let start_v = gymclaw.domain.view.CoachView {
+            handled: true,
+            react: .None,
+            ack: .Some("▶️ Started."),
+            cards: [make_card("Row · warm-up")],
+            delete: false,
+            refresh: false,
+            keep: false,
+            restore: false,
+            standalone: false,
+            live_buttons: .None,
+            edits: [],
+        }
+        let _ = coach.apply(start_v, .Some(start), .None, t0)?
+        assert coach.consumed(42)
+        assert !coach.consumed(100)
+
+        let resting = gymclaw.domain.view.CoachView {
+            handled: true,
+            react: .None,
+            ack: .Some("✅ 8 × 80 kg"),
+            cards: [make_rest("until Row set 2/2", ts("2026-10-02T18:01:30Z")?)],
+            delete: false,
+            refresh: false,
+            keep: false,
+            restore: false,
+            standalone: false,
+            live_buttons: .None,
+            edits: [],
+        }
+        let _ = coach.apply(resting, .Some(Tapped { message_id: 100, text: .None }), .None, t0)?
+        assert coach.consumed(100)
+        assert !coach.consumed(101)
+
+        let shorter = gymclaw.domain.view.CoachView {
+            handled: true,
+            react: .None,
+            ack: .None,
+            cards: [make_rest("until Row set 2/2", ts("2026-10-02T18:01:00Z")?)],
+            delete: false,
+            refresh: true,
+            keep: false,
+            restore: false,
+            standalone: false,
+            live_buttons: .None,
+            edits: [],
+        }
+        let _ = coach.apply(shorter, .Some(Tapped { message_id: 101, text: .None }), .None, t0)?
+        assert !coach.consumed(101)
+    }
+}
+
+test "record_cards persists chat_message rows with card metadata" {
+    let t0 = ts("2026-10-02T18:00:00Z")?
+    provide { std.sys.Host, gymclaw.db.sqlite.Sqlite3, std.Unsafe, FakeTelegram(false, false) } {
+        let db = gymclaw.db.test_db()?
+        let coach = Coach.new(1)
+        let card = gymclaw.domain.view.Card {
+            text: "Bench · set 1",
+            photo: .None,
+            buttons: [],
+            rest_until: .None,
+            kind: gymclaw.domain.view.CardKind.Set,
+            effect: .None,
+            workout_id: .Some("w1"),
+            exercise_id: .Some("e1"),
+        }
+        let recorded = coach.apply(make_view([card]), .None, .None, t0)?
+        record_cards(db, recorded, t0)?
+        let rows = db.query("SELECT role, text, telegram_message_id, meta_json FROM chat_message", [])?
+        assert rows.len() == 1
+        assert rows[0].get_str(0)? == "bot"
+        assert rows[0].get_str(1)? == "Bench · set 1"
+        assert rows[0].get_i64(2)? == 100
+        assert rows[0].get_str(3)?.contains("\"workout_id\":\"w1\"")
+        db.close()
+    }
+}

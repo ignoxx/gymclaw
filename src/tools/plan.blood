@@ -1,0 +1,882 @@
+/// Planning tools: the week, sessions, profile, availability, crowd and personal calendar.
+namespace gymclaw.tools.plan
+
+priv fn local_midnight(d: std.time.Date, tz: time.TimeZone) -> gymclaw.time.Ts fails { gymclaw.error.Error } {
+    match gymclaw.time.resolve_local(d.year, d.month, d.day, 0u8, 0u8, 0u8, 0, tz) {
+        .Some(ts) => ts
+        .None => fail gymclaw.error.domain("INVALID_DATE", "Could not resolve local midnight for ${std.time.format_date(d)}")
+    }
+}
+
+/// The Monday of the week containing `day` (default: today, owner-local).
+priv fn monday_of(
+    cx: gymclaw.tools.Ctx,
+    day: Option<str>,
+) -> std.time.Date needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+    let tz = gymclaw.domain.profile.get_profile(cx.db)?.tz()
+    match day {
+        .Some(d) => {
+            let parsed = gymclaw.tools.date(d)?
+            let ts = local_midnight(parsed, tz)?
+            gymclaw.domain.calendar.week_of(ts, tz)
+        }
+        .None => gymclaw.domain.calendar.week_of(cx.now, tz)
+    }
+}
+
+/// Full session id from an id or a unique prefix (>= 6 chars), so short ids from the state work.
+priv fn session_id(
+    cx: gymclaw.tools.Ctx,
+    raw_id: str,
+) -> str needs { gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+    let id = raw_id.trim()
+    let exact = cx.db.query_opt("SELECT id FROM planned_session WHERE id = ?1", [gymclaw.db.sqlite.val_text(id)])?
+    if exact is .Some(_) || id.len() < 6 {
+        return id.clone()
+    }
+    let rows = cx.db.query(
+        "SELECT id FROM planned_session WHERE id LIKE ?1 || '%' LIMIT 2",
+        [gymclaw.db.sqlite.val_text(id)],
+    )?
+    if rows.len() == 1 {
+        rows[0].get_str(0)?
+    } else if rows.is_empty() {
+        fail gymclaw.error.domain("SESSION_NOT_FOUND", "No session with id $id")
+    } else {
+        fail gymclaw.error.domain("SESSION_AMBIGUOUS", "Several sessions start with $id; use the full id")
+    }
+}
+
+priv fn parse_editable_status(s: str) -> gymclaw.db.models.SessionStatus fails { gymclaw.error.Error } {
+    match s {
+        "TENTATIVE" => gymclaw.db.models.SessionStatus.Tentative
+        "COMMITTED" => gymclaw.db.models.SessionStatus.Committed
+        "CANCELLED" => gymclaw.db.models.SessionStatus.Cancelled
+        "SKIPPED" => gymclaw.db.models.SessionStatus.Skipped
+        "MISSED" => gymclaw.db.models.SessionStatus.Missed
+        _ => fail gymclaw.error.domain(
+            "INVALID_ARGUMENTS",
+            "Invalid scheduling status '$s' (expected TENTATIVE, COMMITTED, CANCELLED, SKIPPED, or MISSED; use workout tools for STARTED/COMPLETED)",
+        )
+    }
+}
+
+priv fn parse_session_patch(
+    cx: gymclaw.tools.Ctx,
+    tool: str,
+    obj: std.json.Value,
+    require_start_and_template: bool,
+) -> gymclaw.domain.replanning.SessionPatch needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+    gymclaw.tools.deny_unknown_fields(tool, obj, ["start", "end", "template_id", "status"])?
+    let start_str: Option<str> = if require_start_and_template {
+        Option<str>.Some(gymclaw.tools.req_str_field(tool, obj, "start")?)
+    } else {
+        gymclaw.tools.opt_str_field(tool, obj, "start")?
+    }
+    let end_str = gymclaw.tools.opt_str_field(tool, obj, "end")?
+    let template_id: Option<str> = if require_start_and_template {
+        Option<str>.Some(gymclaw.tools.req_str_field(tool, obj, "template_id")?)
+    } else {
+        gymclaw.tools.opt_str_field(tool, obj, "template_id")?
+    }
+    let status: Option<gymclaw.db.models.SessionStatus> = match gymclaw.tools.opt_str_field(tool, obj, "status")? {
+        .Some(s) => .Some(parse_editable_status(s)?)
+        .None => .None
+    }
+    gymclaw.domain.replanning.SessionPatch {
+        start: cx.local_opt(start_str)?,
+        end: cx.local_opt(end_str)?,
+        template_id,
+        status,
+    }
+}
+
+pub fn run_get_week(
+    cx: gymclaw.tools.Ctx,
+    args: std.json.Value,
+) -> std.json.Value needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+    let day = gymclaw.tools.opt_str_field("get_week", args, "day")?
+    let week = monday_of(cx, day)?
+    let data = gymclaw.domain.calendar.get_week(cx.db, week)?
+    let tz = gymclaw.domain.profile.get_profile(cx.db)?.tz()
+    let start = local_midnight(week, tz)?
+    let end = start.hours(7 * 24)
+    let intervals = gymclaw.domain.calendar_busy.busy_intervals(cx.db, start, end)?
+    let busy: Vec<std.json.Value> = Vec.with_capacity(intervals.len())
+    for i in 0..intervals.len() {
+        busy.push(gymclaw.json_util.obj_val([
+            ("start", gymclaw.json_util.str_val(intervals[i].start.iso())),
+            ("end", gymclaw.json_util.str_val(intervals[i].end.iso())),
+        ]))
+    }
+    gymclaw.json_util.merge_objects(data, gymclaw.json_util.obj_val([("busy", gymclaw.json_util.list_val(move busy))]))
+}
+
+pub fn run_session_create(
+    cx: gymclaw.tools.Ctx,
+    args: std.json.Value,
+) -> std.json.Value needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+    let patch = parse_session_patch(cx, "session_create", args, true)?
+    gymclaw.domain.replanning.edit_session(cx.db, .None, patch, cx.now, cx.request_id)?
+}
+
+pub fn run_session_update(
+    cx: gymclaw.tools.Ctx,
+    args: std.json.Value,
+) -> std.json.Value needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+    gymclaw.tools.deny_unknown_fields("session_update", args, ["session_id", "fields"])?
+    let sid_raw = gymclaw.tools.req_str_field("session_update", args, "session_id")?
+    let Some(fields_val) = args.get_view("fields") else {
+        fail gymclaw.error.domain("INVALID_ARGUMENTS", "session_update: missing field 'fields'")
+    }
+    let patch = parse_session_patch(cx, "session_update.fields", fields_val, false)?
+    let id = session_id(cx, sid_raw)?
+    gymclaw.domain.replanning.edit_session(cx.db, .Some(id), patch, cx.now, cx.request_id)?
+}
+
+pub fn run_week_set(
+    cx: gymclaw.tools.Ctx,
+    args: std.json.Value,
+) -> std.json.Value needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+    gymclaw.tools.deny_unknown_fields("week_set", args, ["day", "sessions", "replace_open"])?
+    let day = gymclaw.tools.req_str_field("week_set", args, "day")?
+    let replace_open = gymclaw.tools.opt_bool_field("week_set", args, "replace_open")? ?? true
+    let Some(sessions_val) = args.get_view("sessions") else {
+        fail gymclaw.error.domain("INVALID_ARGUMENTS", "week_set: missing field 'sessions'")
+    }
+    let patches: Vec<gymclaw.domain.replanning.SessionPatch> = []
+    match sessions_val {
+        .List { items } => {
+            for i in 0..items.len() {
+                patches.push(parse_session_patch(cx, "week_set.sessions", items[i], true)?)
+            }
+        }
+        _ => fail gymclaw.error.domain("INVALID_ARGUMENTS", "week_set: 'sessions' must be an array")
+    }
+    let week = monday_of(cx, .Some(day))?
+    let week_str = std.time.format_date(week)
+    let intent = gymclaw.json_util.obj_val([
+        ("week", gymclaw.json_util.str_val(week_str)),
+        ("replace_open", gymclaw.json_util.bool_val(replace_open)),
+        ("sessions", gymclaw.json_util.i64_val(patches.len().to_i64())),
+    ])
+    let db = cx.db
+    let now = cx.now
+    let req_id = cx.request_id.clone()
+    gymclaw.domain.core.mutate(db, "planning.week_set", req_id, intent, now) {
+        if replace_open {
+            let open_rows = db.query(
+                "SELECT ${gymclaw.domain.calendar.PLANNED_SESSION_COLS} FROM planned_session WHERE week_id = ?1 AND status IN ('TENTATIVE', 'COMMITTED') AND planned_end_at > ?2 AND NOT user_locked ORDER BY planned_start_at",
+                [gymclaw.db.sqlite.val_text(week_str), gymclaw.db.sqlite.val_ts(now)],
+            )?
+            for i in 0..open_rows.len() {
+                let s = gymclaw.domain.calendar.planned_session_from_row(open_rows[i])?
+                let trained = db.query_opt(
+                    "SELECT id FROM workout_session WHERE planned_session_id = ?1 AND started_at IS NOT NULL LIMIT 1",
+                    [gymclaw.db.sqlite.val_text(s.id)],
+                )?
+                if trained is .None {
+                    gymclaw.domain.replanning.retire_session(db, mut s, gymclaw.db.models.SessionStatus.Cancelled, now)?
+                }
+            }
+        }
+        let warnings: Vec<std.json.Value> = []
+        for idx in 0..patches.len() {
+            let slot_req = "$req_id:slot-$idx"
+            let res = gymclaw.domain.replanning.edit_session(db, .None, patches[idx], now, slot_req)?
+            if res.get_view("data") is .Some(d) {
+                if d.get_view("warnings") is .Some(.List { items: ws }) {
+                    for w in 0..ws.len() {
+                        if ws[w].as_str() is .Some(s) {
+                            warnings.push(gymclaw.json_util.str_val(s))
+                        }
+                    }
+                }
+            }
+        }
+        gymclaw.domain.replanning.commit_upcoming(db, now)?
+        let data = gymclaw.domain.calendar.get_week(db, week)?
+        gymclaw.json_util.merge_objects(data, gymclaw.json_util.obj_val([("warnings", gymclaw.json_util.list_val(move warnings))]))
+    }?
+}
+
+pub fn run_profile_update(
+    cx: gymclaw.tools.Ctx,
+    args: std.json.Value,
+) -> std.json.Value needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+    let Some(changes) = args.get_view("changes") else {
+        fail gymclaw.error.domain("INVALID_ARGUMENTS", "profile_update: missing field 'changes'")
+    }
+    let prof = gymclaw.domain.profile.update_profile(cx.db, changes)?
+    gymclaw.domain.replanning.commit_upcoming(cx.db, cx.now)?
+    let weeks = gymclaw.domain.availability.affected_weeks(cx.db, cx.now)?
+    let ws = gymclaw.domain.replanning.inspect_weeks(cx.db, weeks.view_of(), cx.now)?
+    let w_vals: Vec<std.json.Value> = Vec.with_capacity(ws.len())
+    for i in 0..ws.len() {
+        w_vals.push(gymclaw.json_util.str_val(ws[i].clone()))
+    }
+    gymclaw.json_util.merge_objects(prof.to_json(), gymclaw.json_util.obj_val([("warnings", gymclaw.json_util.list_val(move w_vals))]))
+}
+
+pub fn run_availability_add(
+    cx: gymclaw.tools.Ctx,
+    args: std.json.Value,
+) -> std.json.Value needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+    let kind = gymclaw.db.models.BlockKind.parse(gymclaw.tools.req_str_field("availability_add", args, "kind")?)?
+    let start_opt = gymclaw.tools.opt_str_field("availability_add", args, "start")?
+    let from_date = gymclaw.tools.opt_str_field("availability_add", args, "from_date")?
+    let end_opt = gymclaw.tools.opt_str_field("availability_add", args, "end")?
+    let through = gymclaw.tools.opt_str_field("availability_add", args, "through")?
+    let cancel_sessions = gymclaw.tools.opt_bool_field("availability_add", args, "cancel_sessions")? ?? true
+
+    if (start_opt is .Some(_) && from_date is .Some(_)) || (end_opt is .Some(_) && through is .Some(_)) {
+        fail gymclaw.error.domain("INVALID_ARGUMENTS", "Use either start/from_date and either end/through")
+    }
+    let tz = gymclaw.domain.profile.get_profile(cx.db)?.tz()
+    let start = match (start_opt, from_date) {
+        (.Some(s), _) => cx.local(s)?
+        (.None, .Some(d)) => local_midnight(gymclaw.tools.date(d)?, tz)?
+        (.None, .None) => cx.now
+    }
+    let end = match (end_opt, through) {
+        (.Some(e), _) => cx.local(e)?
+        (.None, .Some(d)) => {
+            let next_day = std.time.add_days(gymclaw.tools.date(d)?, 1)
+            local_midnight(next_day, tz)?
+        }
+        (.None, .None) => fail gymclaw.error.domain("INVALID_ARGUMENTS", "Missing end or inclusive through")
+    }
+    gymclaw.domain.availability.add(cx.db, start, end, kind, cancel_sessions, cx.now, cx.request_id)?
+}
+
+pub fn run_availability_remove(
+    cx: gymclaw.tools.Ctx,
+    args: std.json.Value,
+) -> std.json.Value needs { std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+    let block_id = gymclaw.tools.req_str_field("availability_remove", args, "block_id")?
+    gymclaw.domain.availability.retract(cx.db, block_id, cx.now, cx.request_id)?
+}
+
+pub fn run_availability(
+    cx: gymclaw.tools.Ctx,
+    args: std.json.Value,
+) -> std.json.Value needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+    let action = gymclaw.tools.req_str_field("availability", args, "action")?
+    match action {
+        "add" => run_availability_add(cx, args)?
+        "remove" => run_availability_remove(cx, args)?
+        _ => fail gymclaw.error.domain("INVALID_ARGUMENTS", "availability: unknown action '$action' (expected add or remove)")
+    }
+}
+
+pub fn run_crowd_feedback(
+    cx: gymclaw.tools.Ctx,
+    args: std.json.Value,
+) -> std.json.Value needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+    let workout_id = gymclaw.tools.req_str_field("crowd_feedback", args, "workout_id")?
+    let rating = gymclaw.tools.req_str_field("crowd_feedback", args, "rating")?
+    gymclaw.domain.crowd.record_feedback(cx.db, workout_id, rating, cx.now, cx.request_id)?
+}
+
+pub fn run_crowd_status(
+    cx: gymclaw.tools.Ctx,
+) -> std.json.Value needs { gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+    let polling = gymclaw.domain.crowd.polling_health(cx.db, cx.now)?
+    let sh = gymclaw.domain.crowd.source_health(cx.db, cx.now)?
+    let sources = match sh.get_view("sources") {
+        .Some(v) => v.to_owned()
+        .None => gymclaw.json_util.null_val()
+    }
+    gymclaw.json_util.obj_val([
+        ("polling", move polling),
+        ("sources", move sources),
+    ])
+}
+
+pub fn run_crowd_forecast(
+    cx: gymclaw.tools.Ctx,
+    args: std.json.Value,
+) -> std.json.Value needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+    let at_opt = gymclaw.tools.opt_str_field("crowd_forecast", args, "at")?
+    let at = cx.local_opt(at_opt)? ?? cx.now
+    let model = gymclaw.domain.crowd.CrowdModel.new(cx.db, cx.now)?
+    let forecast = match model.forecast(at) {
+        .Some(v) => v
+        .None => gymclaw.json_util.null_val()
+    }
+    let pred = model.predict(at)
+    gymclaw.json_util.obj_val([
+        ("forecast", move forecast),
+        ("prediction", pred.json),
+    ])
+}
+
+pub fn run_crowd(
+    cx: gymclaw.tools.Ctx,
+    args: std.json.Value,
+) -> std.json.Value needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+    let action = gymclaw.tools.req_str_field("crowd", args, "action")?
+    match action {
+        "feedback" => run_crowd_feedback(cx, args)?
+        "status" => run_crowd_status(cx)?
+        "forecast" => run_crowd_forecast(cx, args)?
+        _ => fail gymclaw.error.domain("INVALID_ARGUMENTS", "crowd: unknown action '$action' (expected feedback, status or forecast)")
+    }
+}
+
+pub fn run_personal_calendar_connect_with(
+    cx: gymclaw.tools.Ctx,
+    url: str,
+    send: (gymclaw.providers.ics.FetchRequest) -> Result<gymclaw.providers.ics.FetchResponse, gymclaw.error.Error>,
+) -> std.json.Value needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+    gymclaw.domain.personal_calendar.connect(cx.db, url, cx.now, send)?
+}
+
+pub fn run_personal_calendar_connect(
+    cx: gymclaw.tools.Ctx,
+    args: std.json.Value,
+) -> std.json.Value needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+    let url = gymclaw.tools.req_str_field("personal_calendar_connect", args, "url")?
+    run_personal_calendar_connect_with(cx, url) { _req =>
+        Result<gymclaw.providers.ics.FetchResponse, gymclaw.error.Error>.Err(
+            gymclaw.error.domain("CALENDAR_UNAVAILABLE", "HTTP transport not attached for personal_calendar_connect"),
+        )
+    }?
+}
+
+pub fn run_personal_calendar_status(
+    cx: gymclaw.tools.Ctx,
+) -> std.json.Value needs { gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+    gymclaw.domain.personal_calendar.status(cx.db)?
+}
+
+pub fn run_personal_calendar_disconnect(
+    cx: gymclaw.tools.Ctx,
+) -> std.json.Value needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+    gymclaw.domain.personal_calendar.disconnect(cx.db, cx.now)?
+}
+
+pub fn run_personal_calendar(
+    cx: gymclaw.tools.Ctx,
+    args: std.json.Value,
+) -> std.json.Value needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+    let action = gymclaw.tools.req_str_field("personal_calendar", args, "action")?
+    match action {
+        "connect" => run_personal_calendar_connect(cx, args)?
+        "status" => run_personal_calendar_status(cx)?
+        "disconnect" => run_personal_calendar_disconnect(cx)?
+        _ => fail gymclaw.error.domain("INVALID_ARGUMENTS", "personal_calendar: unknown action '$action' (expected connect, status or disconnect)")
+    }
+}
+
+priv fn editable_status_schema(desc: str) -> std.json.Value {
+    gymclaw.json_util.obj_val([
+        ("type", gymclaw.json_util.str_val("string")),
+        ("enum", gymclaw.json_util.list_val([
+            gymclaw.json_util.str_val("TENTATIVE"),
+            gymclaw.json_util.str_val("COMMITTED"),
+            gymclaw.json_util.str_val("CANCELLED"),
+            gymclaw.json_util.str_val("SKIPPED"),
+            gymclaw.json_util.str_val("MISSED"),
+        ])),
+        ("description", gymclaw.json_util.str_val(desc)),
+    ])
+}
+
+priv fn schema_session_fields() -> std.json.Value {
+    gymclaw.json_util.obj_val([
+        ("type", gymclaw.json_util.str_val("object")),
+        ("description", gymclaw.json_util.str_val("Change any combination in one call. Omitted fields stay as saved.")),
+        ("properties", gymclaw.json_util.obj_val([
+            ("start", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("string")), ("description", gymclaw.json_util.str_val("Exact start, owner-local unless an offset is supplied."))])),
+            ("end", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("string")), ("description", gymclaw.json_util.str_val("Exact end. Default: preserve duration."))])),
+            ("template_id", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("string")), ("description", gymclaw.json_util.str_val("A real workout template id."))])),
+            ("status", editable_status_schema("Scheduling status only (use `workout` to start/complete). CANCELLED calls it off; SKIPPED/MISSED are history.")),
+        ])),
+    ])
+}
+
+pub fn schema_get_week() -> std.json.Value {
+    gymclaw.json_util.obj_val([
+        ("type", gymclaw.json_util.str_val("object")),
+        ("properties", gymclaw.json_util.obj_val([
+            ("day", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("string")), ("description", gymclaw.json_util.str_val("Any date in the week (YYYY-MM-DD). Default: this week."))])),
+        ])),
+    ])
+}
+
+pub fn schema_session_create() -> std.json.Value {
+    gymclaw.json_util.obj_val([
+        ("type", gymclaw.json_util.str_val("object")),
+        ("required", gymclaw.json_util.list_val([gymclaw.json_util.str_val("start"), gymclaw.json_util.str_val("template_id")])),
+        ("properties", gymclaw.json_util.obj_val([
+            ("start", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("string")), ("description", gymclaw.json_util.str_val("Exact start, owner-local unless an offset is supplied, e.g. \"2026-10-25T09:00\"."))])),
+            ("template_id", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("string")), ("description", gymclaw.json_util.str_val("A real workout template id, e.g. \"push\" (the workout_template table)."))])),
+            ("end", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("string")), ("description", gymclaw.json_util.str_val("Exact end. Default: start + the profile's workout duration."))])),
+            ("status", editable_status_schema("Default: COMMITTED within 48h, otherwise TENTATIVE.")),
+        ])),
+    ])
+}
+
+pub fn schema_session_update() -> std.json.Value {
+    gymclaw.json_util.obj_val([
+        ("type", gymclaw.json_util.str_val("object")),
+        ("required", gymclaw.json_util.list_val([gymclaw.json_util.str_val("session_id"), gymclaw.json_util.str_val("fields")])),
+        ("properties", gymclaw.json_util.obj_val([
+            ("session_id", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("string")), ("description", gymclaw.json_util.str_val("planned_session.id from sql_query or get_week; a unique prefix works."))])),
+            ("fields", schema_session_fields()),
+        ])),
+    ])
+}
+
+pub fn schema_week_set() -> std.json.Value {
+    let slot = gymclaw.json_util.obj_val([
+        ("type", gymclaw.json_util.str_val("object")),
+        ("required", gymclaw.json_util.list_val([gymclaw.json_util.str_val("start"), gymclaw.json_util.str_val("template_id")])),
+        ("properties", gymclaw.json_util.obj_val([
+            ("start", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("string")), ("description", gymclaw.json_util.str_val("Exact start, owner-local unless an offset is supplied, e.g. \"2026-12-15T12:45\"."))])),
+            ("template_id", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("string")), ("description", gymclaw.json_util.str_val("A real workout template id, e.g. \"push\", \"pull\", \"legs\", \"cardio\"."))])),
+            ("end", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("string")), ("description", gymclaw.json_util.str_val("Optional exact end. Default: start + preferred workout minutes."))])),
+            ("status", editable_status_schema("Optional status (default TENTATIVE, or COMMITTED within 48h).")),
+        ])),
+    ])
+    gymclaw.json_util.obj_val([
+        ("type", gymclaw.json_util.str_val("object")),
+        ("required", gymclaw.json_util.list_val([gymclaw.json_util.str_val("day"), gymclaw.json_util.str_val("sessions")])),
+        ("properties", gymclaw.json_util.obj_val([
+            ("day", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("string")), ("description", gymclaw.json_util.str_val("Any date in the target week (YYYY-MM-DD)."))])),
+            ("sessions", gymclaw.json_util.obj_val([
+                ("type", gymclaw.json_util.str_val("array")),
+                ("description", gymclaw.json_util.str_val("The complete desired upcoming sessions for that week.")),
+                ("items", move slot),
+            ])),
+            ("replace_open", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("boolean")), ("description", gymclaw.json_util.str_val("Cancel existing open unstarted slots in that week before creating the new ones (default true)."))])),
+        ])),
+    ])
+}
+
+pub fn schema_profile_update() -> std.json.Value {
+    gymclaw.json_util.obj_val([
+        ("type", gymclaw.json_util.str_val("object")),
+        ("required", gymclaw.json_util.list_val([gymclaw.json_util.str_val("changes")])),
+        ("properties", gymclaw.json_util.obj_val([
+            ("changes", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("object")), ("description", gymclaw.json_util.str_val("Profile fields to change, e.g. {\"weekly_target_sessions\": 4, \"latest_workout_finish\": \"21:00\"}."))])),
+        ])),
+    ])
+}
+
+pub fn schema_availability() -> std.json.Value {
+    gymclaw.json_util.obj_val([
+        ("type", gymclaw.json_util.str_val("object")),
+        ("required", gymclaw.json_util.list_val([gymclaw.json_util.str_val("action")])),
+        ("properties", gymclaw.json_util.obj_val([
+            ("action", gymclaw.json_util.obj_val([
+                ("type", gymclaw.json_util.str_val("string")),
+                ("enum", gymclaw.json_util.list_val([gymclaw.json_util.str_val("add"), gymclaw.json_util.str_val("remove")])),
+            ])),
+            ("kind", gymclaw.json_util.obj_val([
+                ("type", gymclaw.json_util.str_val("string")),
+                ("enum", gymclaw.json_util.list_val([gymclaw.json_util.str_val("TRAVEL"), gymclaw.json_util.str_val("SICK"), gymclaw.json_util.str_val("UNAVAILABLE")])),
+            ])),
+            ("start", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("string")), ("description", gymclaw.json_util.str_val("Local start (default now). Or `from_date` (YYYY-MM-DD)."))])),
+            ("from_date", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("string"))])),
+            ("end", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("string")), ("description", gymclaw.json_util.str_val("Exclusive local end. Or `through` (inclusive YYYY-MM-DD)."))])),
+            ("through", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("string"))])),
+            ("cancel_sessions", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("boolean")), ("description", gymclaw.json_util.str_val("Cancel open sessions in window (default true)."))])),
+            ("block_id", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("string"))])),
+        ])),
+    ])
+}
+
+pub fn schema_crowd() -> std.json.Value {
+    gymclaw.json_util.obj_val([
+        ("type", gymclaw.json_util.str_val("object")),
+        ("required", gymclaw.json_util.list_val([gymclaw.json_util.str_val("action")])),
+        ("properties", gymclaw.json_util.obj_val([
+            ("action", gymclaw.json_util.obj_val([
+                ("type", gymclaw.json_util.str_val("string")),
+                ("enum", gymclaw.json_util.list_val([gymclaw.json_util.str_val("feedback"), gymclaw.json_util.str_val("status"), gymclaw.json_util.str_val("forecast")])),
+            ])),
+            ("workout_id", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("string"))])),
+            ("rating", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("string")), ("description", gymclaw.json_util.str_val("EMPTY, FINE (\"a few\"), BUSY or PACKED."))])),
+            ("at", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("string")), ("description", gymclaw.json_util.str_val("When (owner-local unless offset). Default: now."))])),
+        ])),
+    ])
+}
+
+pub fn schema_personal_calendar() -> std.json.Value {
+    gymclaw.json_util.obj_val([
+        ("type", gymclaw.json_util.str_val("object")),
+        ("required", gymclaw.json_util.list_val([gymclaw.json_util.str_val("action")])),
+        ("properties", gymclaw.json_util.obj_val([
+            ("action", gymclaw.json_util.obj_val([
+                ("type", gymclaw.json_util.str_val("string")),
+                ("enum", gymclaw.json_util.list_val([gymclaw.json_util.str_val("connect"), gymclaw.json_util.str_val("status"), gymclaw.json_util.str_val("disconnect")])),
+            ])),
+            ("url", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("string")), ("description", gymclaw.json_util.str_val("The owner's published calendar link (webcal:// or https://, e.g. iCloud \"Public Calendar\")."))])),
+        ])),
+    ])
+}
+
+pub fn schema_personal_calendar_connect() -> std.json.Value {
+    gymclaw.json_util.obj_val([
+        ("type", gymclaw.json_util.str_val("object")),
+        ("required", gymclaw.json_util.list_val([gymclaw.json_util.str_val("url")])),
+        ("properties", gymclaw.json_util.obj_val([
+            ("url", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("string")), ("description", gymclaw.json_util.str_val("The owner's published calendar link (webcal:// or https://, e.g. iCloud \"Public Calendar\")."))])),
+        ])),
+    ])
+}
+
+pub fn schema_crowd_feedback() -> std.json.Value {
+    gymclaw.json_util.obj_val([
+        ("type", gymclaw.json_util.str_val("object")),
+        ("required", gymclaw.json_util.list_val([gymclaw.json_util.str_val("workout_id"), gymclaw.json_util.str_val("rating")])),
+        ("properties", gymclaw.json_util.obj_val([
+            ("workout_id", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("string"))])),
+            ("rating", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("string")), ("description", gymclaw.json_util.str_val("EMPTY, FINE (\"a few\"), BUSY or PACKED."))])),
+        ])),
+    ])
+}
+
+pub fn schema_crowd_forecast() -> std.json.Value {
+    gymclaw.json_util.obj_val([
+        ("type", gymclaw.json_util.str_val("object")),
+        ("properties", gymclaw.json_util.obj_val([
+            ("at", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("string")), ("description", gymclaw.json_util.str_val("When (owner-local unless offset). Default: now."))])),
+        ])),
+    ])
+}
+
+priv fn schema_empty() -> std.json.Value {
+    gymclaw.json_util.obj_val([
+        ("type", gymclaw.json_util.str_val("object")),
+        ("properties", gymclaw.json_util.empty_obj()),
+    ])
+}
+
+pub fn tools() -> Vec<gymclaw.tools.ToolDef> {
+    [
+        gymclaw.tools.ToolDef {
+            name: "get_week",
+            description: "All planned sessions of a week (any status) with times, workout and crowd forecast, plus personal calendar busy blocks.",
+            listed: gymclaw.tools.Listed.Always,
+            schema: schema_get_week(),
+        },
+        gymclaw.tools.ToolDef {
+            name: "session_create",
+            description: "Create one upcoming session (locks it and schedules reminders; rule breaks return warnings).",
+            listed: gymclaw.tools.Listed.Always,
+            schema: schema_session_create(),
+        },
+        gymclaw.tools.ToolDef {
+            name: "session_update",
+            description: "Edit one session's time, template, or status (CANCELLED/SKIPPED/COMMITTED). Rescheduling a missed/skipped session creates a make-up session. Report warnings.",
+            listed: gymclaw.tools.Listed.Always,
+            schema: schema_session_update(),
+        },
+        gymclaw.tools.ToolDef {
+            name: "week_set",
+            description: "Set a week's upcoming sessions atomically (replaces unlocked open slots when `replace_open` is true; returns warnings).",
+            listed: gymclaw.tools.Listed.Always,
+            schema: schema_week_set(),
+        },
+        gymclaw.tools.ToolDef {
+            name: "profile_update",
+            description: "Change profile fields (validated as a whole). `session_reminders` takes any subset of [\"get_ready\", \"leave\", \"start\", \"no_show\"]. Existing sessions stay saved; `warnings` lists conflicts for you to resolve with session_update.",
+            listed: gymclaw.tools.Listed.Always,
+            schema: schema_profile_update(),
+        },
+        gymclaw.tools.ToolDef {
+            name: "availability",
+            description: "Pause for travel/sick/holidays (cancels open sessions & reminders; starting a workout auto-resumes) or remove a pause.",
+            listed: gymclaw.tools.Listed.Always,
+            schema: schema_availability(),
+        },
+        gymclaw.tools.ToolDef {
+            name: "crowd",
+            description: "Record felt crowd feedback, check gym check-in polling health, or forecast expected crowd at a time.",
+            listed: gymclaw.tools.Listed.Always,
+            schema: schema_crowd(),
+        },
+        gymclaw.tools.ToolDef {
+            name: "personal_calendar",
+            description: "Connect, inspect or disconnect the owner's read-only personal ICS calendar feed (busy time only; never repeat the URL back).",
+            listed: gymclaw.tools.Listed.Always,
+            schema: schema_personal_calendar(),
+        },
+        gymclaw.tools.ToolDef {
+            name: "personal_calendar_connect",
+            description: "Use the owner's personal calendar feed as read-only busy time. Fetches it now and reports affected sessions. Never repeat the URL back.",
+            listed: gymclaw.tools.Listed.Never,
+            schema: schema_personal_calendar_connect(),
+        },
+        gymclaw.tools.ToolDef {
+            name: "personal_calendar_status",
+            description: "Whether a personal calendar feed is connected, its host, last fetch and blocker count.",
+            listed: gymclaw.tools.Listed.Never,
+            schema: schema_empty(),
+        },
+        gymclaw.tools.ToolDef {
+            name: "personal_calendar_disconnect",
+            description: "Stop using the personal calendar feed; its blockers are dropped; existing sessions stay saved.",
+            listed: gymclaw.tools.Listed.Never,
+            schema: schema_empty(),
+        },
+        gymclaw.tools.ToolDef {
+            name: "crowd_feedback",
+            description: "Record how busy the gym felt during a workout. Future crowd estimates learn from it.",
+            listed: gymclaw.tools.Listed.Never,
+            schema: schema_crowd_feedback(),
+        },
+        gymclaw.tools.ToolDef {
+            name: "crowd_forecast",
+            description: "Expected crowd at a time: typical check-ins and the owner's felt crowd (Empty/A few/Busy/Packed) with confidence.",
+            listed: gymclaw.tools.Listed.Never,
+            schema: schema_crowd_forecast(),
+        },
+    ]
+}
+
+pub fn call_tool(
+    cx: gymclaw.tools.Ctx,
+    name: str,
+    args: std.json.Value,
+) -> Option<std.json.Value> needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+    match name {
+        "get_week" => .Some(run_get_week(cx, args)?)
+        "session_create" => .Some(run_session_create(cx, args)?)
+        "session_update" => .Some(run_session_update(cx, args)?)
+        "week_set" => .Some(run_week_set(cx, args)?)
+        "profile_update" => .Some(run_profile_update(cx, args)?)
+        "availability" => .Some(run_availability(cx, args)?)
+        "availability_add" => .Some(run_availability_add(cx, args)?)
+        "availability_remove" => .Some(run_availability_remove(cx, args)?)
+        "crowd" => .Some(run_crowd(cx, args)?)
+        "crowd_feedback" => .Some(run_crowd_feedback(cx, args)?)
+        "crowd_status" => .Some(run_crowd_status(cx)?)
+        "crowd_forecast" => .Some(run_crowd_forecast(cx, args)?)
+        "personal_calendar" => .Some(run_personal_calendar(cx, args)?)
+        "personal_calendar_connect" => .Some(run_personal_calendar_connect(cx, args)?)
+        "personal_calendar_status" => .Some(run_personal_calendar_status(cx)?)
+        "personal_calendar_disconnect" => .Some(run_personal_calendar_disconnect(cx)?)
+        _ => .None
+    }
+}
+
+priv fn insert_short_template(db: gymclaw.db.sqlite.Connection) needs { std.sys.Clock, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+    let tpl = gymclaw.domain.templates.TemplateDef.from_json(gymclaw.json_util.obj_val([
+        ("id", gymclaw.json_util.str_val("short")),
+        ("name", gymclaw.json_util.str_val("Short")),
+        ("exercises", gymclaw.json_util.list_val([
+            gymclaw.json_util.obj_val([
+                ("id", gymclaw.json_util.str_val("bench-press")),
+                ("name", gymclaw.json_util.str_val("Bench Press")),
+                ("role", gymclaw.json_util.str_val("press")),
+                ("guide_id", gymclaw.json_util.str_val("barbell-bench-press")),
+                ("working_sets", gymclaw.json_util.i64_val(2)),
+                ("target_weight", gymclaw.json_util.f64_val(60.0)),
+            ]),
+        ])),
+    ]))?
+    let _ = gymclaw.domain.templates.upsert_template(db, tpl)?
+}
+
+test "week_set is idempotent on retry and preserves locked slots" {
+    provide { std.sys.Host, gymclaw.db.sqlite.Sqlite3, std.Unsafe } {
+        let db = gymclaw.db.test_db()?
+        defer db.close()
+        insert_short_template(db)?
+        let legs = gymclaw.domain.templates.TemplateDef.from_json(gymclaw.json_util.obj_val([
+            ("id", gymclaw.json_util.str_val("legs")),
+            ("name", gymclaw.json_util.str_val("Legs")),
+            ("exercises", gymclaw.json_util.list_val([
+                gymclaw.json_util.obj_val([
+                    ("id", gymclaw.json_util.str_val("squat")),
+                    ("name", gymclaw.json_util.str_val("Squat")),
+                    ("role", gymclaw.json_util.str_val("squat")),
+                    ("target_weight", gymclaw.json_util.f64_val(100.0)),
+                ]),
+            ])),
+        ]))?
+        let _ = gymclaw.domain.templates.upsert_template(db, legs)?
+
+        let sunday = gymclaw.time.Ts.parse("2026-10-11T17:00:00+00:00", .None)?
+        let cx_pin = gymclaw.tools.Ctx.test(db, sunday, "pin-tue", "/tmp")
+        let locked = gymclaw.tools.call(mut cx_pin, "session_create", gymclaw.json_util.obj_val([
+            ("start", gymclaw.json_util.str_val("2026-10-13T14:00")),
+            ("template_id", gymclaw.json_util.str_val("legs")),
+        ]))?
+        let locked_id = match locked.get_view("data") {
+            .Some(d) => match d.get_view("session") {
+                .Some(s) => gymclaw.json_util.get_str(s, "id") ?? ""
+                .None => ""
+            }
+            .None => ""
+        }
+        assert !locked_id.is_empty()
+
+        let args = gymclaw.json_util.obj_val([
+            ("day", gymclaw.json_util.str_val("2026-10-12")),
+            ("sessions", gymclaw.json_util.list_val([
+                gymclaw.json_util.obj_val([("start", gymclaw.json_util.str_val("2026-10-14T12:00")), ("template_id", gymclaw.json_util.str_val("short"))]),
+                gymclaw.json_util.obj_val([("start", gymclaw.json_util.str_val("2026-10-16T12:00")), ("template_id", gymclaw.json_util.str_val("short"))]),
+            ])),
+        ])
+        let cx1 = gymclaw.tools.Ctx.test(db, sunday, "sun-1", "/tmp")
+        let first = gymclaw.tools.call(mut cx1, "week_set", args)?
+        let cx2 = gymclaw.tools.Ctx.test(db, sunday, "sun-1", "/tmp")
+        let retry = gymclaw.tools.call(mut cx2, "week_set", args)?
+        assert first == retry
+
+        let active = db.query("SELECT id FROM planned_session WHERE week_id = '2026-10-12' AND status != 'CANCELLED'", [])?
+        assert active.len() == 3
+        let found_locked = false
+        for i in 0..active.len() {
+            if active[i].get_str(0)? == locked_id {
+                found_locked = true
+            }
+        }
+        assert found_locked
+    }
+}
+
+test "session edits reconcile reminders and allow past-end skip" {
+    provide { std.sys.Host, gymclaw.db.sqlite.Sqlite3, std.Unsafe } {
+        let db = gymclaw.db.test_db()?
+        defer db.close()
+        insert_short_template(db)?
+        let sunday = gymclaw.time.Ts.parse("2026-10-11T17:00:00+00:00", .None)?
+        let cx = gymclaw.tools.Ctx.test(db, sunday, "create", "/tmp")
+        let created = gymclaw.tools.call(mut cx, "session_create", gymclaw.json_util.obj_val([
+            ("start", gymclaw.json_util.str_val("2026-10-13T12:00")),
+            ("template_id", gymclaw.json_util.str_val("short")),
+        ]))?
+        let id = match created.get_view("data") {
+            .Some(d) => match d.get_view("session") {
+                .Some(s) => gymclaw.json_util.get_str(s, "id") ?? ""
+                .None => ""
+            }
+            .None => ""
+        }
+        assert db.query_i64("SELECT count(*) FROM notification_job WHERE planned_session_id = ?1 AND status = 'PENDING'", [gymclaw.db.sqlite.val_text(id)])? > 0
+
+        let after_end = gymclaw.time.Ts.parse("2026-10-13T15:00:00+02:00", .None)?
+        let cx2 = gymclaw.tools.Ctx.test(db, after_end, "skip-late", "/tmp")
+        let skipped = gymclaw.tools.call(mut cx2, "session_update", gymclaw.json_util.obj_val([
+            ("session_id", gymclaw.json_util.str_val(id)),
+            ("fields", gymclaw.json_util.obj_val([("status", gymclaw.json_util.str_val("SKIPPED"))])),
+        ]))?
+        let st = match skipped.get_view("data") {
+            .Some(d) => match d.get_view("session") {
+                .Some(s) => gymclaw.json_util.get_str(s, "status") ?? ""
+                .None => ""
+            }
+            .None => ""
+        }
+        assert st == "SKIPPED"
+        assert db.query_i64("SELECT count(*) FROM notification_job WHERE planned_session_id = ?1 AND status = 'PENDING'", [gymclaw.db.sqlite.val_text(id)])? == 0
+
+        let cx3 = gymclaw.tools.Ctx.test(db, sunday, "bad-started", "/tmp")
+        let bad_code = try {
+            let _ = gymclaw.tools.call(mut cx3, "session_create", gymclaw.json_util.obj_val([
+                ("start", gymclaw.json_util.str_val("2026-10-14T12:00")),
+                ("template_id", gymclaw.json_util.str_val("short")),
+                ("status", gymclaw.json_util.str_val("STARTED")),
+            ]))?
+            ""
+        } catch {
+            e => e.code()
+        }
+        assert bad_code == "INVALID_ARGUMENTS"
+
+        let direct_code = try {
+            let _ = gymclaw.domain.replanning.edit_session(
+                db,
+                .None,
+                gymclaw.domain.replanning.SessionPatch {
+                    start: .Some(sunday.mins(24 * 60)),
+                    end: .None,
+                    template_id: .Some("short"),
+                    status: .Some(gymclaw.db.models.SessionStatus.Started),
+                },
+                sunday,
+                "bad-direct",
+            )?
+            ""
+        } catch {
+            e => e.code()
+        }
+        assert direct_code == "STATUS_OWNED_BY_WORKOUT"
+
+        // Crowd feedback can be updated in place
+        let started = gymclaw.domain.workout.start(db, .Some("short"), .None, false, sunday, "w-start")?
+        let wid = match started.get_view("data") {
+            .Some(d) => gymclaw.json_util.get_str(d, "workout_id") ?? ""
+            .None => ""
+        }
+        let cx_cf1 = gymclaw.tools.Ctx.test(db, sunday.mins(10), "cf1", "/tmp")
+        let _ = gymclaw.tools.call(mut cx_cf1, "crowd", gymclaw.json_util.obj_val([
+            ("action", gymclaw.json_util.str_val("feedback")),
+            ("workout_id", gymclaw.json_util.str_val(wid)),
+            ("rating", gymclaw.json_util.str_val("FINE")),
+        ]))?
+        let cx_cf2 = gymclaw.tools.Ctx.test(db, sunday.mins(20), "cf2", "/tmp")
+        let updated = gymclaw.tools.call(mut cx_cf2, "crowd", gymclaw.json_util.obj_val([
+            ("action", gymclaw.json_util.str_val("feedback")),
+            ("workout_id", gymclaw.json_util.str_val(wid)),
+            ("rating", gymclaw.json_util.str_val("PACKED")),
+        ]))?
+        match updated.get_view("data") {
+            .Some(d) => {
+                assert gymclaw.json_util.get_str(d, "rating") == .Some("PACKED")
+                assert gymclaw.json_util.get_bool(d, "updated") == .Some(true)
+            }
+            .None => assert false
+        }
+    }
+}
+
+test "profile window change reports conflicts and dedupes wake events" {
+    provide { std.sys.Host, gymclaw.db.sqlite.Sqlite3, std.Unsafe } {
+        let db = gymclaw.db.test_db()?
+        defer db.close()
+        insert_short_template(db)?
+        let sunday = gymclaw.time.Ts.parse("2026-10-11T17:00:00+00:00", .None)?
+        let wp = gymclaw.domain.weekly.weekly_plan(db, "short", sunday)?
+        let before: Vec<(str, str)> = []
+        if wp.get_view("plan") is .Some(p) {
+            if p.get_view("sessions") is .Some(.List { items }) {
+                for i in 0..items.len() {
+                    let sid = gymclaw.json_util.get_str(items[i], "id") ?? ""
+                    let st = gymclaw.json_util.get_str(items[i], "start") ?? (gymclaw.json_util.get_str(items[i], "planned_start_at") ?? "")
+                    before.push((move sid, move st))
+                }
+            }
+        }
+        assert !before.is_empty()
+        let cx = gymclaw.tools.Ctx.test(db, sunday, "p", "/tmp")
+        let updated = gymclaw.tools.call(mut cx, "profile_update", gymclaw.json_util.obj_val([
+            ("changes", gymclaw.json_util.obj_val([("earliest_workout_start", gymclaw.json_util.str_val("11:00"))])),
+        ]))?
+        match updated.get_view("warnings") {
+            .Some(.List { items }) => assert items.len() > 0
+            _ => assert false
+        }
+        for i in 0..before.len() {
+            let (sid, expected_start) = before[i]
+            let row = db.query_opt("SELECT planned_start_at FROM planned_session WHERE id = ?1", [gymclaw.db.sqlite.val_text(sid)])?
+            assert row is .Some(r) && r.get_ts(0)?.iso() == expected_start
+        }
+        let wakes = gymclaw.domain.events.wake_pending(db)?
+        for i in 0..wakes.len() {
+            let eid = gymclaw.json_util.get_str(wakes[i], "id") ?? ""
+            let _ = gymclaw.domain.events.ack(db, eid, sunday)?
+        }
+        let cx2 = gymclaw.tools.Ctx.test(db, sunday, "p2", "/tmp")
+        let _ = gymclaw.tools.call(mut cx2, "profile_update", gymclaw.json_util.obj_val([
+            ("changes", gymclaw.json_util.obj_val([("earliest_workout_start", gymclaw.json_util.str_val("11:00"))])),
+        ]))?
+        assert gymclaw.domain.events.wake_pending(db)?.is_empty()
+    }
+}

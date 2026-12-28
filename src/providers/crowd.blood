@@ -1,0 +1,1025 @@
+/// Gym crowd sources: the gym's reported active check-in count.
+///
+/// Config is private JSON at data/crowd-config.json (or GYMCLAW_CROWD_CONFIG), one of:
+///
+///   {"kind": "mysports", "studio_id": "123", "tenant": "my-gym"}
+///   {"kind": "http", "url": "https://…", "headers": {…}, "json_path": "data.0.count"}
+///   {"kind": "http", "url": "https://…", "regex": "(\\d+) people"}
+///   {"kind": "command", "argv": ["sh", "data/crowd-source.sh"]}
+///
+/// The file holds everything needed to read the count; nothing else configures the source.
+/// A file without "kind" is the original MySports shape. See docs/crowd.md.
+namespace gymclaw.providers.crowd
+
+/// `crowd_observation.source` / `crowd_source_state.source` of every live reading.
+pub const SOURCE: str = gymclaw.domain.crowd.SOURCE
+/// The only metric: the gym's own reported active check-ins. Never converted to a percentage.
+pub const METRIC: str = gymclaw.domain.crowd.METRIC
+
+/// Seconds an HTTP crowd source may take. MySports sometimes stalls past 10 s and then recovers.
+priv const REQUEST_TIMEOUT_SECS: u64 = 30
+/// Upper bound on captured crowd-command stdout (a count or small JSON payload).
+pub const MAX_COMMAND_STDOUT: u64 = 64 * 1024
+
+priv fn not_configured() -> gymclaw.error.Error {
+    gymclaw.error.domain("GYM_API_NOT_CONFIGURED", "No valid crowd source configured; see docs/crowd.md")
+}
+
+priv fn invalid_response(message: str) -> gymclaw.error.Error {
+    gymclaw.error.domain("GYM_API_INVALID_RESPONSE", message)
+}
+
+/// The request never got a response (timeout, DNS, TLS, connection). Transient, so not INVALID_RESPONSE.
+priv fn unreachable() -> gymclaw.error.Error {
+    gymclaw.error.domain("GYM_API_UNAVAILABLE", "Crowd source request failed or timed out; no new count stored")
+}
+
+priv fn valid_studio(id: str) -> bool {
+    if id.len() < 1 || id.len() > 20 { return false }
+    for i in 0..id.len() {
+        let b = id.byte(i)
+        if b < '0' || b > '9' { return false }
+    }
+    true
+}
+
+priv fn valid_tenant(tenant: str) -> bool {
+    if tenant.len() < 1 || tenant.len() > 100 { return false }
+    for i in 0..tenant.len() {
+        let b = tenant.byte(i)
+        let ok = (b >= 'a' && b <= 'z')
+            || (b >= 'A' && b <= 'Z')
+            || (b >= '0' && b <= '9')
+            || b == '-'
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn hex_lower_digit(n: u8) -> u8 {
+    if n < 10 { '0' + n } else { 'a' + (n - 10) }
+}
+
+priv fn push_u16_hex4(mut out: std.bytes.Bytes, v: u16) {
+    out.push_byte('\\')
+    out.push_byte('u')
+    out.push_byte(hex_lower_digit(((v >> 12) & 0x0F).to_u8()))
+    out.push_byte(hex_lower_digit(((v >> 8) & 0x0F).to_u8()))
+    out.push_byte(hex_lower_digit(((v >> 4) & 0x0F).to_u8()))
+    out.push_byte(hex_lower_digit((v & 0x0F).to_u8()))
+}
+
+priv fn write_identity_str(s: str, mut out: std.bytes.Bytes) {
+    out.push_byte('"')
+    for c in s.chars() {
+        if c == 0x22 {
+            out.push_str("\\\"")
+        } else if c == 0x5C {
+            out.push_str("\\\\")
+        } else if c == 0x0A {
+            out.push_str("\\n")
+        } else if c == 0x0D {
+            out.push_str("\\r")
+        } else if c == 0x09 {
+            out.push_str("\\t")
+        } else if c == 0x08 {
+            out.push_str("\\b")
+        } else if c == 0x0C {
+            out.push_str("\\f")
+        } else if c < 0x20 || c > 0x7E {
+            if c <= 0xFFFF {
+                push_u16_hex4(mut out, c.to_u16())
+            } else {
+                let adj = c - 0x10000
+                let hi = (0xD800 + (adj >> 10)).to_u16()
+                let lo = (0xDC00 + (adj & 0x3FF)).to_u16()
+                push_u16_hex4(mut out, hi)
+                push_u16_hex4(mut out, lo)
+            }
+        } else {
+            out.push_byte(c.to_u8())
+        }
+    }
+    out.push_byte('"')
+}
+
+priv fn write_identity_json(value: std.json.Value, mut out: std.bytes.Bytes) {
+    match value {
+        .Null => out.push_str("null")
+        .Bool { value: b } => out.push_str(if b { "true" } else { "false" })
+        .Number { value: n } => out.push_str(n.text)
+        .Str { value: s } => write_identity_str(s, mut out)
+        .List { items } => {
+            out.push_byte('[')
+            for i in 0..items.len() {
+                if i > 0 { out.push_str(", ") }
+                write_identity_json(items[i], mut out)
+            }
+            out.push_byte(']')
+        }
+        .Object { keys, values } => {
+            let pairs: Vec<(str, std.json.Value)> = []
+            for i in 0..keys.len() {
+                pairs.push((keys[i].clone(), values[i].clone()))
+            }
+            pairs.sort_by { a, b =>
+                if a.0 < b.0 { Ordering.Less } else if a.0 > b.0 { Ordering.Greater } else { Ordering.Equal }
+            }
+            out.push_byte('{')
+            for i in 0..pairs.len() {
+                if i > 0 { out.push_str(", ") }
+                write_identity_str(pairs[i].0, mut out)
+                out.push_str(": ")
+                write_identity_json(pairs[i].1, mut out)
+            }
+            out.push_byte('}')
+        }
+    }
+}
+
+/// JSON with sorted keys, `", "` / `": "` separators and non-ASCII escaped as `\uXXXX`.
+/// Its SHA-256 hash is stored in the DB as an identity, so the output must never change by one byte.
+pub fn identity_json(value: std.json.Value) -> str {
+    let out = std.bytes.Bytes.new()
+    write_identity_json(value, mut out)
+    out.to_str() catch { _ => "" }
+}
+
+priv fn sha256_hex_12(s: str) -> str {
+    let digest = std.crypto.sha256(std.bytes.of_str(s).view_of())
+    let out = std.bytes.Bytes.with_capacity(12)
+    for i in 0..6 {
+        let b = digest[i]
+        out.push_byte(hex_lower_digit((b >> 4) & 0x0F))
+        out.push_byte(hex_lower_digit(b & 0x0F))
+    }
+    out.to_str() catch { _ => "" }
+}
+
+/// `{"kind": "http", …}`: a JSON or text endpoint.
+pub struct HttpSource {
+    pub url: str
+    pub headers: Vec<(str, str)>
+    /// Exactly one: dot path into the JSON body ("data.0.count") or a regex whose first group is the count.
+    pub json_path: Option<str>
+    pub regex: Option<str>
+}
+
+/// `{"kind": "command", …}`: run from the working directory without a shell. Stdout must be the
+/// count, alone or as `{"value": n}`.
+pub struct CommandSource {
+    pub argv: Vec<str>
+    pub timeout_seconds: u64
+}
+
+pub struct MySportsSource {
+    pub studio_id: str
+    pub tenant: str
+}
+
+/// What a finished command printed.
+@derive(Eq, Show)
+pub struct CommandOutput {
+    pub status: i32
+    pub stdout: str
+}
+
+/// Whole, nonnegative count from a JSON value or text; anything else is invalid.
+pub fn count(value: std.json.Value) -> Option<u64> {
+    match value {
+        .Str { value: s } => {
+            let t = s.trim()
+            if t.is_empty() { return .None }
+            for i in 0..t.len() {
+                let b = t.byte(i)
+                if b < '0' || b > '9' { return .None }
+            }
+            try { Option<u64>.Some(std.num.parse_u64(t)?) } catch { _ => .None }
+        }
+        .Number { value: n } => {
+            let t = n.text.trim()
+            if t.is_empty() { return .None }
+            for i in 0..t.len() {
+                let b = t.byte(i)
+                if b < '0' || b > '9' { return .None }
+            }
+            try { Option<u64>.Some(std.num.parse_u64(t)?) } catch { _ => .None }
+        }
+        _ => .None
+    }
+}
+
+/// Strictly a nonnegative JSON integer: no strings, floats or booleans.
+priv fn strict_json_u64(value: std.json.Value) -> Option<u64> {
+    match value {
+        .Number { value: n } => {
+            let t = n.text.trim()
+            if t.is_empty() { return .None }
+            for i in 0..t.len() {
+                let b = t.byte(i)
+                if b < '0' || b > '9' { return .None }
+            }
+            try { Option<u64>.Some(std.num.parse_u64(t)?) } catch { _ => .None }
+        }
+        _ => .None
+    }
+}
+
+/// Follow a dot path: numeric keys index lists (negative from the end), other keys index objects.
+pub fn dig(body: std.json.Value, path: str) -> Option<std.json.Value> {
+    let cur = body.clone()
+    let parts = path.split(".")
+    for pi in 0..parts.len() {
+        let key = parts[pi]
+        match cur {
+            .List { items } => {
+                let idx_i64 = try {
+                    Option<i64>.Some(std.num.parse_i64(key.trim())?)
+                } catch {
+                    _ => Option<i64>.None
+                }
+                let Some(raw_i) = idx_i64 else { return .None }
+                let len_i = items.len().to_i64()
+                let resolved = if raw_i < 0 { len_i + raw_i } else { raw_i }
+                if resolved < 0 || resolved >= len_i { return .None }
+                cur = items[resolved.to_u64()].clone()
+            }
+            .Object { .. } => {
+                let Some(next) = cur.get_view(key) else { return .None }
+                cur = next.to_owned()
+            }
+            _ => return .None
+        }
+    }
+    .Some(cur)
+}
+
+/// The real runner: no shell, stdout capped at 64 KiB, stderr dropped to `/dev/null`, gives up after `timeout_ms`.
+pub fn run_command(
+    argv: [str],
+    timeout_ms: u64,
+) -> CommandOutput needs { std.sys.Process, std.sys.Clock } fails { gymclaw.error.Error } {
+    if argv.is_empty() {
+        fail gymclaw.error.domain("COMMAND_EMPTY", "Empty command")
+    }
+    let cmd = std.sys.command(argv[0])
+    for i in 1..argv.len() {
+        cmd.args.push(argv[i].clone())
+    }
+    let opts = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Null,
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Null,
+        own_group: true,
+        reset_sigpipe: false,
+        detached: false,
+    }
+    let child = try {
+        std.sys.spawn_io(cmd, opts)?
+    } catch {
+        e => fail gymclaw.error.io_err("command spawn failed: ${e.kind}")
+    }
+    let start_ns = std.sys.Clock.now()
+    let deadline_ns = start_ns + timeout_ms * 1_000_000
+    let out_buf = std.bytes.Bytes.new()
+    let scratch = std.bytes.Bytes.new()
+    let eof = false
+    while !eof {
+        let now = std.sys.Clock.now()
+        if now >= deadline_ns {
+            child.abort()
+            fail gymclaw.error.domain("COMMAND_TIMEOUT", "Command timed out")
+        }
+        let rem = deadline_ns - now
+        scratch.clear()
+        let n = try {
+            child.read_stdout_within(mut scratch, rem)?
+        } catch {
+            e => {
+                child.abort()
+                if e.kind == std.sys.IoKind.TimedOut {
+                    fail gymclaw.error.domain("COMMAND_TIMEOUT", "Command timed out")
+                }
+                fail gymclaw.error.io_err("command stdout read failed: ${e.kind}")
+            }
+        }
+        if n == 0 {
+            // Distinguish EOF from timeout by checking clock + try_wait.
+            let now2 = std.sys.Clock.now()
+            if now2 >= deadline_ns {
+                child.abort()
+                fail gymclaw.error.domain("COMMAND_TIMEOUT", "Command timed out")
+            }
+            eof = true
+        } else if out_buf.len() < MAX_COMMAND_STDOUT {
+            let room = MAX_COMMAND_STDOUT - out_buf.len()
+            let take = std.num.min(n, room)
+            let slice = scratch.view_of()
+            for i in 0..take {
+                out_buf.push_byte(slice[i])
+            }
+        }
+    }
+    let now_end = std.sys.Clock.now()
+    let wait_rem = if now_end >= deadline_ns { 100_000_000u64 } else { std.num.max(deadline_ns - now_end, 100_000_000u64) }
+    let exit_opt = try {
+        child.wait_within(wait_rem)?
+    } catch {
+        e => {
+            child.abort()
+            fail gymclaw.error.io_err("command wait failed: ${e.kind}")
+        }
+    }
+    let exit_status = match exit_opt {
+        .Some(ex) => {
+            let _ = try { child.wait()? } catch { _ => ex }
+            ex
+        }
+        .None => {
+            child.abort()
+            fail gymclaw.error.domain("COMMAND_TIMEOUT", "Command timed out")
+        }
+    }
+    let status_code: i32 = match exit_status {
+        .Code { code } => code.to_i32()
+        .Signal { .. } => -1
+        .Unknown => -1
+    }
+    let stdout_str = try {
+        out_buf.to_str()?
+    } catch {
+        _ => {
+            let clean = std.bytes.Bytes.with_capacity(out_buf.len())
+            let raw = out_buf.view_of()
+            for i in 0..raw.len() {
+                if raw[i] < 0x80 { clean.push_byte(raw[i]) } else { clean.push_byte('?') }
+            }
+            clean.to_str() catch { _ => "" }
+        }
+    }
+    CommandOutput { status: status_code, stdout: stdout_str }
+}
+
+/// A configured crowd source. `provider_id` binds `crowd_source_state`: a different id is a different gym.
+pub enum CrowdProvider {
+    MySports { provider_id: str, url: str, tenant: str }
+    Http { provider_id: str, config: HttpSource }
+    Command { provider_id: str, config: CommandSource }
+    Fixture { reading: gymclaw.domain.crowd.CrowdReading }
+}
+
+pub fn CrowdProvider.source(p: CrowdProvider) -> str {
+    SOURCE
+}
+
+pub fn CrowdProvider.provider_id(p: CrowdProvider) -> str {
+    match p {
+        .MySports { provider_id, .. } => provider_id.clone()
+        .Http { provider_id, .. } => provider_id.clone()
+        .Command { provider_id, .. } => provider_id.clone()
+        .Fixture { .. } => "fixture:GYM_API"
+    }
+}
+
+pub fn mysports_provider(studio_id: str, tenant: str) -> CrowdProvider fails { gymclaw.error.Error } {
+    if !valid_studio(studio_id) || !valid_tenant(tenant) {
+        fail gymclaw.error.domain("GYM_API_NOT_CONFIGURED", "Invalid MySports studio ID or tenant")
+    }
+    CrowdProvider.MySports {
+        provider_id: "mysports:$tenant:$studio_id",
+        url: "https://www.mysports.com/nox/public/v1/studios/$studio_id/utilization/v2/active-checkin",
+        tenant: tenant.clone(),
+    }
+}
+
+pub fn http_provider(move config: HttpSource) -> CrowdProvider fails { gymclaw.error.Error } {
+    if !config.url.starts_with("https://") {
+        fail not_configured()
+    }
+    match (config.json_path, config.regex) {
+        (.Some(_), .None) => {}
+        (.None, .Some(pattern)) => {
+            let matcher = try {
+                regex.Matcher.compile(pattern, regex.CompileOptions {})?
+            } catch {
+                _ => fail not_configured()
+            }
+            if matcher.capture_names().len() < 1 {
+                fail not_configured()
+            }
+        }
+        _ => fail not_configured()
+    }
+    // Headers and the extraction rule can select another gym at the same URL, so they're part of the identity.
+    let header_pairs: Vec<(str, std.json.Value)> = []
+    for i in 0..config.headers.len() {
+        let (k, v) = config.headers[i]
+        header_pairs.push((k.clone(), gymclaw.json_util.str_val(v)))
+    }
+    let dump = gymclaw.json_util.obj_val([
+        ("kind", gymclaw.json_util.str_val("http")),
+        ("url", gymclaw.json_util.str_val(config.url)),
+        ("headers", gymclaw.json_util.obj_val(move header_pairs)),
+        ("json_path", gymclaw.json_util.opt_str_val(config.json_path)),
+        ("regex", gymclaw.json_util.opt_str_val(config.regex)),
+    ])
+    let digest = sha256_hex_12(identity_json(dump))
+    CrowdProvider.Http {
+        provider_id: "http:${config.url}#$digest",
+        config,
+    }
+}
+
+pub fn command_provider(move config: CommandSource) -> CrowdProvider fails { gymclaw.error.Error } {
+    if config.argv.is_empty() || config.timeout_seconds < 1 || config.timeout_seconds > 120 {
+        fail not_configured()
+    }
+    let joined = std.text.join(config.argv, " ")
+    CrowdProvider.Command {
+        provider_id: "command:$joined",
+        config,
+    }
+}
+
+priv fn parse_mysports_response(response: gymclaw.providers.http.Response) -> gymclaw.domain.crowd.CrowdReading fails { gymclaw.error.Error } {
+    if response.status != 200 {
+        fail gymclaw.error.domain(
+            "GYM_API_UNAVAILABLE",
+            "MySports public request unavailable (HTTP ${response.status}); no new count stored",
+        )
+    }
+    let body = try {
+        response.json()?
+    } catch {
+        _ => fail invalid_response("MySports count unavailable or invalid; response/credentials withheld")
+    }
+    let Some(val_node) = body.get_view("value") else {
+        fail invalid_response("MySports count unavailable or invalid; response/credentials withheld")
+    }
+    let Some(n) = strict_json_u64(val_node.to_owned()) else {
+        fail invalid_response("MySports count unavailable or invalid; response/credentials withheld")
+    }
+    gymclaw.domain.crowd.CrowdReading.count(n)
+}
+
+priv fn parse_http_response(config: HttpSource, response: gymclaw.providers.http.Response) -> gymclaw.domain.crowd.CrowdReading fails { gymclaw.error.Error } {
+    if response.status != 200 {
+        fail gymclaw.error.domain(
+            "GYM_API_UNAVAILABLE",
+            "Crowd source unavailable (HTTP ${response.status}); no new count stored",
+        )
+    }
+    let value_opt: Option<u64> = match (config.json_path, config.regex) {
+        (.Some(path), _) => {
+            let body = try {
+                response.json()?
+            } catch {
+                _ => fail invalid_response("Crowd count unavailable or invalid; response withheld")
+            }
+            match dig(body, path) {
+                .Some(node) => count(node)
+                .None => .None
+            }
+        }
+        (_, .Some(pattern)) => {
+            let matcher = try {
+                regex.Matcher.compile(pattern, regex.CompileOptions {})?
+            } catch {
+                _ => fail invalid_response("Crowd count unavailable or invalid; response withheld")
+            }
+            let text = response.text()
+            match matcher.captures(text) {
+                .Some(caps) => {
+                    match caps.text(text, 1) {
+                        .Some(m) => count(gymclaw.json_util.str_val(m))
+                        .None => .None
+                    }
+                }
+                .None => .None
+            }
+        }
+        _ => .None
+    }
+    let Some(n) = value_opt else {
+        fail invalid_response("Crowd count unavailable or invalid; response withheld")
+    }
+    gymclaw.domain.crowd.CrowdReading.count(n)
+}
+
+priv fn parse_command_output(done: CommandOutput) -> gymclaw.domain.crowd.CrowdReading fails { gymclaw.error.Error } {
+    if done.status != 0 {
+        fail gymclaw.error.domain("GYM_API_UNAVAILABLE", "Crowd source command exited ${done.status}; output withheld")
+    }
+    let out = done.stdout.trim()
+    let value_opt: Option<u64> = if out.starts_with("{") {
+        try {
+            let parsed = gymclaw.json_util.parse(out)?
+            match parsed.get_view("value") {
+                .Some(v) => count(v.to_owned())
+                .None => .None
+            }
+        } catch {
+            _ => .None
+        }
+    } else {
+        count(gymclaw.json_util.str_val(out))
+    }
+    let Some(n) = value_opt else {
+        fail invalid_response("Crowd source command printed no valid count")
+    }
+    gymclaw.domain.crowd.CrowdReading.count(n)
+}
+
+/// Take a reading using injectable HTTP transport and command runner (used in unit tests).
+pub fn CrowdProvider.get_reading_with(
+    p: CrowdProvider,
+    send: (gymclaw.providers.http.Request) -> Result<gymclaw.providers.http.Response, gymclaw.error.Error>,
+    run: ([str], u64) -> Result<CommandOutput, gymclaw.error.Error>,
+) -> gymclaw.domain.crowd.CrowdReading fails { gymclaw.error.Error } {
+    match p {
+        .Fixture { reading } => reading
+        .MySports { url, tenant, .. } => {
+            let req = gymclaw.providers.http.Request.new(gymclaw.providers.http.Method.Get, url, REQUEST_TIMEOUT_SECS)
+                .with_header("x-tenant", tenant)
+                .with_header("Accept", "application/json")
+                .with_follow_redirects(false)
+            let response = match send(req) {
+                .Ok(r) => r
+                .Err(_) => fail unreachable()
+            }
+            parse_mysports_response(response)?
+        }
+        .Http { config, .. } => {
+            let req = gymclaw.providers.http.Request.new(gymclaw.providers.http.Method.Get, config.url, REQUEST_TIMEOUT_SECS)
+                .with_follow_redirects(false)
+            for i in 0..config.headers.len() {
+                let (k, v) = config.headers[i]
+                req = req.with_header(k, v)
+            }
+            let response = match send(req) {
+                .Ok(r) => r
+                .Err(_) => fail unreachable()
+            }
+            parse_http_response(config, response)?
+        }
+        .Command { config, .. } => {
+            let done = match run(config.argv.view_of(), config.timeout_seconds * 1000) {
+                .Ok(d) => d
+                .Err(_) => fail gymclaw.error.domain("GYM_API_UNAVAILABLE", "Crowd source command failed to run or timed out")
+            }
+            parse_command_output(done)?
+        }
+    }
+}
+
+/// Take a reading using the live ambient `http.Client` and `std.sys.Process`.
+pub fn CrowdProvider.get_reading(
+    p: CrowdProvider,
+) -> gymclaw.domain.crowd.CrowdReading needs { http.Client, std.sys.Process, std.sys.Clock } fails { gymclaw.error.Error } {
+    match p {
+        .Fixture { reading } => reading
+        .MySports { url, tenant, .. } => {
+            let req = gymclaw.providers.http.Request.new(gymclaw.providers.http.Method.Get, url, REQUEST_TIMEOUT_SECS)
+                .with_header("x-tenant", tenant)
+                .with_header("Accept", "application/json")
+                .with_follow_redirects(false)
+            let response = try {
+                gymclaw.providers.http.send(req)?
+            } catch {
+                _ => fail unreachable()
+            }
+            parse_mysports_response(response)?
+        }
+        .Http { config, .. } => {
+            let req = gymclaw.providers.http.Request.new(gymclaw.providers.http.Method.Get, config.url, REQUEST_TIMEOUT_SECS)
+                .with_follow_redirects(false)
+            for i in 0..config.headers.len() {
+                let (k, v) = config.headers[i]
+                req = req.with_header(k, v)
+            }
+            let response = try {
+                gymclaw.providers.http.send(req)?
+            } catch {
+                _ => fail unreachable()
+            }
+            parse_http_response(config, response)?
+        }
+        .Command { config, .. } => {
+            let done = try {
+                run_command(config.argv.view_of(), config.timeout_seconds * 1000)?
+            } catch {
+                _ => fail gymclaw.error.domain("GYM_API_UNAVAILABLE", "Crowd source command failed to run or timed out")
+            }
+            parse_command_output(done)?
+        }
+    }
+}
+
+priv fn parse_opt_str_field(v: std.json.Value) -> Option<str> fails { gymclaw.error.Error } {
+    match v {
+        .Null => .None
+        .Str { value } => .Some(value.clone())
+        _ => fail not_configured()
+    }
+}
+
+/// The provider a crowd-config JSON value describes (see the module docs).
+/// Config values never appear in errors.
+pub fn from_config(values: std.json.Value) -> CrowdProvider fails { gymclaw.error.Error } {
+    let .Object { keys, values: vals } = values else { fail not_configured() }
+    let kind_opt: Option<str> = .None
+    let has_kind = false
+    for i in 0..keys.len() {
+        if keys[i] == "kind" {
+            has_kind = true
+            match vals[i] {
+                .Str { value } => kind_opt = .Some(value.clone())
+                _ => fail not_configured()
+            }
+        }
+    }
+    if !has_kind {
+        // Original MySports file: only the two identifiers count (extra fields like "note" are ignored).
+        let studio_id = ""
+        let tenant = ""
+        let has_studio = false
+        let has_tenant = false
+        for i in 0..keys.len() {
+            if keys[i] == "studio_id" {
+                match vals[i] {
+                    .Str { value } => { studio_id = value.clone(); has_studio = true }
+                    _ => fail not_configured()
+                }
+            } else if keys[i] == "tenant" {
+                match vals[i] {
+                    .Str { value } => { tenant = value.clone(); has_tenant = true }
+                    _ => fail not_configured()
+                }
+            }
+        }
+        if !has_studio || !has_tenant {
+            fail not_configured()
+        }
+        return try { mysports_provider(studio_id, tenant)? } catch { _ => fail not_configured() }
+    }
+    let Some(kind) = kind_opt else { fail not_configured() }
+    if kind == "mysports" {
+        let studio_id = ""
+        let tenant = ""
+        let has_studio = false
+        let has_tenant = false
+        for i in 0..keys.len() {
+            let k = keys[i]
+            if k == "kind" {
+                continue
+            } else if k == "studio_id" {
+                match vals[i] {
+                    .Str { value } => { studio_id = value.clone(); has_studio = true }
+                    _ => fail not_configured()
+                }
+            } else if k == "tenant" {
+                match vals[i] {
+                    .Str { value } => { tenant = value.clone(); has_tenant = true }
+                    _ => fail not_configured()
+                }
+            } else {
+                // deny_unknown_fields
+                fail not_configured()
+            }
+        }
+        if !has_studio || !has_tenant { fail not_configured() }
+        return try { mysports_provider(studio_id, tenant)? } catch { _ => fail not_configured() }
+    } else if kind == "http" {
+        let url = ""
+        let has_url = false
+        let headers: Vec<(str, str)> = []
+        let json_path: Option<str> = .None
+        let regex_pat: Option<str> = .None
+        for i in 0..keys.len() {
+            let k = keys[i]
+            if k == "kind" {
+                continue
+            } else if k == "url" {
+                match vals[i] {
+                    .Str { value } => { url = value.clone(); has_url = true }
+                    _ => fail not_configured()
+                }
+            } else if k == "headers" {
+                match vals[i] {
+                    .Object { keys: hk, values: hv } => {
+                        for j in 0..hk.len() {
+                            match hv[j] {
+                                .Str { value } => headers.push((hk[j].clone(), value.clone()))
+                                _ => fail not_configured()
+                            }
+                        }
+                    }
+                    _ => fail not_configured()
+                }
+            } else if k == "json_path" {
+                json_path = parse_opt_str_field(vals[i])?
+            } else if k == "regex" {
+                regex_pat = parse_opt_str_field(vals[i])?
+            } else {
+                fail not_configured()
+            }
+        }
+        if !has_url { fail not_configured() }
+        let src = HttpSource { url, headers, json_path, regex: regex_pat }
+        return try { http_provider(move src)? } catch { _ => fail not_configured() }
+    } else if kind == "command" {
+        let argv: Vec<str> = []
+        let has_argv = false
+        let timeout_seconds: u64 = 30
+        for i in 0..keys.len() {
+            let k = keys[i]
+            if k == "kind" {
+                continue
+            } else if k == "argv" {
+                match vals[i] {
+                    .List { items } => {
+                        has_argv = true
+                        for j in 0..items.len() {
+                            match items[j] {
+                                .Str { value } => argv.push(value.clone())
+                                _ => fail not_configured()
+                            }
+                        }
+                    }
+                    _ => fail not_configured()
+                }
+            } else if k == "timeout_seconds" {
+                let Some(t) = strict_json_u64(vals[i]) else { fail not_configured() }
+                timeout_seconds = t
+            } else {
+                fail not_configured()
+            }
+        }
+        if !has_argv { fail not_configured() }
+        let src = CommandSource { argv, timeout_seconds }
+        return try { command_provider(move src)? } catch { _ => fail not_configured() }
+    }
+    fail not_configured()
+}
+
+/// Load a crowd provider from a JSON config file, or GYM_API_NOT_CONFIGURED.
+/// Config values never appear in errors.
+pub fn from_path(path: str) -> CrowdProvider needs { std.sys.Fs } fails { gymclaw.error.Error } {
+    let text = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        _ => fail not_configured()
+    }
+    let values = try {
+        gymclaw.json_util.parse(text)?
+    } catch {
+        _ => fail not_configured()
+    }
+    from_config(values)?
+}
+
+/// The configured crowd provider, or GYM_API_NOT_CONFIGURED. Config values never appear in errors.
+pub fn from_environment() -> CrowdProvider needs { std.sys.Env, std.sys.Fs } fails { gymclaw.error.Error } {
+    from_path(gymclaw.config.crowd_config())?
+}
+
+priv fn ok_json_response(s: str) -> Result<gymclaw.providers.http.Response, gymclaw.error.Error> {
+    Result.Ok(gymclaw.providers.http.Response {
+        status: 200u16,
+        body: std.bytes.of_str(s),
+        location: .None,
+    })
+}
+
+priv fn noop_run(_argv: [str], _ms: u64) -> Result<CommandOutput, gymclaw.error.Error> {
+    Result.Ok(CommandOutput { status: 0, stdout: "1" })
+}
+
+test "mysports accepts only whole nonnegative counts" {
+    let provider = mysports_provider("1234567890", "fixture-tenant")?
+    let seen_url = ""
+    let seen_follow = true
+    let seen_tenant: Option<str> = .None
+    let reading = provider.get_reading_with(
+        { req =>
+            seen_url = req.url.clone()
+            seen_follow = req.follow_redirects
+            seen_tenant = req.header_value("x-tenant")
+            ok_json_response("{\"value\": 7}")
+        },
+        noop_run,
+    )?
+    assert reading == gymclaw.domain.crowd.CrowdReading.count(7)
+    assert seen_url.ends_with("/1234567890/utilization/v2/active-checkin")
+    assert !seen_follow
+    assert seen_tenant == .Some("fixture-tenant")
+
+    let bad_bodies: Vec<str> = [
+        "{}",
+        "{\"value\": -1}",
+        "{\"value\": true}",
+        "{\"value\": \"7\"}",
+        "{\"value\": 7.5}",
+        "{\"value\": null}",
+    ]
+    for i in 0..bad_bodies.len() {
+        let b = bad_bodies[i]
+        let code = try {
+            let _ = provider.get_reading_with({ _ => ok_json_response(b) }, noop_run)?
+            ""
+        } catch {
+            e => e.code()
+        }
+        assert code == "GYM_API_INVALID_RESPONSE"
+    }
+
+    // No response at all (timeout, DNS, TLS) is an outage, not a malformed body.
+    let err_code = try {
+        let _ = provider.get_reading_with(
+            { _ => Result.Err(gymclaw.error.domain("HTTP", "timed out")) },
+            noop_run,
+        )?
+        ""
+    } catch {
+        e => e.code()
+    }
+    assert err_code == "GYM_API_UNAVAILABLE"
+}
+
+test "http source extracts and keeps its identity" {
+    let headers: Vec<(str, str)> = [("x-tenant", "gym-b"), ("b", "2 ü")]
+    let src1 = HttpSource {
+        url: "https://gym.example/live",
+        headers: headers.clone(),
+        json_path: .Some("data.0.count"),
+        regex: .None,
+    }
+    let p1 = http_provider(move src1)?
+    let r1 = p1.get_reading_with({ _ => ok_json_response("{\"data\": [{\"count\": 12}]}") }, noop_run)?
+    assert r1.raw_value == 12
+    // Pinned: the DB stores this identity, so the same config must keep producing it.
+    assert p1.provider_id() == "http:https://gym.example/live#dcdf56b39c45"
+
+    let src2 = HttpSource {
+        url: "https://gym.example/live",
+        headers: headers.clone(),
+        json_path: .None,
+        regex: .Some("(\\d+) people"),
+    }
+    let p2 = http_provider(move src2)?
+    let r2 = p2.get_reading_with(
+        { _ => Result.Ok(gymclaw.providers.http.Response { status: 200u16, body: std.bytes.of_str("<b>12 people</b> training now"), location: .None }) },
+        noop_run,
+    )?
+    assert r2.raw_value == 12
+
+    // No capture group -> error.
+    let no_cap = try {
+        let s = HttpSource { url: "https://gym.example/live", headers: [], json_path: .None, regex: .Some("\\d+") }
+        let _ = http_provider(move s)?
+        false
+    } catch {
+        _ => true
+    }
+    assert no_cap
+
+    // Both json_path and regex -> error.
+    let both = try {
+        let s = HttpSource { url: "https://gym.example/live", headers: [], json_path: .Some("n"), regex: .Some("(\\d+)") }
+        let _ = http_provider(move s)?
+        false
+    } catch {
+        _ => true
+    }
+    assert both
+}
+
+priv fn config_id_result(json_str: str) -> Result<str, str> {
+    try {
+        let v = gymclaw.json_util.parse(json_str)?
+        let p = from_config(v)?
+        Result<str, str>.Ok(p.provider_id())
+    } catch {
+        e => Result<str, str>.Err(e.code())
+    }
+}
+
+test "config shapes and from_path" {
+    // Original shape (no kind, extra field) keeps the identity the live DB is bound to.
+    assert config_id_result("{\"studio_id\": \"1234567890\", \"tenant\": \"fixture-tenant\", \"note\": \"my gym\"}") == Result.Ok("mysports:fixture-tenant:1234567890")
+    assert config_id_result("{\"kind\": \"mysports\", \"studio_id\": \"1234567890\", \"tenant\": \"fixture-tenant\"}") == Result.Ok("mysports:fixture-tenant:1234567890")
+    assert config_id_result("{\"kind\": \"command\", \"argv\": [\"python3\", \"data/crowd-source.py\"]}") == Result.Ok("command:python3 data/crowd-source.py")
+
+    let bad_configs: Vec<str> = [
+        "{\"studio_id\": \"private-invalid-value\", \"tenant\": \"fixture-tenant\"}",
+        "{\"kind\": \"mysports\", \"studio_id\": \"1\", \"tenant\": \"t\", \"note\": \"x\"}",
+        "{\"kind\": \"http\", \"url\": \"http://plain.example\", \"json_path\": \"n\"}",
+        "{\"kind\": \"http\", \"url\": \"https://gym.example\", \"json_path\": \"n\", \"regex\": \"(\\\\d+)\"}",
+        "{\"kind\": \"http\", \"url\": \"https://gym.example\", \"regex\": \"\\\\d+\"}",
+        "{\"kind\": \"command\", \"argv\": []}",
+        "{\"kind\": \"scrape-it-somehow\"}",
+        "[1]",
+    ]
+    for i in 0..bad_configs.len() {
+        assert config_id_result(bad_configs[i]) == Result.Err("GYM_API_NOT_CONFIGURED")
+    }
+
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/cfg")?
+        std.sys.write_text("/cfg/crowd.json", "{\"kind\": \"mysports\", \"studio_id\": \"42\", \"tenant\": \"demo\"}")?
+        let loaded = from_path("/cfg/crowd.json")?
+        assert loaded.provider_id() == "mysports:demo:42"
+        let missing_code = try {
+            let _ = from_path("/cfg/missing.json")?
+            ""
+        } catch {
+            e => e.code()
+        }
+        assert missing_code == "GYM_API_NOT_CONFIGURED"
+    }
+
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("data")?
+        std.sys.write_text("data/crowd-config.json", "{\"kind\": \"mysports\", \"studio_id\": \"99\", \"tenant\": \"env-gym\"}")?
+        let loaded = from_environment()?
+        assert loaded.provider_id() == "mysports:env-gym:99"
+    }
+}
+
+test "command source reads count" {
+    let cases: Vec<(str, Option<u64>)> = [
+        ("12\n", .Some(12u64)),
+        ("{\"value\": 12}", .Some(12u64)),
+        ("busy", .None),
+        ("-3", .None),
+    ]
+    let src = CommandSource { argv: ["python3"], timeout_seconds: 30 }
+    let p = command_provider(move src)?
+    for i in 0..cases.len() {
+        let (stdout, expected) = cases[i]
+        match expected {
+            .Some(n) => {
+                let r = p.get_reading_with(
+                    { _ => Result.Err(unreachable()) },
+                    { _, _ => Result.Ok(CommandOutput { status: 0, stdout: stdout.clone() }) },
+                )?
+                assert r.raw_value == n
+            }
+            .None => {
+                let code = try {
+                    let _ = p.get_reading_with(
+                        { _ => Result.Err(unreachable()) },
+                        { _, _ => Result.Ok(CommandOutput { status: 0, stdout: stdout.clone() }) },
+                    )?
+                    ""
+                } catch {
+                    e => e.code()
+                }
+                assert code == "GYM_API_INVALID_RESPONSE"
+            }
+        }
+    }
+}
+
+priv fn config_id_ok(json_str: str) -> str fails { gymclaw.error.Error } {
+    let v = gymclaw.json_util.parse(json_str)?
+    from_config(v)?.provider_id()
+}
+
+test "http identity covers headers not key order" {
+    let a = config_id_ok("{\"kind\": \"http\", \"url\": \"https://gym.example/live\", \"headers\": {\"x-tenant\": \"gym-a\"}, \"json_path\": \"n\"}")?
+    let b = config_id_ok("{\"kind\": \"http\", \"url\": \"https://gym.example/live\", \"headers\": {\"x-tenant\": \"gym-b\"}, \"json_path\": \"n\"}")?
+    let first = config_id_ok("{\"kind\": \"http\", \"url\": \"https://gym.example/live\", \"headers\": {\"b\": \"2\", \"x-tenant\": \"gym-b\"}, \"json_path\": \"n\"}")?
+    let reordered = config_id_ok("{\"json_path\": \"n\", \"kind\": \"http\", \"headers\": {\"x-tenant\": \"gym-b\", \"b\": \"2\"}, \"url\": \"https://gym.example/live\"}")?
+    assert a != b
+    assert first == reordered
+}
+
+test "dig supports negative list indices" {
+    let v = gymclaw.json_util.parse("{\"items\": [10, 20, 30]}")?
+    assert count(dig(v, "items.-1") ?? gymclaw.json_util.null_val()) == .Some(30u64)
+    assert dig(v, "items.5") is .None
+    assert dig(v, "items.-4") is .None
+}
+
+test "run_command caps stdout" {
+    provide { std.sys.Host } {
+        let out = run_command(["sh", "-c", "yes x | head -c 200000"], 5000)?
+        assert out.stdout.len() == MAX_COMMAND_STDOUT
+    }
+}
+
+test "run_command times out if grandchild holds stdout open" {
+    provide { std.sys.Host } {
+        let started = std.sys.Clock.now()
+        let code = try {
+            let _ = run_command(["sh", "-c", "sleep 10 & echo 42"], 200)?
+            ""
+        } catch {
+            e => e.code()
+        }
+        let elapsed_ms = (std.sys.Clock.now() - started) / 1_000_000
+        assert code == "COMMAND_TIMEOUT"
+        assert elapsed_ms < 3000
+    }
+}

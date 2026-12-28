@@ -1,0 +1,197 @@
+/// History import tool from other apps (CSV, screenshots, pasted logs).
+namespace gymclaw.tools.exercises
+
+priv fn parse_unit(s: str) -> gymclaw.domain.import.Unit fails { gymclaw.error.Error } {
+    let lower = gymclaw.tools.to_lower_ascii(s.trim())
+    match lower {
+        "kg" => gymclaw.domain.import.Unit.Kg
+        "lb" => gymclaw.domain.import.Unit.Lb
+        _ => fail gymclaw.error.domain("INVALID_ARGUMENTS", "history_import: invalid unit '$s' (expected 'kg' or 'lb')")
+    }
+}
+
+priv fn parse_past_set(v: std.json.Value) -> gymclaw.domain.past.PastSet fails { gymclaw.error.Error } {
+    match v {
+        .Object { .. } => {}
+        _ => fail gymclaw.error.domain("INVALID_ARGUMENTS", "history_import: set must be an object")
+    }
+    let Some(exercise) = gymclaw.json_util.get_str(v, "exercise") else {
+        fail gymclaw.error.domain("INVALID_ARGUMENTS", "history_import: set missing 'exercise'")
+    }
+    let reps = gymclaw.json_util.get_i64(v, "reps") ?? 0
+    let weight = gymclaw.json_util.get_f64(v, "weight") ?? 0.0
+    let minutes = gymclaw.json_util.get_f64(v, "minutes")
+    let meters = gymclaw.json_util.get_f64(v, "meters")
+    gymclaw.domain.past.PastSet { exercise, reps, weight, minutes, meters }
+}
+
+priv fn parse_past_workout(v: std.json.Value) -> gymclaw.domain.import.PastWorkout fails { gymclaw.error.Error } {
+    match v {
+        .Object { .. } => {}
+        _ => fail gymclaw.error.domain("INVALID_ARGUMENTS", "history_import: workout must be an object")
+    }
+    let Some(at) = gymclaw.json_util.get_str(v, "at") else {
+        fail gymclaw.error.domain("INVALID_ARGUMENTS", "history_import: workout missing 'at'")
+    }
+    let title = gymclaw.json_util.get_str(v, "title")
+    let sets: Vec<gymclaw.domain.past.PastSet> = []
+    if v.get_view("sets") is .Some(sv) {
+        match sv {
+            .List { items } => {
+                for i in 0..items.len() {
+                    sets.push(parse_past_set(items[i])?)
+                }
+            }
+            _ => fail gymclaw.error.domain("INVALID_ARGUMENTS", "history_import: workout.sets must be an array")
+        }
+    } else {
+        fail gymclaw.error.domain("INVALID_ARGUMENTS", "history_import: workout missing 'sets'")
+    }
+    gymclaw.domain.import.PastWorkout { at, title, sets }
+}
+
+pub fn schema_history_import() -> std.json.Value {
+    let set_props = gymclaw.json_util.obj_val([
+        ("exercise", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("string")), ("description", gymclaw.json_util.str_val("Exercise ID, guide_id or exact name."))])),
+        ("reps", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("integer"))])),
+        ("weight", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("number")), ("description", gymclaw.json_util.str_val("kg; 0 or omitted for bodyweight."))])),
+        ("minutes", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("number")), ("description", gymclaw.json_util.str_val("Timed set duration in minutes (replaces reps)."))])),
+        ("meters", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("number")), ("description", gymclaw.json_util.str_val("Distance set length in meters (replaces reps)."))])),
+    ])
+    let workout_props = gymclaw.json_util.obj_val([
+        ("at", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("string"))])),
+        ("title", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("string"))])),
+        ("sets", gymclaw.json_util.obj_val([
+            ("type", gymclaw.json_util.str_val("array")),
+            ("items", gymclaw.json_util.obj_val([
+                ("type", gymclaw.json_util.str_val("object")),
+                ("required", gymclaw.json_util.list_val([gymclaw.json_util.str_val("exercise")])),
+                ("properties", move set_props),
+            ])),
+        ])),
+    ])
+    gymclaw.json_util.obj_val([
+        ("type", gymclaw.json_util.str_val("object")),
+        ("properties", gymclaw.json_util.obj_val([
+            ("file", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("string")), ("description", gymclaw.json_util.str_val("Path of a Strong/Hevy CSV the owner sent."))])),
+            ("workouts", gymclaw.json_util.obj_val([
+                ("type", gymclaw.json_util.str_val("array")),
+                ("description", gymclaw.json_util.str_val("Or workouts read from screenshots or text.")),
+                ("items", gymclaw.json_util.obj_val([
+                    ("type", gymclaw.json_util.str_val("object")),
+                    ("required", gymclaw.json_util.list_val([gymclaw.json_util.str_val("at"), gymclaw.json_util.str_val("sets")])),
+                    ("properties", move workout_props),
+                ])),
+            ])),
+            ("exercises", gymclaw.json_util.obj_val([
+                ("type", gymclaw.json_util.str_val("object")),
+                ("description", gymclaw.json_util.str_val("Source name → plan exercise id or guide_id; null keeps the owner's name. Matching names can be left out.")),
+            ])),
+            ("unit", gymclaw.json_util.obj_val([
+                ("type", gymclaw.json_util.str_val("string")),
+                ("enum", gymclaw.json_util.list_val([gymclaw.json_util.str_val("kg"), gymclaw.json_util.str_val("lb")])),
+                ("description", gymclaw.json_util.str_val("Default kg.")),
+            ])),
+            ("dry_run", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("boolean"))])),
+        ])),
+    ])
+}
+
+pub fn tools() -> Vec<gymclaw.tools.ToolDef> {
+    [
+        gymclaw.tools.ToolDef {
+            name: "history_import",
+            description: "Import past workouts from another app (CSV, screenshots, pasted logs) so weights and trends start from real numbers. Dry run first; ask once about unmatched names (buttons: closest matches + \"keep my name\"). Already logged workouts are skipped.",
+            listed: gymclaw.tools.Listed.Always,
+            schema: schema_history_import(),
+        },
+    ]
+}
+
+pub fn run_history_import(
+    mut cx: gymclaw.tools.Ctx,
+    args: std.json.Value,
+) -> std.json.Value needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+    gymclaw.tools.deny_unknown_fields("history_import", args, ["file", "workouts", "exercises", "unit", "dry_run"])?
+    let file_opt = gymclaw.tools.opt_str_field("history_import", args, "file")?
+    let workouts_opt: Option<Vec<gymclaw.domain.import.PastWorkout>> = match args.get_view("workouts") {
+        .None => .None
+        .Some(v) => match v {
+            .Null => .None
+            .List { items } => {
+                let ws: Vec<gymclaw.domain.import.PastWorkout> = []
+                for i in 0..items.len() {
+                    ws.push(parse_past_workout(items[i])?)
+                }
+                .Some(move ws)
+            }
+            _ => fail gymclaw.error.domain("INVALID_ARGUMENTS", "history_import: 'workouts' must be an array")
+        }
+    }
+    let exercises: Map<str, Option<str>> = Map.new()
+    if args.get_view("exercises") is .Some(ev) {
+        match ev {
+            .Null => {}
+            .Object { keys, values } => {
+                for i in 0..keys.len() {
+                    let k = keys[i].clone()
+                    match values[i] {
+                        .Null => exercises.insert(move k, .None)
+                        .Str { value } => exercises.insert(move k, .Some(value.clone()))
+                        _ => fail gymclaw.error.domain("INVALID_ARGUMENTS", "history_import: exercises['$k'] must be string or null")
+                    }
+                }
+            }
+            _ => fail gymclaw.error.domain("INVALID_ARGUMENTS", "history_import: 'exercises' must be an object")
+        }
+    }
+    let unit_opt: Option<gymclaw.domain.import.Unit> = match gymclaw.tools.opt_str_field("history_import", args, "unit")? {
+        .Some(u) => .Some(parse_unit(u)?)
+        .None => .None
+    }
+    let dry_run = gymclaw.tools.opt_bool_field("history_import", args, "dry_run")? ?? false
+
+    let zone = gymclaw.domain.profile.get_profile(cx.db)?.tz()
+    let history = match (file_opt, workouts_opt) {
+        (.Some(file), .None) => {
+            let path = cx.confined_path("imports", file, "IMPORT_FILE", "file")?
+            let text = try {
+                std.sys.Fs.read_text(path)?
+            } catch {
+                std.sys.IoError { .. } => fail gymclaw.error.io_err("Failed to read import file")
+                std.Malformed { .. } => fail gymclaw.error.io_err("Import file is not valid UTF-8")
+            }
+            gymclaw.domain.import.parse_csv(text, unit_opt, zone)?
+        }
+        (.None, .Some(workouts)) => gymclaw.domain.import.from_chat(workouts.view_of(), unit_opt, zone)?
+        _ => fail gymclaw.error.domain("ARGUMENT_REQUIRED", "Pass either file or workouts")
+    }
+    gymclaw.domain.import.import(cx.db, history, exercises, dry_run, cx.now, cx.request_id)?
+}
+
+pub fn call_tool(
+    mut cx: gymclaw.tools.Ctx,
+    name: str,
+    args: std.json.Value,
+) -> Option<std.json.Value> needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+    if name == "history_import" {
+        return .Some(run_history_import(mut cx, args)?)
+    }
+    .None
+}
+
+test "history_import rejects missing file and workouts" {
+    provide { std.sys.Host, gymclaw.db.sqlite.Sqlite3, std.Unsafe } {
+        let db = gymclaw.db.test_db()?
+        defer db.close()
+        let now = gymclaw.time.Ts.parse("2026-10-13T10:00:00Z", .None)?
+        let cx = gymclaw.tools.Ctx.test(db, now, "r1", "/tmp")
+        let res = try {
+            let _ = run_history_import(mut cx, gymclaw.json_util.empty_obj())?
+            ""
+        } catch {
+            e => e.code()
+        }
+        assert res == "ARGUMENT_REQUIRED"
+    }
+}

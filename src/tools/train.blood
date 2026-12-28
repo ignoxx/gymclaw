@@ -1,0 +1,1515 @@
+/// Workout, coach, template, onboarding and body tools.
+namespace gymclaw.tools.train
+
+/// What the owner now sees.
+priv fn shown(view: gymclaw.domain.view.CoachView) -> std.json.Value {
+    let ack = gymclaw.json_util.opt_str_val(view.ack)
+    if view.live_buttons is .Some(_) {
+        let texts: Vec<std.json.Value> = Vec.with_capacity(view.cards.len())
+        for i in 0..view.cards.len() {
+            texts.push(gymclaw.json_util.str_val(view.cards[i].text.clone()))
+        }
+        gymclaw.json_util.obj_val([
+            ("ack", move ack),
+            ("swap_options", gymclaw.json_util.list_val(move texts)),
+        ])
+    } else {
+        let first = if view.cards.is_empty() {
+            gymclaw.json_util.null_val()
+        } else {
+            gymclaw.json_util.str_val(view.cards[0].text.clone())
+        }
+        gymclaw.json_util.obj_val([
+            ("ack", move ack),
+            ("card", move first),
+        ])
+    }
+}
+
+priv fn refresh_finish_card(
+    mut cx: gymclaw.tools.Ctx,
+    workout_id: str,
+    result: std.json.Value,
+) -> std.json.Value needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+    let edits = gymclaw.domain.coach.finish_card_edits(cx.db, workout_id, cx.now)?
+    if edits.is_empty() {
+        return result.clone()
+    }
+    let view = gymclaw.domain.view.CoachView {
+        handled: true,
+        react: .None,
+        ack: .None,
+        cards: [],
+        delete: false,
+        refresh: false,
+        keep: true,
+        restore: false,
+        standalone: false,
+        live_buttons: .None,
+        edits: move edits,
+    }
+    cx.effects.push(gymclaw.tools.Effect.Coach(move view))
+    gymclaw.json_util.merge_objects(
+        result,
+        gymclaw.json_util.obj_val([("finish_card", gymclaw.json_util.str_val("edited in place; the owner sees it — react, don't restate it"))]),
+    )
+}
+
+priv fn after_edit(
+    mut cx: gymclaw.tools.Ctx,
+    workout_id: str,
+    result: std.json.Value,
+) -> std.json.Value needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+    if gymclaw.domain.coach.after_fix(cx.db, workout_id, cx.now, cx.request_id)? is .Some(view) {
+        let card_val = if view.cards.is_empty() {
+            gymclaw.json_util.null_val()
+        } else {
+            gymclaw.json_util.str_val(view.cards[0].text.clone())
+        }
+        cx.effects.push(gymclaw.tools.Effect.Coach(move view))
+        return gymclaw.json_util.merge_objects(result, gymclaw.json_util.obj_val([("card", move card_val)]))
+    }
+    refresh_finish_card(mut cx, workout_id, result)?
+}
+
+priv fn is_none_or_empty(o: Option<str>) -> bool {
+    match o {
+        .None => true
+        .Some(s) => s.is_empty()
+    }
+}
+
+pub fn run_workout(
+    mut cx: gymclaw.tools.Ctx,
+    args: std.json.Value,
+) -> std.json.Value needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+    gymclaw.tools.deny_unknown_fields("workout", args, [
+        "action", "template_id", "text", "planned_session_id", "exercise", "which", "warmup", "workout_id", "seconds", "remember",
+    ])?
+    let action = gymclaw.tools.req_str_field("workout", args, "action")?
+    let template_id = gymclaw.tools.opt_str_field("workout", args, "template_id")?
+    let text = gymclaw.tools.opt_str_field("workout", args, "text")?
+    let planned_session_id = gymclaw.tools.opt_str_field("workout", args, "planned_session_id")?
+    let exercise = gymclaw.tools.opt_str_field("workout", args, "exercise")?
+    let which = gymclaw.tools.opt_str_field("workout", args, "which")?
+    let warmup = gymclaw.tools.opt_bool_field("workout", args, "warmup")? ?? false
+    let workout_id = gymclaw.tools.opt_str_field("workout", args, "workout_id")?
+    let seconds = gymclaw.tools.opt_i64_field("workout", args, "seconds")?
+    let remember = gymclaw.tools.opt_bool_field("workout", args, "remember")? ?? false
+
+    if action == "log" && is_none_or_empty(text) {
+        fail gymclaw.error.domain("ARGUMENT_REQUIRED", "log needs text, e.g. {\"action\":\"log\",\"text\":\"10x40\"}. Don't call it again without it; if you don't know the value, ask the owner.")
+    }
+    if action == "switch" && is_none_or_empty(exercise) {
+        fail gymclaw.error.domain("ARGUMENT_REQUIRED", "switch needs exercise, e.g. {\"action\":\"switch\",\"exercise\":\"pec-deck\"}. Don't call it again without it; if you don't know the value, ask the owner.")
+    }
+    if action == "relabel" && is_none_or_empty(exercise) {
+        fail gymclaw.error.domain("ARGUMENT_REQUIRED", "relabel needs exercise, e.g. {\"action\":\"relabel\",\"exercise\":\"pec-deck\"}. Don't call it again without it; if you don't know the value, ask the owner.")
+    }
+    if action == "rest" && seconds is .None {
+        fail gymclaw.error.domain("ARGUMENT_REQUIRED", "rest needs seconds, e.g. {\"action\":\"rest\",\"seconds\":90}. Don't call it again without it; if you don't know the value, ask the owner.")
+    }
+    if action == "log" && workout_id is .Some(_) && is_none_or_empty(which) {
+        fail gymclaw.error.domain("ARGUMENT_REQUIRED", "log with workout_id needs which, e.g. {\"action\":\"log\",\"workout_id\":\"…\",\"which\":\"Cycling\",\"text\":\"25 min\"}. Don't call it again without it; if you don't know the value, ask the owner.")
+    }
+
+    let db = cx.db
+    let now = cx.now
+    let rid = cx.request_id.clone()
+
+    if action == "status" {
+        let running = gymclaw.domain.workout.active_workout(db)?
+        let w_val = match running {
+            .Some(w) => gymclaw.domain.workout.current(db, w.id, now)?
+            .None => gymclaw.json_util.null_val()
+        }
+        return gymclaw.json_util.obj_val([("workout", move w_val)])
+    }
+
+    if action == "log" {
+        let log_text_str = text ?? ""
+        let elsewhere: Option<str> = match (workout_id, which) {
+            (.Some(id), _) => .Some(id.clone())
+            (.None, .Some(wname)) => match gymclaw.domain.workout.active_workout(db)? {
+                .Some(running) => {
+                    let ex = gymclaw.domain.audit.find_exercise(db, running.id, wname)?
+                    if ex.status != gymclaw.db.models.ExerciseStatus.Active {
+                        .Some(running.id.clone())
+                    } else {
+                        .None
+                    }
+                }
+                .None => .None
+            }
+            (.None, .None) => .None
+        }
+        if elsewhere is .Some(wid) {
+            let st = if warmup { gymclaw.db.models.SetType.Warmup } else { gymclaw.db.models.SetType.Working }
+            let wname = which ?? ""
+            let res = gymclaw.domain.audit.add_set(db, wid, wname, log_text_str, st, now, rid)?
+            return after_edit(mut cx, wid, res)?
+        }
+        let (view, logged) = gymclaw.domain.coach.log_text(db, log_text_str, .Some(warmup), gymclaw.db.models.WeightUnit.Kg, now, rid)?
+        if !view.handled {
+            fail gymclaw.error.domain(
+                "NOT_LOGGED",
+                "Nothing logged: no running set, or the text isn't reps × weight (e.g. 10x40; bodyweight: 13 reps) or a time or distance on an exercise done for one (25 min, 2 km). Check status, then ask the owner.",
+            )
+        }
+        let base = shown(view)
+        let merged = gymclaw.json_util.merge_objects(base, logged)
+        cx.effects.push(gymclaw.tools.Effect.Coach(move view))
+        return merged
+    }
+
+    let view = match action {
+        "preview" => gymclaw.domain.coach.preview(db, now, planned_session_id, cx.data_dir)?
+        "start" => {
+            let _ = gymclaw.domain.workout.start(db, template_id, planned_session_id, false, now, rid)?
+            gymclaw.domain.coach.handle_action(db, gymclaw.domain.coach.Action.Card, exercise, which, seconds, remember, now, rid)?
+        }
+        "card" => gymclaw.domain.coach.handle_action(db, gymclaw.domain.coach.Action.Card, exercise, which, seconds, remember, now, rid)?
+        "swap" => gymclaw.domain.coach.handle_action(db, gymclaw.domain.coach.Action.Swap, exercise, which, seconds, remember, now, rid)?
+        "switch" => gymclaw.domain.coach.handle_action(db, gymclaw.domain.coach.Action.Switch, exercise, which, seconds, remember, now, rid)?
+        "relabel" => gymclaw.domain.coach.relabel(db, workout_id, exercise ?? "", which, now, rid)?
+        "rest" => gymclaw.domain.coach.handle_action(db, gymclaw.domain.coach.Action.Rest, exercise, which, seconds, remember, now, rid)?
+        "later" => gymclaw.domain.coach.handle_action(db, gymclaw.domain.coach.Action.Later, exercise, which, seconds, remember, now, rid)?
+        "next" => gymclaw.domain.coach.handle_action(db, gymclaw.domain.coach.Action.Next, exercise, which, seconds, remember, now, rid)?
+        "end" => gymclaw.domain.coach.handle_action(db, gymclaw.domain.coach.Action.End, exercise, which, seconds, remember, now, rid)?
+        "discard" => gymclaw.domain.coach.discard_workout(db, workout_id, now, rid)?
+        _ => fail gymclaw.error.domain("INVALID_ARGUMENTS", "workout: unknown action '$action'")
+    }
+    let result = shown(view)
+    cx.effects.push(gymclaw.tools.Effect.Coach(move view))
+    result
+}
+
+pub fn run_workout_log_past(
+    cx: gymclaw.tools.Ctx,
+    args: std.json.Value,
+) -> std.json.Value needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+    gymclaw.tools.deny_unknown_fields("workout_log_past", args, ["at", "sets", "template_id"])?
+    let at_str = gymclaw.tools.req_str_field("workout_log_past", args, "at")?
+    let template_id = gymclaw.tools.opt_str_field("workout_log_past", args, "template_id")?
+    let Some(sets_val) = args.get_view("sets") else {
+        fail gymclaw.error.domain("INVALID_ARGUMENTS", "workout_log_past: missing field 'sets'")
+    }
+    let sets: Vec<gymclaw.domain.past.PastSet> = []
+    match sets_val {
+        .List { items } => {
+            for i in 0..items.len() {
+                let item = items[i]
+                let ex = gymclaw.tools.req_str_field("workout_log_past.sets", item, "exercise")?
+                let reps = gymclaw.tools.opt_i64_field("workout_log_past.sets", item, "reps")? ?? 0
+                let weight = gymclaw.tools.opt_f64_field("workout_log_past.sets", item, "weight")? ?? 0.0
+                let minutes = gymclaw.tools.opt_f64_field("workout_log_past.sets", item, "minutes")?
+                let meters = gymclaw.tools.opt_f64_field("workout_log_past.sets", item, "meters")?
+                sets.push(gymclaw.domain.past.PastSet { exercise: move ex, reps, weight, minutes, meters })
+            }
+        }
+        _ => fail gymclaw.error.domain("INVALID_ARGUMENTS", "workout_log_past: 'sets' must be an array")
+    }
+    let at = cx.local(at_str)?
+    gymclaw.domain.past.log_past(cx.db, sets.view_of(), at, template_id, cx.now, cx.request_id)?
+}
+
+pub fn run_set_edit(
+    mut cx: gymclaw.tools.Ctx,
+    args: std.json.Value,
+) -> std.json.Value needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+    gymclaw.tools.deny_unknown_fields("set_edit", args, [
+        "set_id", "which", "set", "workout_id", "weight", "reps", "minutes", "meters", "warmup", "exercise", "delete",
+    ])?
+    let set_id_opt = gymclaw.tools.opt_str_field("set_edit", args, "set_id")?
+    let which_opt = gymclaw.tools.opt_str_field("set_edit", args, "which")?
+    let set_num_opt = gymclaw.tools.opt_i64_field("set_edit", args, "set")?
+    let workout_id_opt = gymclaw.tools.opt_str_field("set_edit", args, "workout_id")?
+    let weight = gymclaw.tools.opt_f64_field("set_edit", args, "weight")?
+    let reps = gymclaw.tools.opt_i64_field("set_edit", args, "reps")?
+    let minutes = gymclaw.tools.opt_f64_field("set_edit", args, "minutes")?
+    let meters = gymclaw.tools.opt_f64_field("set_edit", args, "meters")?
+    let warmup = gymclaw.tools.opt_bool_field("set_edit", args, "warmup")?
+    let exercise = gymclaw.tools.opt_str_field("set_edit", args, "exercise")?
+    let delete = gymclaw.tools.opt_bool_field("set_edit", args, "delete")? ?? false
+
+    let resolved_set_id = if !is_none_or_empty(set_id_opt) {
+        set_id_opt ?? ""
+    } else if !is_none_or_empty(which_opt) && set_num_opt is .Some(n) && n >= 1 {
+        let wid_opt: Option<str> = match workout_id_opt {
+            .Some(id) => match cx.db.query_opt("SELECT id FROM workout_session WHERE id = ?1", [gymclaw.db.sqlite.val_text(id)])? {
+                .Some(r) => .Some(r.get_str(0)?)
+                .None => .None
+            }
+            .None => match gymclaw.domain.workout.active_workout(cx.db)? {
+                .Some(w) => .Some(w.id)
+                .None => match cx.db.query_opt("SELECT id FROM workout_session ORDER BY started_at DESC LIMIT 1", [])? {
+                    .Some(r) => .Some(r.get_str(0)?)
+                    .None => .None
+                }
+            }
+        }
+        let Some(wid) = wid_opt else {
+            fail gymclaw.error.domain("NO_WORKOUT", "No workout found to edit a set in")
+        }
+        let which = which_opt ?? ""
+        let ex = gymclaw.domain.audit.find_exercise(cx.db, wid, which)?
+        let working = gymclaw.domain.workout.logs(cx.db, ex.id, .Some(gymclaw.db.models.SetType.Working))?
+        let idx = (n - 1).to_u64()
+        if idx >= working.len() {
+            let ex_name = gymclaw.domain.workout.name(ex)
+            fail gymclaw.error.domain("SET_NOT_FOUND", "Set $n not found on $ex_name (${working.len()} working sets logged)")
+        }
+        working[idx].id.clone()
+    } else {
+        fail gymclaw.error.domain(
+            "ARGUMENT_REQUIRED",
+            "set_edit needs set_id, or which + set (1-based working set number, e.g. which=\"Dumbbell curl\", set=1)",
+        )
+    }
+
+    let seconds_opt: Option<i64> = match minutes {
+        .Some(m) => .Some(std.f64.round(m * 60.0).to_i64())
+        .None => .None
+    }
+    let change = gymclaw.domain.audit.SetChange {
+        weight,
+        reps,
+        seconds: seconds_opt,
+        meters,
+        warmup,
+        exercise,
+        delete,
+    }
+    let result = gymclaw.domain.audit.edit_set(cx.db, resolved_set_id, change, cx.now, cx.request_id)?
+    let wid_after: Option<str> = match result.get_view("data") {
+        .Some(d) => gymclaw.json_util.get_str(d, "workout_id")
+        .None => .None
+    }
+    match wid_after {
+        .Some(wid) => after_edit(mut cx, wid, result)?
+        .None => result
+    }
+}
+
+priv fn resolve_spec_picture(
+    cat: gymclaw.domain.illustrations.Catalog,
+    spec: gymclaw.domain.templates.ExerciseSpec,
+) -> gymclaw.domain.templates.ExerciseSpec {
+    let muscle: Option<str> = match spec.muscle {
+        .Some(m) => gymclaw.domain.templates.normalize_muscle(m)
+        .None => Option<str>.None
+    }
+    let already_valid = match spec.guide_id {
+        .Some(g) => cat.contains(g)
+        .None => false
+    }
+    let next_guide: Option<str> = if already_valid {
+        spec.guide_id.clone()
+    } else {
+        let from_raw: Option<str> = match spec.guide_id {
+            .Some(g) => match cat.lookup(g) {
+                .Some(item) => .Some(item.slug.clone())
+                .None => match cat.matching(g) {
+                    .Some(entry) => .Some(entry.guide_id.clone())
+                    .None => .None
+                }
+            }
+            .None => .None
+        }
+        match from_raw {
+            .Some(slug) => Option<str>.Some(move slug)
+            .None => match cat.lookup(spec.name) {
+                .Some(item) => Option<str>.Some(item.slug.clone())
+                .None => match cat.matching(spec.name) {
+                    .Some(entry) => Option<str>.Some(entry.guide_id.clone())
+                    .None => Option<str>.None
+                }
+            }
+        }
+    }
+    gymclaw.domain.templates.ExerciseSpec {
+        id: spec.id.clone(),
+        name: spec.name.clone(),
+        role: spec.role.clone(),
+        muscle,
+        guide_id: next_guide,
+        primary: spec.primary,
+        working_sets: spec.working_sets,
+        rep_min: spec.rep_min,
+        rep_max: spec.rep_max,
+        target_weight: spec.target_weight,
+        warmup_weight: spec.warmup_weight,
+        warmup_reps: spec.warmup_reps,
+        increment: spec.increment,
+        rest_seconds: spec.rest_seconds,
+        priority: spec.priority,
+        requires_completed: spec.requires_completed.clone(),
+        substitutes: spec.substitutes.clone(),
+        group: spec.group.clone(),
+        measure: spec.measure,
+        minutes: spec.minutes,
+        meters: spec.meters,
+        load: spec.load,
+        per_side: spec.per_side,
+    }
+}
+
+priv fn resolve_pictures(
+    cat: gymclaw.domain.illustrations.Catalog,
+    template: gymclaw.domain.templates.TemplateDef,
+) -> gymclaw.domain.templates.TemplateDef {
+    let exs: Vec<gymclaw.domain.templates.ExerciseSpec> = Vec.with_capacity(template.exercises.len())
+    for i in 0..template.exercises.len() {
+        exs.push(resolve_spec_picture(cat, template.exercises[i]))
+    }
+    let alts: Vec<gymclaw.domain.templates.ExerciseSpec> = Vec.with_capacity(template.alternatives.len())
+    for i in 0..template.alternatives.len() {
+        alts.push(resolve_spec_picture(cat, template.alternatives[i]))
+    }
+    gymclaw.domain.templates.TemplateDef {
+        id: template.id.clone(),
+        name: template.name.clone(),
+        exercises: move exs,
+        alternatives: move alts,
+        set_duration_seconds: template.set_duration_seconds,
+        transition_seconds: template.transition_seconds,
+        source: template.source.clone(),
+    }
+}
+
+priv fn unpictured(
+    cat: gymclaw.domain.illustrations.Catalog,
+    template: gymclaw.domain.templates.TemplateDef,
+    rejected: [(str, str)],
+) -> Vec<str> {
+    let out: Vec<str> = []
+    let all_specs: Vec<gymclaw.domain.templates.ExerciseSpec> = []
+    for i in 0..template.exercises.len() {
+        all_specs.push(template.exercises[i].clone())
+    }
+    for i in 0..template.alternatives.len() {
+        all_specs.push(template.alternatives[i].clone())
+    }
+    for i in 0..all_specs.len() {
+        let s = all_specs[i]
+        let ok = match s.guide_id {
+            .Some(g) => cat.contains(g)
+            .None => false
+        }
+        if !ok {
+            let opts = cat.suggestions(s.name)
+            let closest = if opts.is_empty() { "none" } else { std.text.join(opts, ", ") }
+            let bad: Option<str> = .None
+            for j in 0..rejected.len() {
+                let (rid, rg) = rejected[j]
+                if rid == s.id {
+                    bad = .Some(rg.clone())
+                    break
+                }
+            }
+            match bad {
+                .Some(g) => out.push("${s.name} (guide_id '$g' not in catalog; closest: $closest)")
+                .None => out.push("${s.name} (closest: $closest)")
+            }
+        }
+    }
+    out
+}
+
+priv fn warn_orphans(
+    cx: gymclaw.tools.Ctx,
+    before: Option<gymclaw.domain.templates.TemplateDef>,
+    template_id: str,
+    result: std.json.Value,
+) -> std.json.Value needs { gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+    if before is .Some(b) {
+        let after = gymclaw.domain.templates.get_template(cx.db, template_id)?
+        if gymclaw.domain.templates.orphaned_history(cx.db, b, after)? is .Some(warning) {
+            return gymclaw.json_util.merge_objects(result, gymclaw.json_util.obj_val([("warning", gymclaw.json_util.str_val(warning))]))
+        }
+    }
+    result.clone()
+}
+
+priv fn edited(
+    cx: gymclaw.tools.Ctx,
+    definition: std.json.Value,
+) -> std.json.Value needs { std.sys.Env, std.sys.Clock, std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+    let refreshed = gymclaw.domain.weekly.refresh_plans(cx.db)?
+    let r_vals: Vec<std.json.Value> = Vec.with_capacity(refreshed.len())
+    for i in 0..refreshed.len() {
+        r_vals.push(gymclaw.json_util.str_val(refreshed[i].clone()))
+    }
+    gymclaw.json_util.obj_val([
+        ("template", definition.clone()),
+        ("refreshed_sessions", gymclaw.json_util.list_val(move r_vals)),
+    ])
+}
+
+pub fn run_template_get(
+    cx: gymclaw.tools.Ctx,
+    args: std.json.Value,
+) -> std.json.Value needs { gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+    let template_id = gymclaw.tools.req_str_field("template_get", args, "template_id")?
+    gymclaw.domain.templates.get_template(cx.db, template_id)?.to_json()
+}
+
+pub fn run_template_import(
+    cx: gymclaw.tools.Ctx,
+    args: std.json.Value,
+) -> std.json.Value needs { std.sys.Env, std.sys.Clock, std.sys.Fs, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+    let Some(tpl_val) = args.get_view("template") else {
+        fail gymclaw.error.domain("INVALID_ARGUMENTS", "template_import: missing field 'template'")
+    }
+    let parsed = try {
+        gymclaw.domain.templates.TemplateDef.from_json(tpl_val)?
+    } catch {
+        e => fail gymclaw.error.domain("INVALID_ARGUMENTS", "template: ${e.message()}")
+    }
+    let raw_bad: Vec<(str, str)> = []
+    for i in 0..parsed.exercises.len() {
+        if parsed.exercises[i].guide_id is .Some(g) {
+            raw_bad.push((parsed.exercises[i].id.clone(), g.clone()))
+        }
+    }
+    for i in 0..parsed.alternatives.len() {
+        if parsed.alternatives[i].guide_id is .Some(g) {
+            raw_bad.push((parsed.alternatives[i].id.clone(), g.clone()))
+        }
+    }
+    let cat = gymclaw.domain.illustrations.Catalog.load()?
+    let template = resolve_pictures(cat, parsed)
+    template.validate()?
+    let missing = unpictured(cat, template, raw_bad.view_of())
+    if !missing.is_empty() {
+        let joined = std.text.join(missing, "; ")
+        fail gymclaw.error.domain(
+            "EXERCISE_PICTURE_REQUIRED",
+            "Every exercise needs a catalog guide_id so it has a picture. Unmatched: $joined. Run catalog_search with the English movement name (translate non-English names, e.g. Brustpresse -> chest press machine, Latzug -> lat pulldown); if no movement matches, call catalog_search with muscle (empty query) and pick the nearest. Set guide_id to it (and name to its catalog name), then re-run template (action import).",
+        )
+    }
+    let before: Option<gymclaw.domain.templates.TemplateDef> = try {
+        Option<gymclaw.domain.templates.TemplateDef>.Some(gymclaw.domain.templates.get_template(cx.db, template.id)?)
+    } catch {
+        _ => Option<gymclaw.domain.templates.TemplateDef>.None
+    }
+    let result = gymclaw.domain.templates.upsert_template(cx.db, template)?
+    warn_orphans(cx, before, template.id, result)?
+}
+
+priv fn find_in_json_rows(rows: [std.json.Value], key: str) -> Option<u64> fails { gymclaw.error.Error } {
+    let cands: Vec<(Option<str>, Option<str>, Option<str>)> = Vec.with_capacity(rows.len())
+    for i in 0..rows.len() {
+        cands.push((
+            gymclaw.json_util.get_str(rows[i], "id"),
+            gymclaw.json_util.get_str(rows[i], "name"),
+            gymclaw.json_util.get_str(rows[i], "guide_id"),
+        ))
+    }
+    gymclaw.domain.templates.pick(key, cands.view_of())?
+}
+
+priv fn obj_remove_key(obj: std.json.Value, drop_key: str) -> std.json.Value {
+    let keys: Vec<str> = []
+    let values: Vec<std.json.Value> = []
+    match obj {
+        .Object { keys: ok, values: ov } => {
+            for i in 0..ok.len() {
+                if ok[i] != drop_key {
+                    keys.push(ok[i].clone())
+                    values.push(ov[i].clone())
+                }
+            }
+        }
+        _ => {}
+    }
+    std.json.Value.Object { keys: keys.items, values: values.items }
+}
+
+priv fn obj_has_key(obj: std.json.Value, key: str) -> bool {
+    obj.get_view(key) is .Some(_)
+}
+
+priv fn edit_exercise_impl(
+    db: gymclaw.db.sqlite.Connection,
+    template_id: str,
+    exercise: str,
+    mode: str,
+    changes: std.json.Value,
+    position: Option<u64>,
+) -> std.json.Value needs { std.sys.Env, std.sys.Clock, std.sys.Fs, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+    let cur_tpl = gymclaw.domain.templates.get_template(db, template_id)?
+    let def_val = cur_tpl.to_json()
+    let tpl_name = cur_tpl.name.clone()
+    let key = gymclaw.tools.to_lower_ascii(exercise.trim())
+    let cat = gymclaw.domain.illustrations.Catalog.load()?
+
+    let ex_list: Vec<std.json.Value> = []
+    if def_val.get_view("exercises") is .Some(.List { items }) {
+        for i in 0..items.len() {
+            ex_list.push(items[i].clone())
+        }
+    }
+    let alt_list: Vec<std.json.Value> = []
+    if def_val.get_view("alternatives") is .Some(.List { items }) {
+        for i in 0..items.len() {
+            alt_list.push(items[i].clone())
+        }
+    }
+
+    let in_exercises = mode == "add" || (find_in_json_rows(ex_list.view_of(), key)? is .Some(_))
+    let names: Vec<str> = []
+    for i in 0..ex_list.len() {
+        if gymclaw.json_util.get_str(ex_list[i], "name") is .Some(n) {
+            names.push(move n)
+        }
+    }
+    let (target_rows, other_rows) = if in_exercises {
+        (move ex_list, move alt_list)
+    } else {
+        (move alt_list, move ex_list)
+    }
+    let touched_id: Option<(str, Option<str>)> = .None
+
+    if mode == "add" {
+        let Some(item) = cat.lookup(exercise) else {
+            let unk = cat.unknown(exercise)
+            fail gymclaw.error.domain(
+                "EXERCISE_UNKNOWN",
+                "${unk.message()}; every exercise needs a catalog guide_id picture—pick the closest catalog exercise (or catalog_search by muscle) and pass fields.id and fields.name for a custom name",
+            )
+        }
+        let spec_pairs: Vec<(str, std.json.Value)> = [
+            ("id", gymclaw.json_util.str_val(item.slug.clone())),
+            ("name", gymclaw.json_util.str_val(item.name.clone())),
+            ("role", gymclaw.json_util.str_val("accessory")),
+            ("guide_id", gymclaw.json_util.str_val(item.slug.clone())),
+            ("target_weight", gymclaw.json_util.f64_val(0.0)),
+        ]
+        if cat.timed(.Some(item.slug.clone())) {
+            spec_pairs.push(("measure", gymclaw.json_util.str_val("time")))
+            spec_pairs.push(("working_sets", gymclaw.json_util.i64_val(1)))
+        }
+        if gymclaw.domain.templates.default_load(item.slug) == gymclaw.domain.templates.LoadKind.Assisted {
+            spec_pairs.push(("load", gymclaw.json_util.str_val("assisted")))
+        }
+        let spec = gymclaw.json_util.merge_objects(gymclaw.json_util.obj_val(move spec_pairs), changes)
+        let new_id = gymclaw.tools.to_lower_ascii((gymclaw.json_util.get_str(spec, "id") ?? "").trim())
+        let new_name = gymclaw.tools.to_lower_ascii((gymclaw.json_util.get_str(spec, "name") ?? "").trim())
+        for i in 0..target_rows.len() {
+            let eid = gymclaw.tools.to_lower_ascii((gymclaw.json_util.get_str(target_rows[i], "id") ?? "").trim())
+            let ename = gymclaw.tools.to_lower_ascii((gymclaw.json_util.get_str(target_rows[i], "name") ?? "").trim())
+            if eid == new_id || ename == new_name {
+                let existing = gymclaw.json_util.get_str(target_rows[i], "name") ?? ""
+                fail gymclaw.error.domain(
+                    "EXERCISE_EXISTS",
+                    "$existing is already in $tpl_name; edit it, or add a variant with its own id and name in fields",
+                )
+            }
+        }
+        let raw_guide = gymclaw.json_util.get_str(spec, "guide_id")
+        let spec_id = gymclaw.json_util.get_str(spec, "id") ?? ""
+        touched_id = .Some((move spec_id, raw_guide))
+        let at = match position {
+            .Some(p) => if p < target_rows.len() { p } else { target_rows.len() }
+            .None => target_rows.len()
+        }
+        let next_rows: Vec<std.json.Value> = Vec.with_capacity(target_rows.len() + 1)
+        for i in 0..at {
+            next_rows.push(target_rows[i].clone())
+        }
+        next_rows.push(move spec)
+        for i in at..target_rows.len() {
+            next_rows.push(target_rows[i].clone())
+        }
+        target_rows = next_rows
+    } else if mode == "remove" {
+        let Some(idx) = find_in_json_rows(target_rows.view_of(), key)? else {
+            let joined = std.text.join(names, ", ")
+            fail gymclaw.error.domain("EXERCISE_NOT_FOUND", "'$exercise' isn't in $tpl_name ($joined)")
+        }
+        let removed_id = gymclaw.json_util.get_str(target_rows[idx], "id") ?? ""
+        let next_rows: Vec<std.json.Value> = Vec.with_capacity(target_rows.len() - 1)
+        for i in 0..target_rows.len() {
+            if i == idx {
+                continue
+            }
+            let row = target_rows[i].clone()
+            if row.get_view("requires_completed") is .Some(.List { items: reqs }) {
+                let kept: Vec<std.json.Value> = []
+                for r in 0..reqs.len() {
+                    if reqs[r].as_str() != .Some(removed_id.clone()) {
+                        kept.push(reqs[r].clone())
+                    }
+                }
+                row = gymclaw.json_util.merge_objects(row, gymclaw.json_util.obj_val([("requires_completed", gymclaw.json_util.list_val(move kept))]))
+            }
+            next_rows.push(move row)
+        }
+        target_rows = next_rows
+    } else {
+        // change
+        let Some(idx) = find_in_json_rows(target_rows.view_of(), key)? else {
+            let joined = std.text.join(names, ", ")
+            fail gymclaw.error.domain("EXERCISE_NOT_FOUND", "'$exercise' isn't in $tpl_name ($joined)")
+        }
+        let row = gymclaw.json_util.merge_objects(target_rows[idx], changes)
+        if gymclaw.json_util.get_str(changes, "measure") is .Some(m) {
+            if m != "time" && !obj_has_key(changes, "minutes") {
+                row = obj_remove_key(row, "minutes")
+            }
+            if m != "distance" && !obj_has_key(changes, "meters") {
+                row = obj_remove_key(row, "meters")
+            }
+        }
+        let id = gymclaw.json_util.get_str(row, "id") ?? ""
+        let raw_guide = gymclaw.json_util.get_str(row, "guide_id")
+        touched_id = .Some((id.clone(), raw_guide))
+        target_rows[idx] = move row
+        if position is .Some(pos) {
+            let moved = target_rows[idx].clone()
+            let without: Vec<std.json.Value> = Vec.with_capacity(target_rows.len() - 1)
+            for i in 0..target_rows.len() {
+                if i != idx {
+                    without.push(target_rows[i].clone())
+                }
+            }
+            let at = if pos < without.len() { pos } else { without.len() }
+            let reordered: Vec<std.json.Value> = Vec.with_capacity(target_rows.len())
+            for i in 0..at {
+                reordered.push(without[i].clone())
+            }
+            reordered.push(move moved)
+            for i in at..without.len() {
+                reordered.push(without[i].clone())
+            }
+            target_rows = reordered
+        }
+        if gymclaw.json_util.get_f64(changes, "target_weight") is .Some(weight) {
+            let _ = db.execute(
+                "UPDATE exercise_progression SET next_weight = ?1 WHERE exercise_id = ?2",
+                [gymclaw.db.sqlite.val_real(weight), gymclaw.db.sqlite.val_text(id)],
+            )?
+        }
+    }
+
+    let final_def = if in_exercises {
+        gymclaw.json_util.merge_objects(def_val, gymclaw.json_util.obj_val([
+            ("exercises", gymclaw.json_util.list_val(move target_rows)),
+            ("alternatives", gymclaw.json_util.list_val(move other_rows)),
+        ]))
+    } else {
+        gymclaw.json_util.merge_objects(def_val, gymclaw.json_util.obj_val([
+            ("exercises", gymclaw.json_util.list_val(move other_rows)),
+            ("alternatives", gymclaw.json_util.list_val(move target_rows)),
+        ]))
+    }
+
+    let parsed = try {
+        gymclaw.domain.templates.TemplateDef.from_json(final_def)?
+    } catch {
+        e => fail gymclaw.error.domain("INVALID_TEMPLATE", e.message())
+    }
+    let template = resolve_pictures(cat, parsed)
+    if touched_id is .Some((tid, raw_guide)) {
+        let found_spec: Option<gymclaw.domain.templates.ExerciseSpec> = .None
+        for i in 0..template.exercises.len() {
+            if template.exercises[i].id == tid {
+                found_spec = .Some(template.exercises[i].clone())
+                break
+            }
+        }
+        if found_spec is .None {
+            for i in 0..template.alternatives.len() {
+                if template.alternatives[i].id == tid {
+                    found_spec = .Some(template.alternatives[i].clone())
+                    break
+                }
+            }
+        }
+        if found_spec is .Some(spec) {
+            let has_pic = match spec.guide_id {
+                .Some(g) => cat.contains(g)
+                .None => false
+            }
+            if !has_pic {
+                let bad = match raw_guide {
+                    .Some(g) if !cat.contains(g) => " (guide_id '$g' not in catalog)"
+                    _ => ""
+                }
+                fail gymclaw.error.domain(
+                    "EXERCISE_PICTURE_REQUIRED",
+                    "Every exercise needs a catalog guide_id picture: ${spec.name}$bad. Use catalog_search (by English movement name, or by muscle with empty query) and set guide_id to the closest catalog slug.",
+                )
+            }
+        }
+    }
+    template.validate()?
+    gymclaw.domain.templates.upsert_template(db, template)?
+}
+
+pub fn run_template_edit_exercise(
+    cx: gymclaw.tools.Ctx,
+    args: std.json.Value,
+) -> std.json.Value needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+    let template_id = gymclaw.tools.req_str_field("template_edit_exercise", args, "template_id")?
+    let exercise = gymclaw.tools.req_str_field("template_edit_exercise", args, "exercise")?
+    let changes = match args.get_view("changes") {
+        .Some(v) => v.to_owned()
+        .None => gymclaw.json_util.empty_obj()
+    }
+    let pos: Option<u64> = match gymclaw.tools.opt_i64_field("template_edit_exercise", args, "position")? {
+        .Some(n) if n >= 0 => .Some(n.to_u64())
+        _ => .None
+    }
+    let before = gymclaw.domain.templates.get_template(cx.db, template_id)?
+    let definition = edit_exercise_impl(cx.db, template_id, exercise, "change", changes, pos)?
+    let res = edited(cx, definition)?
+    warn_orphans(cx, .Some(before), template_id, res)?
+}
+
+pub fn run_template_add_exercise(
+    cx: gymclaw.tools.Ctx,
+    args: std.json.Value,
+) -> std.json.Value needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+    let template_id = gymclaw.tools.req_str_field("template_add_exercise", args, "template_id")?
+    let exercise = gymclaw.tools.req_str_field("template_add_exercise", args, "exercise")?
+    let fields = match args.get_view("fields") {
+        .Some(v) => v.to_owned()
+        .None => gymclaw.json_util.empty_obj()
+    }
+    let pos: Option<u64> = match gymclaw.tools.opt_i64_field("template_add_exercise", args, "position")? {
+        .Some(n) if n >= 0 => .Some(n.to_u64())
+        _ => .None
+    }
+    let definition = edit_exercise_impl(cx.db, template_id, exercise, "add", fields, pos)?
+    edited(cx, definition)?
+}
+
+pub fn run_template_remove_exercise(
+    cx: gymclaw.tools.Ctx,
+    args: std.json.Value,
+) -> std.json.Value needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+    let template_id = gymclaw.tools.req_str_field("template_remove_exercise", args, "template_id")?
+    let exercise = gymclaw.tools.req_str_field("template_remove_exercise", args, "exercise")?
+    let definition = edit_exercise_impl(cx.db, template_id, exercise, "remove", gymclaw.json_util.empty_obj(), .None)?
+    edited(cx, definition)?
+}
+
+pub fn run_template(
+    cx: gymclaw.tools.Ctx,
+    args: std.json.Value,
+) -> std.json.Value needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+    let action = gymclaw.tools.req_str_field("template", args, "action")?
+    match action {
+        "get" => run_template_get(cx, args)?
+        "import" => run_template_import(cx, args)?
+        "edit_exercise" => run_template_edit_exercise(cx, args)?
+        "add_exercise" => run_template_add_exercise(cx, args)?
+        "remove_exercise" => run_template_remove_exercise(cx, args)?
+        _ => fail gymclaw.error.domain("INVALID_ARGUMENTS", "template: unknown action '$action'")
+    }
+}
+
+pub fn run_catalog_search(
+    args: std.json.Value,
+) -> std.json.Value needs { std.sys.Env, std.sys.Fs } fails { gymclaw.error.Error } {
+    gymclaw.tools.deny_unknown_fields("catalog_search", args, ["query", "muscle", "equipment", "limit"])?
+    let query = gymclaw.tools.opt_str_field("catalog_search", args, "query")? ?? ""
+    let muscle = gymclaw.tools.opt_str_field("catalog_search", args, "muscle")?
+    let equipment = gymclaw.tools.opt_str_field("catalog_search", args, "equipment")?
+    let limit: u64 = match gymclaw.tools.opt_i64_field("catalog_search", args, "limit")? {
+        .Some(n) if n > 0 => n.to_u64()
+        _ => 8
+    }
+    let cat = gymclaw.domain.illustrations.Catalog.load()?
+    let results = cat.search(query, muscle, equipment, limit)
+    let out: Vec<std.json.Value> = Vec.with_capacity(results.len())
+    for i in 0..results.len() {
+        let r = results[i]
+        out.push(gymclaw.json_util.obj_val([
+            ("guide_id", gymclaw.json_util.str_val(r.guide_id.clone())),
+            ("name", gymclaw.json_util.str_val(r.name.clone())),
+            ("equipment", gymclaw.json_util.str_val(r.equipment.clone())),
+            ("primary_muscle", gymclaw.json_util.str_val(r.primary_muscle.clone())),
+        ]))
+    }
+    gymclaw.json_util.list_val(move out)
+}
+
+pub fn run_onboarding_status(
+    cx: gymclaw.tools.Ctx,
+    args: std.json.Value,
+) -> std.json.Value needs { std.sys.Env, std.sys.Clock, std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+    gymclaw.tools.deny_unknown_fields("onboarding_status", args, [])?
+    gymclaw.domain.onboarding.status(cx.db)?
+}
+
+pub fn run_onboarding_answer(
+    cx: gymclaw.tools.Ctx,
+    args: std.json.Value,
+) -> std.json.Value needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+    gymclaw.tools.deny_unknown_fields("onboarding_answer", args, ["answers", "profile"])?
+    let Some(answers) = args.get_view("answers") else {
+        fail gymclaw.error.domain("INVALID_ARGUMENTS", "onboarding_answer: missing field 'answers'")
+    }
+    let profile_opt: Option<std.json.Value> = match args.get_view("profile") {
+        .None => .None
+        .Some(.Null) => .None
+        .Some(v) => .Some(v.to_owned())
+    }
+    gymclaw.domain.onboarding.update(
+        cx.db,
+        gymclaw.domain.onboarding.Update.Answer { answers: answers.to_owned(), profile: profile_opt },
+        cx.now,
+        cx.request_id,
+    )?
+}
+
+pub fn run_plan_set(
+    cx: gymclaw.tools.Ctx,
+    args: std.json.Value,
+) -> std.json.Value needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+    gymclaw.tools.deny_unknown_fields("plan_set", args, ["templates", "plan", "weekly_target_sessions", "rest_days"])?
+    let Some(tpls_val) = args.get_view("templates") else {
+        fail gymclaw.error.domain("INVALID_ARGUMENTS", "plan_set: missing field 'templates'")
+    }
+    let templates: Vec<str> = []
+    match tpls_val {
+        .List { items } => {
+            for i in 0..items.len() {
+                match items[i].as_str() {
+                    .Some(s) => templates.push(move s)
+                    .None => fail gymclaw.error.domain("INVALID_ARGUMENTS", "plan_set: templates must be strings")
+                }
+            }
+        }
+        _ => fail gymclaw.error.domain("INVALID_ARGUMENTS", "plan_set: 'templates' must be an array")
+    }
+    let plan = gymclaw.tools.opt_str_field("plan_set", args, "plan")?
+    let weekly_target_sessions = gymclaw.tools.opt_i64_field("plan_set", args, "weekly_target_sessions")?
+    let rest_days = gymclaw.tools.opt_i64_field("plan_set", args, "rest_days")?
+
+    let res = gymclaw.domain.onboarding.update(
+        cx.db,
+        gymclaw.domain.onboarding.Update.ConfirmPlan { templates: move templates, plan },
+        cx.now,
+        cx.request_id,
+    )?
+    let updated_profile: Option<std.json.Value> = if weekly_target_sessions is .Some(_) || rest_days is .Some(_) {
+        let profile = gymclaw.domain.profile.get_profile(cx.db)?
+        let pairs: Vec<(str, std.json.Value)> = []
+        if weekly_target_sessions is .Some(target) {
+            pairs.push(("weekly_target_sessions", gymclaw.json_util.i64_val(target)))
+            if target > profile.weekly_max_sessions {
+                pairs.push(("weekly_max_sessions", gymclaw.json_util.i64_val(target)))
+            }
+            if target < profile.weekly_min_sessions {
+                pairs.push(("weekly_min_sessions", gymclaw.json_util.i64_val(target)))
+            }
+            if rest_days is .None && target > 4 && profile.minimum_full_rest_days_between_sessions > 0 {
+                pairs.push(("minimum_full_rest_days_between_sessions", gymclaw.json_util.i64_val(0)))
+            }
+        }
+        if rest_days is .Some(rest) {
+            pairs.push(("minimum_full_rest_days_between_sessions", gymclaw.json_util.i64_val(rest)))
+        }
+        let updated = gymclaw.domain.profile.update_profile(cx.db, gymclaw.json_util.obj_val(move pairs))?
+        .Some(updated.to_json())
+    } else {
+        .None
+    }
+
+    let step_is_ready = match res.get_view("data") {
+        .Some(d) => gymclaw.json_util.get_str(d, "step") == .Some("READY")
+        .None => false
+    }
+    if step_is_ready {
+        let data = match res.get_view("data") {
+            .Some(d) => d.to_owned()
+            .None => gymclaw.json_util.empty_obj()
+        }
+        let prof_val = match updated_profile {
+            .Some(p) => p
+            .None => match data.get_view("profile") {
+                .Some(v) => v.to_owned()
+                .None => gymclaw.json_util.null_val()
+            }
+        }
+        let plan_val = match data.get_view("plan") {
+            .Some(v) => v.to_owned()
+            .None => gymclaw.json_util.null_val()
+        }
+        let split_val = match data.get_view("split") {
+            .Some(v) => v.to_owned()
+            .None => gymclaw.json_util.null_val()
+        }
+        return gymclaw.json_util.obj_val([
+            ("ok", gymclaw.json_util.bool_val(true)),
+            ("plan", move plan_val),
+            ("split", move split_val),
+            ("profile", move prof_val),
+        ])
+    }
+    if updated_profile is .Some(p) {
+        if res.get_view("data") is .Some(d) {
+            let new_data = gymclaw.json_util.merge_objects(d, gymclaw.json_util.obj_val([("profile", move p)]))
+            return gymclaw.json_util.merge_objects(res, gymclaw.json_util.obj_val([("data", move new_data)]))
+        }
+    }
+    res
+}
+
+pub fn run_onboarding_finish(
+    cx: gymclaw.tools.Ctx,
+    args: std.json.Value,
+) -> std.json.Value needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+    gymclaw.tools.deny_unknown_fields("onboarding_finish", args, ["fingerprint"])?
+    let fingerprint = gymclaw.tools.req_str_field("onboarding_finish", args, "fingerprint")?
+    if cx.background() {
+        fail gymclaw.error.domain("ONBOARDING_OWNER_REQUIRED", "Finishing setup requires the owner's confirmation")
+    }
+    gymclaw.domain.onboarding.update(
+        cx.db,
+        gymclaw.domain.onboarding.Update.Finish { fingerprint: .Some(move fingerprint), recipient: cx.recipient.clone() },
+        cx.now,
+        cx.request_id,
+    )?
+}
+
+pub fn run_body_log(
+    cx: gymclaw.tools.Ctx,
+    args: std.json.Value,
+) -> std.json.Value needs { std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+    let Some(entries_val) = args.get_view("entries") else {
+        fail gymclaw.error.domain("INVALID_ARGUMENTS", "body_log: missing field 'entries'")
+    }
+    let entries: Vec<gymclaw.domain.body.WeighIn> = []
+    match entries_val {
+        .List { items } => {
+            for i in 0..items.len() {
+                let item = items[i]
+                let Some(kg) = gymclaw.json_util.get_f64(item, "kg") else {
+                    fail gymclaw.error.domain("INVALID_ARGUMENTS", "body_log: entry missing numeric 'kg'")
+                }
+                let at = gymclaw.tools.opt_str_field("body_log.entries", item, "at")?
+                let photo_raw = gymclaw.tools.opt_str_field("body_log.entries", item, "photo")?
+                let photo: Option<str> = match photo_raw {
+                    .Some(p) => .Some(cx.confined_path("media", p, "MEDIA_FILE", "photo")?)
+                    .None => .None
+                }
+                entries.push(gymclaw.domain.body.WeighIn { kg, at, photo })
+            }
+        }
+        _ => fail gymclaw.error.domain("INVALID_ARGUMENTS", "body_log: 'entries' must be an array")
+    }
+    gymclaw.domain.body.log(cx.db, entries.view_of(), cx.now, cx.request_id)?
+}
+
+pub fn run_body_delete(
+    cx: gymclaw.tools.Ctx,
+    args: std.json.Value,
+) -> std.json.Value needs { std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+    let entry_id = gymclaw.tools.req_str_field("body_delete", args, "entry_id")?
+    gymclaw.domain.body.delete(cx.db, entry_id, cx.now, cx.request_id)?
+}
+
+pub fn run_body(
+    cx: gymclaw.tools.Ctx,
+    args: std.json.Value,
+) -> std.json.Value needs { std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+    let action = gymclaw.tools.req_str_field("body", args, "action")?
+    match action {
+        "log" => run_body_log(cx, args)?
+        "delete" => run_body_delete(cx, args)?
+        _ => fail gymclaw.error.domain("INVALID_ARGUMENTS", "body: unknown action '$action' (expected log or delete)")
+    }
+}
+
+pub fn schema_workout() -> std.json.Value {
+    gymclaw.json_util.obj_val([
+        ("type", gymclaw.json_util.str_val("object")),
+        ("required", gymclaw.json_util.list_val([gymclaw.json_util.str_val("action")])),
+        ("properties", gymclaw.json_util.obj_val([
+            ("action", gymclaw.json_util.obj_val([
+                ("type", gymclaw.json_util.str_val("string")),
+                ("enum", gymclaw.json_util.list_val([
+                    gymclaw.json_util.str_val("status"),
+                    gymclaw.json_util.str_val("preview"),
+                    gymclaw.json_util.str_val("start"),
+                    gymclaw.json_util.str_val("log"),
+                    gymclaw.json_util.str_val("card"),
+                    gymclaw.json_util.str_val("swap"),
+                    gymclaw.json_util.str_val("switch"),
+                    gymclaw.json_util.str_val("relabel"),
+                    gymclaw.json_util.str_val("rest"),
+                    gymclaw.json_util.str_val("later"),
+                    gymclaw.json_util.str_val("next"),
+                    gymclaw.json_util.str_val("end"),
+                    gymclaw.json_util.str_val("discard"),
+                ])),
+                ("description", gymclaw.json_util.str_val("status | preview (next/given session image) | start (today's or template_id/planned_session_id) | log (text like \"10x40\"/\"25 min\", optional which/workout_id/warmup) | card | swap (3 alternatives) | switch (exercise) | relabel (exercise, optional which/workout_id) | rest (seconds, optional remember) | later | next | end | discard (empty workout).")),
+            ])),
+            ("template_id", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("string"))])),
+            ("text", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("string")), ("description", gymclaw.json_util.str_val("log: set text, e.g. \"10x40\", \"13 reps\", \"25 min\", \"2 km\"."))])),
+            ("planned_session_id", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("string")), ("description", gymclaw.json_util.str_val("start/preview: planned_session.id."))])),
+            ("exercise", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("string")), ("description", gymclaw.json_util.str_val("switch/relabel: guide_id or exact exercise name."))])),
+            ("which", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("string")), ("description", gymclaw.json_util.str_val("log/relabel: target exercise (default current/latest)."))])),
+            ("warmup", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("boolean"))])),
+            ("workout_id", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("string")), ("description", gymclaw.json_util.str_val("relabel/log/discard: past workout_session.id (default running/latest)."))])),
+            ("seconds", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("integer"))])),
+            ("remember", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("boolean"))])),
+        ])),
+    ])
+}
+
+pub fn schema_workout_log_past() -> std.json.Value {
+    let past_set = gymclaw.json_util.obj_val([
+        ("type", gymclaw.json_util.str_val("object")),
+        ("required", gymclaw.json_util.list_val([gymclaw.json_util.str_val("exercise")])),
+        ("properties", gymclaw.json_util.obj_val([
+            ("exercise", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("string"))])),
+            ("reps", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("integer"))])),
+            ("weight", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("number"))])),
+            ("minutes", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("number"))])),
+            ("meters", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("number"))])),
+        ])),
+    ])
+    gymclaw.json_util.obj_val([
+        ("type", gymclaw.json_util.str_val("object")),
+        ("required", gymclaw.json_util.list_val([gymclaw.json_util.str_val("at"), gymclaw.json_util.str_val("sets")])),
+        ("properties", gymclaw.json_util.obj_val([
+            ("at", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("string")), ("description", gymclaw.json_util.str_val("When the workout started (owner-local unless it has an offset), e.g. \"2026-10-12T18:30\"."))])),
+            ("sets", gymclaw.json_util.obj_val([
+                ("type", gymclaw.json_util.str_val("array")),
+                ("description", gymclaw.json_util.str_val("Sets in the order done, e.g. [{\"exercise\":\"bench-press\",\"reps\":8,\"weight\":80}].")),
+                ("items", move past_set),
+            ])),
+            ("template_id", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("string")), ("description", gymclaw.json_util.str_val("Template to log against; default: that day's planned session."))])),
+        ])),
+    ])
+}
+
+pub fn schema_set_edit() -> std.json.Value {
+    gymclaw.json_util.obj_val([
+        ("type", gymclaw.json_util.str_val("object")),
+        ("properties", gymclaw.json_util.obj_val([
+            ("set_id", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("string")), ("description", gymclaw.json_util.str_val("set_log.id (optional if `which` + `set` are given)."))])),
+            ("which", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("string")), ("description", gymclaw.json_util.str_val("Exercise name or guide_id, when naming the set by number instead of `set_id`."))])),
+            ("set", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("integer")), ("description", gymclaw.json_util.str_val("1-based working set number for `which` (e.g. 1 for set 1)."))])),
+            ("workout_id", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("string")), ("description", gymclaw.json_util.str_val("Past workout (workout_session.id); default the running or latest one."))])),
+            ("weight", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("number"))])),
+            ("reps", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("integer"))])),
+            ("minutes", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("number"))])),
+            ("meters", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("number"))])),
+            ("warmup", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("boolean")), ("description", gymclaw.json_util.str_val("true: it was a warm-up; false: a working set."))])),
+            ("exercise", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("string")), ("description", gymclaw.json_util.str_val("The exercise of the same workout it was really for (guide_id or name)."))])),
+            ("delete", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("boolean")), ("description", gymclaw.json_util.str_val("The set never happened (double log, typo); pass alone."))])),
+        ])),
+    ])
+}
+
+pub fn schema_template() -> std.json.Value {
+    gymclaw.json_util.obj_val([
+        ("type", gymclaw.json_util.str_val("object")),
+        ("required", gymclaw.json_util.list_val([gymclaw.json_util.str_val("action")])),
+        ("properties", gymclaw.json_util.obj_val([
+            ("action", gymclaw.json_util.obj_val([
+                ("type", gymclaw.json_util.str_val("string")),
+                ("enum", gymclaw.json_util.list_val([
+                    gymclaw.json_util.str_val("get"),
+                    gymclaw.json_util.str_val("import"),
+                    gymclaw.json_util.str_val("edit_exercise"),
+                    gymclaw.json_util.str_val("add_exercise"),
+                    gymclaw.json_util.str_val("remove_exercise"),
+                ])),
+            ])),
+            ("template_id", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("string"))])),
+            ("template", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("object")), ("description", gymclaw.json_util.str_val("Whole template JSON: `{id, name, exercises: [...], alternatives?: [...]}`. Every exercise needs a catalog `guide_id`."))])),
+            ("exercise", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("string")), ("description", gymclaw.json_util.str_val("The exercise: ID, guide_id or name."))])),
+            ("changes", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("object"))])),
+            ("fields", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("object"))])),
+            ("position", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("integer")), ("description", gymclaw.json_util.str_val("0-based place in the order."))])),
+        ])),
+    ])
+}
+
+pub fn schema_template_edit_exercise() -> std.json.Value {
+    gymclaw.json_util.obj_val([
+        ("type", gymclaw.json_util.str_val("object")),
+        ("required", gymclaw.json_util.list_val([gymclaw.json_util.str_val("template_id"), gymclaw.json_util.str_val("exercise")])),
+        ("properties", gymclaw.json_util.obj_val([
+            ("template_id", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("string"))])),
+            ("exercise", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("string")), ("description", gymclaw.json_util.str_val("The exercise: ID, guide_id or name."))])),
+            ("changes", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("object"))])),
+            ("position", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("integer")), ("description", gymclaw.json_util.str_val("0-based new place in the order."))])),
+        ])),
+    ])
+}
+
+pub fn schema_catalog_search() -> std.json.Value {
+    gymclaw.json_util.obj_val([
+        ("type", gymclaw.json_util.str_val("object")),
+        ("properties", gymclaw.json_util.obj_val([
+            ("query", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("string")), ("description", gymclaw.json_util.str_val("English exercise-name words, e.g. \"incline db press\". Leave empty to browse by muscle and equipment."))])),
+            ("muscle", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("string")), ("description", gymclaw.json_util.str_val("Exact primary muscle, e.g. \"Chest\"."))])),
+            ("equipment", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("string")), ("description", gymclaw.json_util.str_val("Exact equipment, e.g. \"Cable\"."))])),
+            ("limit", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("integer")), ("description", gymclaw.json_util.str_val("Default 8."))])),
+        ])),
+    ])
+}
+
+pub fn schema_empty() -> std.json.Value {
+    gymclaw.json_util.obj_val([
+        ("type", gymclaw.json_util.str_val("object")),
+        ("properties", gymclaw.json_util.empty_obj()),
+    ])
+}
+
+pub fn schema_onboarding_answer() -> std.json.Value {
+    gymclaw.json_util.obj_val([
+        ("type", gymclaw.json_util.str_val("object")),
+        ("required", gymclaw.json_util.list_val([gymclaw.json_util.str_val("answers")])),
+        ("properties", gymclaw.json_util.obj_val([
+            ("answers", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("object")), ("description", gymclaw.json_util.str_val("Question key → the owner's words, e.g. {\"goal\": \"Lose fat and build muscle\"}. Keys: goal, routine, locale."))])),
+            ("profile", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("object")), ("description", gymclaw.json_util.str_val("Profile fields backing those answers."))])),
+        ])),
+    ])
+}
+
+pub fn schema_plan_set() -> std.json.Value {
+    gymclaw.json_util.obj_val([
+        ("type", gymclaw.json_util.str_val("object")),
+        ("required", gymclaw.json_util.list_val([gymclaw.json_util.str_val("templates")])),
+        ("properties", gymclaw.json_util.obj_val([
+            ("templates", gymclaw.json_util.obj_val([
+                ("type", gymclaw.json_util.str_val("array")),
+                ("items", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("string"))])),
+                ("description", gymclaw.json_util.str_val("Every template in the plan, e.g. [\"push\", \"pull\", \"legs\", \"cardio\"].")),
+            ])),
+            ("plan", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("string")), ("description", gymclaw.json_util.str_val("The plan in the owner's words. Omit to keep the saved text."))])),
+            ("weekly_target_sessions", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("integer")), ("description", gymclaw.json_util.str_val("Target sessions per week (syncs user_profile atomically)."))])),
+            ("rest_days", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("integer")), ("description", gymclaw.json_util.str_val("Minimum full rest days between sessions."))])),
+        ])),
+    ])
+}
+
+pub fn schema_onboarding_finish() -> std.json.Value {
+    gymclaw.json_util.obj_val([
+        ("type", gymclaw.json_util.str_val("object")),
+        ("required", gymclaw.json_util.list_val([gymclaw.json_util.str_val("fingerprint")])),
+        ("properties", gymclaw.json_util.obj_val([
+            ("fingerprint", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("string")), ("description", gymclaw.json_util.str_val("review_fingerprint from onboarding_status."))])),
+        ])),
+    ])
+}
+
+priv fn weigh_in_item_schema() -> std.json.Value {
+    gymclaw.json_util.obj_val([
+        ("type", gymclaw.json_util.str_val("object")),
+        ("required", gymclaw.json_util.list_val([gymclaw.json_util.str_val("kg")])),
+        ("properties", gymclaw.json_util.obj_val([
+            ("kg", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("number"))])),
+            ("at", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("string"))])),
+            ("photo", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("string"))])),
+        ])),
+    ])
+}
+
+pub fn schema_body() -> std.json.Value {
+    gymclaw.json_util.obj_val([
+        ("type", gymclaw.json_util.str_val("object")),
+        ("required", gymclaw.json_util.list_val([gymclaw.json_util.str_val("action")])),
+        ("properties", gymclaw.json_util.obj_val([
+            ("action", gymclaw.json_util.obj_val([
+                ("type", gymclaw.json_util.str_val("string")),
+                ("enum", gymclaw.json_util.list_val([gymclaw.json_util.str_val("log"), gymclaw.json_util.str_val("delete")])),
+            ])),
+            ("entries", gymclaw.json_util.obj_val([
+                ("type", gymclaw.json_util.str_val("array")),
+                ("description", gymclaw.json_util.str_val("One weigh-in, or a whole backfill batch.")),
+                ("items", weigh_in_item_schema()),
+            ])),
+            ("entry_id", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("string"))])),
+        ])),
+    ])
+}
+
+pub fn schema_body_log() -> std.json.Value {
+    gymclaw.json_util.obj_val([
+        ("type", gymclaw.json_util.str_val("object")),
+        ("required", gymclaw.json_util.list_val([gymclaw.json_util.str_val("entries")])),
+        ("properties", gymclaw.json_util.obj_val([
+            ("entries", gymclaw.json_util.obj_val([
+                ("type", gymclaw.json_util.str_val("array")),
+                ("description", gymclaw.json_util.str_val("One weigh-in, or a whole backfill batch.")),
+                ("items", weigh_in_item_schema()),
+            ])),
+        ])),
+    ])
+}
+
+pub fn tools() -> Vec<gymclaw.tools.ToolDef> {
+    [
+        gymclaw.tools.ToolDef {
+            name: "workout",
+            description: "Drive the live workout in Telegram. Sends exercise cards (image, target, quick buttons) to the owner directly, so after calling it don't repeat the card; reply only if the owner asked a question. The result's `card` is what the owner now sees.",
+            listed: gymclaw.tools.Listed.Always,
+            schema: schema_workout(),
+        },
+        gymclaw.tools.ToolDef {
+            name: "workout_log_past",
+            description: "Log a workout the owner did without the bot, afterwards. Counts for history, progression and the week's plan (a missed session that day counts after all). Off-plan exercises don't change the saved plan.",
+            listed: gymclaw.tools.Listed.Always,
+            schema: schema_workout_log_past(),
+        },
+        gymclaw.tools.ToolDef {
+            name: "set_edit",
+            description: "Fix or delete a logged set (weight, reps, minutes, meters, warmup, exercise) by `which` + 1-based working `set` number, or `set_id`. Renumbers sets, recomputes next weights, and updates the live/summary card.",
+            listed: gymclaw.tools.Listed.Always,
+            schema: schema_set_edit(),
+        },
+        gymclaw.tools.ToolDef {
+            name: "template",
+            description: "Read, import, or edit saved workout templates (get, import, edit_exercise, add_exercise, remove_exercise). History follows the exercise id.",
+            listed: gymclaw.tools.Listed.Always,
+            schema: schema_template(),
+        },
+        gymclaw.tools.ToolDef {
+            name: "body",
+            description: "Log weigh-ins (from scale photos or typed) or delete a misread weigh-in.",
+            listed: gymclaw.tools.Listed.Always,
+            schema: schema_body(),
+        },
+        gymclaw.tools.ToolDef {
+            name: "template_edit_exercise",
+            description: "Change one exercise or alternative of a saved plan: name, picture (guide_id), weight, sets, reps, time, distance, rest, superset group, or its place in the order. History and next weight follow the exercise id: to rename or fix the picture, keep the id.",
+            listed: gymclaw.tools.Listed.Never,
+            schema: schema_template_edit_exercise(),
+        },
+        gymclaw.tools.ToolDef {
+            name: "catalog_search",
+            description: "Find illustrated exercises (guide_id, name, equipment, muscle). When unsure which one the owner means, show the candidates with reply exercises.",
+            listed: gymclaw.tools.Listed.Always,
+            schema: schema_catalog_search(),
+        },
+        gymclaw.tools.ToolDef {
+            name: "onboarding_status",
+            description: "Setup progress: step (INTERVIEW, PLAN, REVIEW, READY), the next question, answers so far, and the review fingerprint.",
+            listed: gymclaw.tools.Listed.InSetup,
+            schema: schema_empty(),
+        },
+        gymclaw.tools.ToolDef {
+            name: "onboarding_answer",
+            description: "Save the owner's interview answers (only what they actually said; defaults never count).",
+            listed: gymclaw.tools.Listed.InSetup,
+            schema: schema_onboarding_answer(),
+        },
+        gymclaw.tools.ToolDef {
+            name: "plan_set",
+            description: "Set the owner's training plan and weekly target: in setup, and whenever the owner changes what they train, how often, or rest-day spacing. Syncs both the plan and profile targets atomically.",
+            listed: gymclaw.tools.Listed.Always,
+            schema: schema_plan_set(),
+        },
+        gymclaw.tools.ToolDef {
+            name: "onboarding_finish",
+            description: "Finish setup after the owner confirmed the summary. Turns on reminders and weekly planning.",
+            listed: gymclaw.tools.Listed.InSetup,
+            schema: schema_onboarding_finish(),
+        },
+        gymclaw.tools.ToolDef {
+            name: "body_log",
+            description: "Save weigh-ins (from a scale photo or typed). Old photos sent as files: pass the photo path and its capture date is used. The same time twice is skipped as a duplicate. Echo the number back so a misread scale gets caught.",
+            listed: gymclaw.tools.Listed.Never,
+            schema: schema_body_log(),
+        },
+    ]
+}
+
+pub fn call_tool(
+    mut cx: gymclaw.tools.Ctx,
+    name: str,
+    args: std.json.Value,
+) -> Option<std.json.Value> needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+    match name {
+        "workout" => .Some(run_workout(mut cx, args)?)
+        "workout_log_past" => .Some(run_workout_log_past(cx, args)?)
+        "set_edit" => .Some(run_set_edit(mut cx, args)?)
+        "template" => .Some(run_template(cx, args)?)
+        "template_get" => .Some(run_template_get(cx, args)?)
+        "template_import" => .Some(run_template_import(cx, args)?)
+        "template_edit_exercise" => .Some(run_template_edit_exercise(cx, args)?)
+        "template_add_exercise" => .Some(run_template_add_exercise(cx, args)?)
+        "template_remove_exercise" => .Some(run_template_remove_exercise(cx, args)?)
+        "catalog_search" => .Some(run_catalog_search(args)?)
+        "onboarding_status" => .Some(run_onboarding_status(cx, args)?)
+        "onboarding_answer" => .Some(run_onboarding_answer(cx, args)?)
+        "plan_set" => .Some(run_plan_set(cx, args)?)
+        "onboarding_finish" => .Some(run_onboarding_finish(cx, args)?)
+        "body" => .Some(run_body(cx, args)?)
+        "body_log" => .Some(run_body_log(cx, args)?)
+        "body_delete" => .Some(run_body_delete(cx, args)?)
+        _ => .None
+    }
+}
+
+test "body_log confines photo paths to data/media" {
+    provide { std.sys.Host, gymclaw.db.sqlite.Sqlite3, std.Unsafe } {
+        let tmp = std.r#test.TempDir.with_prefix("gymclaw-train-")?
+        defer { try { tmp.close()? } catch { _ => {} } }
+        let db_path = std.path.join(tmp.path(), "test.db")
+        let db = gymclaw.db.open(db_path)?
+        defer db.close()
+        gymclaw.db.migrate(db)?
+        let media_dir = std.path.join(tmp.path(), "media")
+        std.sys.Fs.make_dir_all(media_dir)?
+        let fixture = "src/providers/testdata/photo/offset.jpg"
+        let inside = std.path.join(media_dir, "scale.jpg")
+        let outside = std.path.join(tmp.path(), "outside.jpg")
+        let _ = std.sys.Fs.copy_file(fixture, inside)?
+        let _ = std.sys.Fs.copy_file(fixture, outside)?
+
+        let now = gymclaw.time.Ts.parse("2026-10-13T10:00:00Z", .None)?
+        let cx1 = gymclaw.tools.Ctx.test(db, now, "r1", tmp.path())
+        let bad_code = try {
+            let _ = run_body_log(cx1, gymclaw.json_util.obj_val([
+                ("entries", gymclaw.json_util.list_val([
+                    gymclaw.json_util.obj_val([("kg", gymclaw.json_util.f64_val(80.0)), ("photo", gymclaw.json_util.str_val(outside))]),
+                ])),
+            ]))?
+            ""
+        } catch {
+            e => e.code()
+        }
+        assert bad_code == "MEDIA_FILE"
+
+        let cx2 = gymclaw.tools.Ctx.test(db, now, "r2", tmp.path())
+        let ok = run_body_log(cx2, gymclaw.json_util.obj_val([
+            ("entries", gymclaw.json_util.list_val([
+                gymclaw.json_util.obj_val([("kg", gymclaw.json_util.f64_val(80.0)), ("photo", gymclaw.json_util.str_val(inside))]),
+            ])),
+        ]))?
+        match ok.get_view("data") {
+            .Some(d) => match d.get_view("logged") {
+                .Some(.List { items }) => assert items.len() == 1
+                _ => assert false
+            }
+            .None => assert false
+        }
+    }
+}
+
+priv fn make_template_import_args(name: str, guide_id: Option<str>) -> std.json.Value {
+    gymclaw.json_util.obj_val([
+        ("template", gymclaw.json_util.obj_val([
+            ("id", gymclaw.json_util.str_val("push")),
+            ("name", gymclaw.json_util.str_val("Push")),
+            ("exercises", gymclaw.json_util.list_val([
+                gymclaw.json_util.obj_val([
+                    ("id", gymclaw.json_util.str_val("brustpresse")),
+                    ("name", gymclaw.json_util.str_val(name)),
+                    ("role", gymclaw.json_util.str_val("press")),
+                    ("muscle", gymclaw.json_util.str_val("Chest")),
+                    ("guide_id", gymclaw.json_util.opt_str_val(guide_id)),
+                    ("target_weight", gymclaw.json_util.f64_val(50.0)),
+                ]),
+            ])),
+        ])),
+    ])
+}
+
+test "template_import requires a catalog picture for every exercise" {
+    provide { std.sys.Host, gymclaw.db.sqlite.Sqlite3, std.Unsafe } {
+        let db = gymclaw.db.test_db()?
+        defer db.close()
+        let now = gymclaw.time.Ts.parse("2026-10-13T10:00:00Z", .None)?
+
+        let cx1 = gymclaw.tools.Ctx.test(db, now, "r1", "/tmp")
+        let err_code = try {
+            let _ = run_template_import(cx1, make_template_import_args("Brustpresse", .None))?
+            ""
+        } catch {
+            e => e.code()
+        }
+        assert err_code == "EXERCISE_PICTURE_REQUIRED"
+
+        let cx2 = gymclaw.tools.Ctx.test(db, now, "r2", "/tmp")
+        let ok = run_template_import(cx2, make_template_import_args("Brustpresse", .Some("machine-chest-press")))?
+        match ok.get_view("exercises") {
+            .Some(.List { items }) => {
+                assert gymclaw.json_util.get_str(items[0], "name") == .Some("Brustpresse")
+                assert gymclaw.json_util.get_str(items[0], "guide_id") == .Some("machine-chest-press")
+            }
+            _ => assert false
+        }
+
+        let cx3 = gymclaw.tools.Ctx.test(db, now, "r3", "/tmp")
+        let auto = run_template_import(cx3, make_template_import_args("Leg Press", .None))?
+        match auto.get_view("exercises") {
+            .Some(.List { items }) => {
+                assert gymclaw.json_util.get_str(items[0], "guide_id") == .Some("leg-press")
+            }
+            _ => assert false
+        }
+    }
+}
+
+test "set_edit resolves by which and set number" {
+    provide { std.sys.Host, gymclaw.db.sqlite.Sqlite3, std.Unsafe } {
+        let db = gymclaw.db.test_db()?
+        defer db.close()
+        let now = gymclaw.time.Ts.parse("2026-11-23T13:00:00Z", .None)?
+        let tpl = gymclaw.domain.templates.TemplateDef.from_json(gymclaw.json_util.obj_val([
+            ("id", gymclaw.json_util.str_val("pull")),
+            ("name", gymclaw.json_util.str_val("Pull")),
+            ("exercises", gymclaw.json_util.list_val([
+                gymclaw.json_util.obj_val([
+                    ("id", gymclaw.json_util.str_val("dumbbell-curl")),
+                    ("name", gymclaw.json_util.str_val("Dumbbell curl")),
+                    ("role", gymclaw.json_util.str_val("biceps")),
+                    ("muscle", gymclaw.json_util.str_val("Biceps")),
+                    ("guide_id", gymclaw.json_util.str_val("dumbbell-curl")),
+                    ("working_sets", gymclaw.json_util.i64_val(2)),
+                    ("target_weight", gymclaw.json_util.f64_val(30.0)),
+                ]),
+            ])),
+        ]))?
+        let _ = gymclaw.domain.templates.upsert_template(db, tpl)?
+        let _ = gymclaw.domain.workout.start(db, .Some("pull"), .None, false, now, "start")?
+        let _ = gymclaw.domain.coach.log_text(db, "5x30", .None, gymclaw.db.models.WeightUnit.Kg, now.mins(1), "s1")?
+        let _ = gymclaw.domain.coach.log_text(db, "6x30", .None, gymclaw.db.models.WeightUnit.Kg, now.mins(3), "s2")?
+
+        let cx = gymclaw.tools.Ctx.test(db, now.mins(4), "fix1", ".")
+        let out = run_set_edit(mut cx, gymclaw.json_util.obj_val([
+            ("which", gymclaw.json_util.str_val("Dumbbell curl")),
+            ("set", gymclaw.json_util.i64_val(1)),
+            ("reps", gymclaw.json_util.i64_val(6)),
+        ]))?
+        match out.get_view("data") {
+            .Some(d) => {
+                match d.get_view("before") {
+                    .Some(b) => assert gymclaw.json_util.get_i64(b, "reps") == .Some(5)
+                    .None => assert false
+                }
+                match d.get_view("after") {
+                    .Some(a) => assert gymclaw.json_util.get_i64(a, "reps") == .Some(6)
+                    .None => assert false
+                }
+            }
+            .None => assert false
+        }
+
+        let cx2 = gymclaw.tools.Ctx.test(db, now.mins(5), "fix2", ".")
+        let bad_code = try {
+            let _ = run_set_edit(mut cx2, gymclaw.json_util.obj_val([
+                ("which", gymclaw.json_util.str_val("Dumbbell curl")),
+                ("set", gymclaw.json_util.i64_val(5)),
+                ("reps", gymclaw.json_util.i64_val(6)),
+            ]))?
+            ""
+        } catch {
+            e => e.code()
+        }
+        assert bad_code == "SET_NOT_FOUND"
+    }
+}

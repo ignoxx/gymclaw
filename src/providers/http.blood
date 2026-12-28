@@ -1,0 +1,586 @@
+/// The one seam between providers and the network.
+///
+/// Production uses Blood's `http.Client.Live` + `http.tls.Live`; tests provide `http.Client.Stub`
+/// or pass a closure directly. Transport errors strip URLs so secret ICS feed tokens or OAuth
+/// params never leak to logs.
+namespace gymclaw.providers.http
+
+/// Default upper bound on response body bytes read into memory (16 MiB).
+pub const DEFAULT_MAX_BYTES: u64 = 16 * 1024 * 1024
+pub const DEFAULT_TIMEOUT_SECS: u64 = 30
+pub const CONNECT_TIMEOUT_MS: u64 = 10_000
+
+@derive(Copy, Eq, Show)
+pub enum Method {
+    Get
+    Post
+    Patch
+    Delete
+}
+
+pub struct MultipartFile {
+    pub field: str
+    pub filename: str
+    pub content_type: str
+    pub data: Vec<u8>
+}
+
+pub enum Body {
+    None
+    Json { value: std.json.Value }
+    RawJson { data: str }
+    Form { fields: Vec<(str, str)> }
+    Multipart { fields: Vec<(str, str)>, files: Vec<MultipartFile> }
+    Bytes { data: Vec<u8>, content_type: str }
+}
+
+pub struct Request {
+    pub method: Method
+    pub url: str
+    pub query: Vec<(str, str)>
+    pub headers: Vec<(str, str)>
+    pub body: Body
+    pub timeout_secs: u64
+    pub follow_redirects: bool
+    /// Maximum response bytes to accept; larger bodies return `RESPONSE_TOO_LARGE` without buffering.
+    pub max_bytes: u64
+}
+
+pub fn Request.new(method: Method, url: str, timeout_secs: u64) -> Request {
+    Request {
+        method,
+        url: url.clone(),
+        query: [],
+        headers: [],
+        body: Body.None,
+        timeout_secs,
+        follow_redirects: true,
+        max_bytes: DEFAULT_MAX_BYTES,
+    }
+}
+
+pub fn Request.with_max_bytes(move r: Request, limit: u64) -> Request {
+    r.max_bytes = limit
+    r
+}
+
+pub fn Request.with_header(move r: Request, name: str, value: str) -> Request {
+    r.headers.push((name.clone(), value.clone()))
+    r
+}
+
+pub fn Request.with_query(move r: Request, name: str, value: str) -> Request {
+    r.query.push((name.clone(), value.clone()))
+    r
+}
+
+pub fn Request.with_follow_redirects(move r: Request, follow: bool) -> Request {
+    r.follow_redirects = follow
+    r
+}
+
+pub fn Request.header_value(r: Request, name: str) -> Option<str> {
+    let target = std.text.ascii_lower_str(name)
+    for i in 0..r.headers.len() {
+        let (k, v) = r.headers[i]
+        if std.text.ascii_lower_str(k) == target {
+            return .Some(v.clone())
+        }
+    }
+    .None
+}
+
+pub struct Response {
+    pub status: u16
+    pub body: Vec<u8>
+    pub location: Option<str>
+}
+
+pub fn Response.json(r: Response) -> std.json.Value fails { gymclaw.error.Error } {
+    let text = try {
+        std.text.from_utf8_slice(r.body.view_of())?
+    } catch {
+        _ => fail gymclaw.error.json("response body is not valid UTF-8")
+    }
+    gymclaw.json_util.parse(text)?
+}
+
+pub fn Response.text(r: Response) -> str {
+    decode_utf8_lossy(r.body.view_of())
+}
+
+/// Decode bytes as UTF-8, replacing non-ASCII bytes with '?' if invalid UTF-8.
+priv fn decode_utf8_lossy(data: [u8]) -> str {
+    let valid = try {
+        Option<str>.Some(std.text.from_utf8_slice(data)?)
+    } catch {
+        _ => Option<str>.None
+    }
+    if valid is .Some(s) {
+        return s
+    }
+    let out = std.bytes.Bytes.with_capacity(data.len())
+    for i in 0..data.len() {
+        let b = data[i]
+        if b < 0x80 {
+            out.push_byte(b)
+        } else {
+            out.push_byte('?')
+        }
+    }
+    out.to_str() catch { _ => "" }
+}
+
+priv fn hex_upper(n: u8) -> u8 {
+    if n < 10 { '0' + n } else { 'A' + (n - 10) }
+}
+
+priv fn is_unreserved(b: u8) -> bool {
+    (b >= 'A' && b <= 'Z')
+        || (b >= 'a' && b <= 'z')
+        || (b >= '0' && b <= '9')
+        || b == '-'
+        || b == '_'
+        || b == '.'
+        || b == '~'
+}
+
+/// Percent-encode a single form/query component (`application/x-www-form-urlencoded`).
+pub fn percent_encode_form(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == ' ' {
+            out.push_byte('+')
+        } else if is_unreserved(b) {
+            out.push_byte(b)
+        } else {
+            out.push_byte('%')
+            out.push_byte(hex_upper((b >> 4) & 0x0F))
+            out.push_byte(hex_upper(b & 0x0F))
+        }
+    }
+    out.to_str() catch { _ => "" }
+}
+
+/// Encode key/value pairs as `application/x-www-form-urlencoded`.
+pub fn encode_form(fields: [(str, str)]) -> str {
+    let out = ""
+    for i in 0..fields.len() {
+        if i > 0 {
+            out.push("&")
+        }
+        let (k, v) = fields[i]
+        out.push(percent_encode_form(k))
+        out.push("=")
+        out.push(percent_encode_form(v))
+    }
+    out
+}
+
+/// Append query parameters onto a URL.
+pub fn append_query(url: str, query: [(str, str)]) -> str {
+    if query.is_empty() {
+        return url.clone()
+    }
+    let encoded = encode_form(query)
+    if url.contains("?") {
+        "$url&$encoded"
+    } else {
+        "$url?$encoded"
+    }
+}
+
+priv fn sanitize_quoted(s: str) -> str {
+    s.replace("\\", "\\\\").replace("\"", "\\\"").replace("\r", "").replace("\n", "")
+}
+
+/// Encode fields and files as `multipart/form-data`, returning `(content_type, body_bytes)`.
+pub fn encode_multipart(fields: [(str, str)], files: [MultipartFile]) -> (str, Vec<u8>) {
+    let boundary = "----gymclaw-boundary-7MA4YWxkTrZu0gW"
+    let out = std.bytes.Bytes.new()
+    for i in 0..fields.len() {
+        let (name, value) = fields[i]
+        out.push_str("--$boundary\r\n")
+        out.push_str("Content-Disposition: form-data; name=\"${sanitize_quoted(name)}\"\r\n\r\n")
+        out.push_str(value)
+        out.push_str("\r\n")
+    }
+    for i in 0..files.len() {
+        let f = files[i]
+        out.push_str("--$boundary\r\n")
+        out.push_str("Content-Disposition: form-data; name=\"${sanitize_quoted(f.field)}\"; filename=\"${sanitize_quoted(f.filename)}\"\r\n")
+        out.push_str("Content-Type: ${f.content_type}\r\n\r\n")
+        out.push_bytes(f.data.view_of())
+        out.push_str("\r\n")
+    }
+    out.push_str("--$boundary--\r\n")
+    ("multipart/form-data; boundary=$boundary", std.bytes.Bytes.into_vec(move out))
+}
+
+priv fn to_http_method(m: Method) -> http.Method {
+    match m {
+        .Get => http.Method.Get
+        .Post => http.Method.Post
+        .Patch => http.Method.Patch
+        .Delete => http.Method.Delete
+    }
+}
+
+/// Sanitize `http.RequestError` without including the request URL (which may hold secret tokens).
+priv fn describe_request_error(kind: http.RequestError) -> str {
+    match kind {
+        .InvalidUrl { .. } => "invalid request URL"
+        .InvalidHeader { .. } => "invalid request header"
+        .Insecure => "insecure HTTP request blocked"
+        .PrivateAddress { .. } => "private address blocked"
+        .Downgrade { .. } => "HTTPS downgrade redirect blocked"
+        .BadRedirect { .. } => "invalid redirect response"
+        .TooManyRedirects { max } => "too many redirects (max $max)"
+        .Connect { detail } => "connection failed: $detail"
+        .Dns { detail, .. } => "DNS lookup failed: $detail"
+        .Tls { detail, .. } => "TLS handshake failed: $detail"
+        .Timeout { .. } => "request timed out"
+        .Cancelled => "request cancelled"
+        .Transport { detail } => "transport error: $detail"
+        .BodyRead { detail } => "response body read failed: $detail"
+    }
+}
+
+priv fn map_client_error(err: http.ClientError, max_bytes: u64) -> gymclaw.error.Error {
+    match err {
+        .Request { kind, .. } => gymclaw.error.http_err(describe_request_error(kind))
+        .Response { kind, .. } => {
+            match kind {
+                .BodyTooLarge { .. } => gymclaw.error.domain(
+                    "RESPONSE_TOO_LARGE",
+                    "response body exceeds $max_bytes byte limit",
+                )
+                .Decode { detail } => gymclaw.error.http_err("response decode failed: $detail")
+                .Malformed { detail } => gymclaw.error.http_err("malformed response: $detail")
+                .Status => gymclaw.error.http_err("unexpected HTTP status")
+            }
+        }
+    }
+}
+
+/// Send one HTTP request using Blood's ambient `http.Client` service.
+/// HTTP error statuses (4xx/5xx) are returned as normal `Response` values; transport and size
+/// errors fail with `gymclaw.error.Error` (with URLs stripped).
+pub fn send(req: Request) -> Response needs { http.Client } fails { gymclaw.error.Error } {
+    let full_url = append_query(req.url, req.query.view_of())
+    let headers = http.ClientHeaders.new()
+    let has_content_type = false
+    for i in 0..req.headers.len() {
+        let (k, v) = req.headers[i]
+        if std.text.ascii_lower_str(k) == "content-type" {
+            has_content_type = true
+        }
+        try {
+            headers.append(k, v)?
+        } catch {
+            _ => fail gymclaw.error.http_err("invalid request header")
+        }
+    }
+    let body = match req.body {
+        .None => http.ClientBody.Empty
+        .Json { value } => http.ClientBody.Json { data: value.encode() }
+        .RawJson { data } => http.ClientBody.Json { data: data.clone() }
+        .Form { fields } => {
+            if !has_content_type {
+                try {
+                    headers.set("Content-Type", "application/x-www-form-urlencoded")?
+                } catch {
+                    _ => fail gymclaw.error.http_err("invalid Content-Type header")
+                }
+            }
+            http.ClientBody.Bytes { data: std.bytes.of_str(encode_form(fields.view_of())) }
+        }
+        .Multipart { fields, files } => {
+            let (ct, data) = encode_multipart(fields.view_of(), files.view_of())
+            if !has_content_type {
+                try {
+                    headers.set("Content-Type", ct)?
+                } catch {
+                    _ => fail gymclaw.error.http_err("invalid Content-Type header")
+                }
+            }
+            http.ClientBody.Bytes { data }
+        }
+        .Bytes { data, content_type } => {
+            if !has_content_type && !content_type.is_empty() {
+                try {
+                    headers.set("Content-Type", content_type)?
+                } catch {
+                    _ => fail gymclaw.error.http_err("invalid Content-Type header")
+                }
+            }
+            http.ClientBody.Bytes { data: data.clone() }
+        }
+    }
+    let timeout_ms = req.timeout_secs * 1000
+    let timeout = http.ClientTimeout {
+        connect_ms: CONNECT_TIMEOUT_MS,
+        headers_ms: timeout_ms,
+        total_ms: timeout_ms,
+        idle_ms: timeout_ms,
+    }
+    let creq = http.ClientRequest {
+        method: to_http_method(req.method),
+        url: full_url,
+        headers,
+        body,
+        timeout,
+        max_response_bytes: req.max_bytes,
+    }
+    let resp = if req.follow_redirects {
+        try {
+            provide { http.Client.Redirects(http.RedirectConfig {}) } {
+                http.Client.execute(creq)?
+            }
+        } catch {
+            e => fail map_client_error(e, req.max_bytes)
+        }
+    } else {
+        try {
+            http.Client.execute(creq)?
+        } catch {
+            e => fail map_client_error(e, req.max_bytes)
+        }
+    }
+    if resp.body.len() > req.max_bytes {
+        fail gymclaw.error.domain("RESPONSE_TOO_LARGE", "response body exceeds ${req.max_bytes} byte limit")
+    }
+    Response {
+        status: resp.status,
+        body: resp.body,
+        location: resp.headers.get("location"),
+    }
+}
+
+/// Bundle providing `http.tls.Live` and `http.Client.Live` together.
+pub bundle Live = { http.tls.Live, http.Client.Live }
+
+/// Convenience GET request.
+pub fn get(
+    url: str,
+    headers: [(str, str)],
+    timeout_secs: u64 = DEFAULT_TIMEOUT_SECS,
+) -> Response needs { http.Client } fails { gymclaw.error.Error } {
+    let req = Request.new(Method.Get, url, timeout_secs)
+    for i in 0..headers.len() {
+        let (k, v) = headers[i]
+        req = req.with_header(k, v)
+    }
+    send(req)?
+}
+
+/// Convenience POST with JSON body.
+pub fn post_json(
+    url: str,
+    body: std.json.Value,
+    headers: [(str, str)],
+    timeout_secs: u64 = DEFAULT_TIMEOUT_SECS,
+) -> Response needs { http.Client } fails { gymclaw.error.Error } {
+    let req = Request.new(Method.Post, url, timeout_secs)
+    req.body = Body.Json { value: body.clone() }
+    for i in 0..headers.len() {
+        let (k, v) = headers[i]
+        req = req.with_header(k, v)
+    }
+    send(req)?
+}
+
+/// Convenience POST with `application/x-www-form-urlencoded` body.
+pub fn post_form(
+    url: str,
+    fields: [(str, str)],
+    headers: [(str, str)],
+    timeout_secs: u64 = DEFAULT_TIMEOUT_SECS,
+) -> Response needs { http.Client } fails { gymclaw.error.Error } {
+    let fvec: Vec<(str, str)> = []
+    for i in 0..fields.len() {
+        let (k, v) = fields[i]
+        fvec.push((k.clone(), v.clone()))
+    }
+    let req = Request.new(Method.Post, url, timeout_secs)
+    req.body = Body.Form { fields: fvec }
+    for i in 0..headers.len() {
+        let (k, v) = headers[i]
+        req = req.with_header(k, v)
+    }
+    send(req)?
+}
+
+/// Convenience POST with `multipart/form-data` body.
+pub fn post_multipart(
+    url: str,
+    fields: [(str, str)],
+    files: [MultipartFile],
+    headers: [(str, str)],
+    timeout_secs: u64 = DEFAULT_TIMEOUT_SECS,
+) -> Response needs { http.Client } fails { gymclaw.error.Error } {
+    let fvec: Vec<(str, str)> = []
+    for i in 0..fields.len() {
+        let (k, v) = fields[i]
+        fvec.push((k.clone(), v.clone()))
+    }
+    let file_vec: Vec<MultipartFile> = []
+    for i in 0..files.len() {
+        let f = files[i]
+        file_vec.push(MultipartFile {
+            field: f.field.clone(),
+            filename: f.filename.clone(),
+            content_type: f.content_type.clone(),
+            data: f.data.clone(),
+        })
+    }
+    let req = Request.new(Method.Post, url, timeout_secs)
+    req.body = Body.Multipart { fields: fvec, files: file_vec }
+    for i in 0..headers.len() {
+        let (k, v) = headers[i]
+        req = req.with_header(k, v)
+    }
+    send(req)?
+}
+
+/// Fetch raw bytes from a URL with a byte cap and redirect policy.
+pub fn fetch_bytes(
+    url: str,
+    headers: [(str, str)],
+    timeout_secs: u64 = DEFAULT_TIMEOUT_SECS,
+    max_bytes: u64 = DEFAULT_MAX_BYTES,
+    follow_redirects: bool = true,
+) -> Vec<u8> needs { http.Client } fails { gymclaw.error.Error } {
+    let req = Request.new(Method.Get, url, timeout_secs)
+        .with_max_bytes(max_bytes)
+        .with_follow_redirects(follow_redirects)
+    for i in 0..headers.len() {
+        let (k, v) = headers[i]
+        req = req.with_header(k, v)
+    }
+    let resp = send(req)?
+    if resp.status < 200 || resp.status >= 300 {
+        fail gymclaw.error.http_err("unexpected HTTP status ${resp.status}")
+    }
+    resp.body
+}
+
+/// Execute a `gymclaw.providers.ics.FetchRequest` over the ambient `http.Client`.
+pub fn send_ics_request(
+    req: gymclaw.providers.ics.FetchRequest,
+) -> Result<gymclaw.providers.ics.FetchResponse, gymclaw.error.Error> needs { http.Client } {
+    let http_req = Request.new(Method.Get, req.url, req.timeout_secs)
+        .with_header("Accept", req.accept)
+        .with_max_bytes(req.max_bytes)
+        .with_follow_redirects(req.follow_redirects)
+    try {
+        let resp = send(http_req)?
+        Result.Ok(gymclaw.providers.ics.FetchResponse {
+            status: resp.status,
+            body: resp.body,
+            location: resp.location,
+        })
+    } catch {
+        e => Result.Err(e)
+    }
+}
+
+/// Adapter compatible with `gymclaw.providers.ics.fetch`: fetches an ICS feed using the ambient
+/// `http.Client` service.
+pub fn ics_fetcher(
+    req: gymclaw.providers.ics.FetchRequest,
+) -> Result<gymclaw.providers.ics.FetchResponse, gymclaw.error.Error> needs { http.Client } {
+    send_ics_request(req)
+}
+
+test "form encoding and query appending" {
+    assert percent_encode_form("hello world!") == "hello+world%21"
+    assert encode_form([("a", "1 2"), ("b", "x&y")]) == "a=1+2&b=x%26y"
+    assert append_query("https://example.com/p", [("k", "v")]) == "https://example.com/p?k=v"
+    assert append_query("https://example.com/p?x=1", [("k", "v")]) == "https://example.com/p?x=1&k=v"
+    assert append_query("https://example.com/p", []) == "https://example.com/p"
+}
+
+test "multipart encoding includes fields and files" {
+    let (ct, body) = encode_multipart(
+        [("chat_id", "42")],
+        [MultipartFile {
+            field: "photo",
+            filename: "scale.jpg",
+            content_type: "image/jpeg",
+            data: [0xFFu8, 0xD8u8],
+        }],
+    )
+    assert ct.starts_with("multipart/form-data; boundary=")
+    let text = decode_utf8_lossy(body.view_of())
+    assert text.contains("name=\"chat_id\"")
+    assert text.contains("42")
+    assert text.contains("filename=\"scale.jpg\"")
+    assert text.contains("Content-Type: image/jpeg")
+}
+
+test "get, post_json, post_form, post_multipart, fetch_bytes and ics_fetcher with Client.Stub" {
+    let config = http.ClientStubConfig.empty()
+    provide { http.Client.Stub(move config) } {
+        http.ClientStubCtrl.on_get("/ok", 200u16, "{\"value\": 42}")
+        http.ClientStubCtrl.on_post("/json", 201u16, "{\"created\": true}")
+        http.ClientStubCtrl.on_post("/form", 200u16, "saved")
+        http.ClientStubCtrl.on_post("/upload", 200u16, "uploaded")
+        http.ClientStubCtrl.on_get("/feed.ics", 200u16, "BEGIN:VCALENDAR\r\nEND:VCALENDAR\r\n")
+        http.ClientStubCtrl.on_get("/big", 200u16, "0123456789abcdef")
+        http.ClientStubCtrl.on_error(
+            http.Method.Get,
+            http.StubMatch.Exact { path: "/secret-token" },
+            http.RequestError.Timeout { phase: http.TimeoutPhase.Total },
+        )
+
+        let r1 = get("https://example.test/ok", [("Accept", "application/json")])?
+        assert r1.status == 200u16
+        assert gymclaw.json_util.get_i64(r1.json()?, "value") == .Some(42)
+
+        let r2 = post_json("https://example.test/json", gymclaw.json_util.obj_val([("a", gymclaw.json_util.i64_val(1))]), [])?
+        assert r2.status == 201u16
+        assert gymclaw.json_util.get_bool(r2.json()?, "created") == .Some(true)
+
+        let r3 = post_form("https://example.test/form", [("k", "v")], [])?
+        assert r3.status == 200u16
+        assert r3.text() == "saved"
+
+        let r4 = post_multipart("https://example.test/upload", [("id", "1")], [], [])?
+        assert r4.status == 200u16
+        assert r4.text() == "uploaded"
+
+        let bytes = fetch_bytes("https://example.test/ok", [])?
+        assert bytes.len() == 13
+
+        // Size cap enforcement returns RESPONSE_TOO_LARGE.
+        let big_err = try {
+            let _ = fetch_bytes("https://example.test/big", [], 30, 8, false)?
+            ""
+        } catch {
+            e => e.code()
+        }
+        assert big_err == "RESPONSE_TOO_LARGE"
+
+        // Secret URL must never leak into transport error message.
+        let secret_msg = try {
+            let _ = get("https://example.test/secret-token?api_key=SUPER_SECRET", [])?
+            ""
+        } catch {
+            e => e.message()
+        }
+        assert !secret_msg.contains("SUPER_SECRET")
+        assert !secret_msg.contains("secret-token")
+
+        // ICS fetcher adapter returns FetchResponse.
+        let ics_resp = ics_fetcher(gymclaw.providers.ics.FetchRequest {
+            url: "https://example.test/feed.ics",
+            timeout_secs: 30,
+            accept: "text/calendar",
+            max_bytes: gymclaw.providers.ics.MAX_BYTES,
+            follow_redirects: false,
+        })
+        assert ics_resp is .Ok(r) && r.status == 200u16 && r.body.len() > 0
+    }
+}

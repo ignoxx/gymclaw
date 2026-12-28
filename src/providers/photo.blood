@@ -1,0 +1,395 @@
+/// Inbound photos/documents (JPEG, PNG, HEIC/HEIF) -> JPEG for the vision model.
+///
+/// HEIC returns `PHOTO_UNSUPPORTED` (no libheif linked in the Blood build).
+namespace gymclaw.providers.photo
+
+/// Longest edge sent to the vision model.
+pub const MAX_EDGE: u32 = 1600
+/// Upper bound on decoded pixel count (50 MP covers 48 MP phone photos while rejecting bombs).
+priv const MAX_DECODE_PIXELS: u64 = 50_000_000
+priv const JPEG_QUALITY: u32 = 85
+
+/// A JPEG ready for the vision model, upright and at most `max_edge` on its longest side.
+pub struct Photo {
+    pub jpeg: Vec<u8>
+    pub width: u32
+    pub height: u32
+}
+
+priv fn unsupported() -> gymclaw.error.Error {
+    gymclaw.error.domain("PHOTO_UNSUPPORTED", "Photo format not supported; send a JPEG, PNG or HEIC")
+}
+
+priv fn invalid() -> gymclaw.error.Error {
+    gymclaw.error.domain("PHOTO_INVALID", "Photo could not be decoded")
+}
+
+priv fn eq_bytes4(bytes: [u8], off: u64, a: u8, b: u8, c: u8, d: u8) -> bool {
+    bytes.len() >= off + 4
+        && bytes[off] == a
+        && bytes[off + 1] == b
+        && bytes[off + 2] == c
+        && bytes[off + 3] == d
+}
+
+/// ISO-BMFF `ftyp` with an HEIF brand (iPhone HEIC, HEIF sequences).
+pub fn is_heif(bytes: [u8]) -> bool {
+    if bytes.len() < 12 || !eq_bytes4(bytes, 4, 'f', 't', 'y', 'p') {
+        return false
+    }
+    eq_bytes4(bytes, 8, 'h', 'e', 'i', 'c')
+        || eq_bytes4(bytes, 8, 'h', 'e', 'i', 'x')
+        || eq_bytes4(bytes, 8, 'h', 'e', 'i', 'm')
+        || eq_bytes4(bytes, 8, 'h', 'e', 'i', 's')
+        || eq_bytes4(bytes, 8, 'h', 'e', 'v', 'c')
+        || eq_bytes4(bytes, 8, 'h', 'e', 'v', 'x')
+        || eq_bytes4(bytes, 8, 'm', 'i', 'f', '1')
+        || eq_bytes4(bytes, 8, 'm', 's', 'f', '1')
+}
+
+priv fn is_png(bytes: [u8]) -> bool {
+    bytes.len() >= 8
+        && bytes[0] == 0x89
+        && bytes[1] == 0x50
+        && bytes[2] == 0x4E
+        && bytes[3] == 0x47
+        && bytes[4] == 0x0D
+        && bytes[5] == 0x0A
+        && bytes[6] == 0x1A
+        && bytes[7] == 0x0A
+}
+
+priv fn is_jpeg(bytes: [u8]) -> bool {
+    bytes.len() >= 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF
+}
+
+pub fn check_dimensions(width: u32, height: u32) fails { gymclaw.error.Error } {
+    if width == 0 || height == 0 {
+        fail invalid()
+    }
+    if width.to_u64() * height.to_u64() > MAX_DECODE_PIXELS {
+        fail gymclaw.error.domain("PHOTO_TOO_LARGE", "Photo exceeds 50 MP size limit")
+    }
+}
+
+priv fn read_u16_be(b: [u8], off: u64) -> u16 {
+    (b[off].to_u16() << 8) | b[off + 1].to_u16()
+}
+
+priv fn read_u16_le(b: [u8], off: u64) -> u16 {
+    b[off].to_u16() | (b[off + 1].to_u16() << 8)
+}
+
+priv fn read_u32_be(b: [u8], off: u64) -> u32 {
+    (b[off].to_u32() << 24)
+        | (b[off + 1].to_u32() << 16)
+        | (b[off + 2].to_u32() << 8)
+        | b[off + 3].to_u32()
+}
+
+priv fn read_u32_le(b: [u8], off: u64) -> u32 {
+    b[off].to_u32()
+        | (b[off + 1].to_u32() << 8)
+        | (b[off + 2].to_u32() << 16)
+        | (b[off + 3].to_u32() << 24)
+}
+
+priv fn read_u16_endian(b: [u8], off: u64, le: bool) -> u16 {
+    if le { read_u16_le(b, off) } else { read_u16_be(b, off) }
+}
+
+priv fn read_u32_endian(b: [u8], off: u64, le: bool) -> u32 {
+    if le { read_u32_le(b, off) } else { read_u32_be(b, off) }
+}
+
+/// Extract EXIF orientation tag (0x0112) from a JPEG APP1 Exif segment, defaulting to 1.
+priv fn jpeg_exif_orientation(bytes: [u8]) -> u16 {
+    if !is_jpeg(bytes) { return 1u16 }
+    let pos: u64 = 2
+    while pos + 4 <= bytes.len() {
+        // Skip any fill 0xFF bytes.
+        while pos < bytes.len() && bytes[pos] == 0xFF {
+            pos += 1
+        }
+        if pos >= bytes.len() { return 1u16 }
+        let marker = bytes[pos]
+        pos += 1
+        // SOS (0xDA) or EOI (0xD9): metadata ends.
+        if marker == 0xDA || marker == 0xD9 {
+            return 1u16
+        }
+        // Standalone markers (RST0..RST7, SOI, TEM) have no length.
+        if (marker >= 0xD0 && marker <= 0xD8) || marker == 0x01 {
+            continue
+        }
+        if pos + 2 > bytes.len() { return 1u16 }
+        let seg_len = read_u16_be(bytes, pos).to_u64()
+        if seg_len < 2 || pos + seg_len > bytes.len() { return 1u16 }
+        let payload_start = pos + 2
+        let payload_end = pos + seg_len
+        // APP1 (0xE1) with "Exif\0\0" header.
+        if marker == 0xE1 && payload_end - payload_start >= 14 {
+            if bytes[payload_start] == 'E'
+                && bytes[payload_start + 1] == 'x'
+                && bytes[payload_start + 2] == 'i'
+                && bytes[payload_start + 3] == 'f'
+                && bytes[payload_start + 4] == 0
+                && bytes[payload_start + 5] == 0
+            {
+                let tiff = payload_start + 6
+                let tiff_len = payload_end - tiff
+                if tiff_len >= 8 {
+                    let le = if bytes[tiff] == 'I' && bytes[tiff + 1] == 'I' {
+                        true
+                    } else if bytes[tiff] == 'M' && bytes[tiff + 1] == 'M' {
+                        false
+                    } else {
+                        return 1u16
+                    }
+                    if read_u16_endian(bytes, tiff + 2, le) == 42u16 {
+                        let ifd_off = read_u32_endian(bytes, tiff + 4, le).to_u64()
+                        if ifd_off + 2 <= tiff_len {
+                            let num_entries = read_u16_endian(bytes, tiff + ifd_off, le).to_u64()
+                            let entry_off = tiff + ifd_off + 2
+                            for i in 0..num_entries {
+                                let e = entry_off + i * 12
+                                if e + 12 > payload_end { break }
+                                let tag = read_u16_endian(bytes, e, le)
+                                if tag == 0x0112u16 {
+                                    let typ = read_u16_endian(bytes, e + 2, le)
+                                    let cnt = read_u32_endian(bytes, e + 4, le)
+                                    if typ == 3u16 && cnt == 1u32 {
+                                        let orient = read_u16_endian(bytes, e + 8, le)
+                                        if orient >= 1 && orient <= 8 {
+                                            return orient
+                                        }
+                                    }
+                                    return 1u16
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        pos = payload_end
+    }
+    1u16
+}
+
+/// Apply EXIF orientation 1..=8 to an RGBA8 `image.Image`.
+priv fn apply_orientation(move img: image.Image, orient: u16) -> image.Image {
+    if orient <= 1 || orient > 8 {
+        return img
+    }
+    let w = img.w.to_u64()
+    let h = img.h.to_u64()
+    let swap = orient >= 5
+    let dst_w = if swap { h } else { w }
+    let dst_h = if swap { w } else { h }
+    let out: Vec<u8> = Vec.filled(dst_w * dst_h * 4, 0u8)
+    let src = img.pixels.view_of()
+    for y in 0..h {
+        for x in 0..w {
+            let (dx, dy) = match orient {
+                2u16 => (w - 1 - x, y)
+                3u16 => (w - 1 - x, h - 1 - y)
+                4u16 => (x, h - 1 - y)
+                5u16 => (y, x)
+                6u16 => (h - 1 - y, x)
+                7u16 => (h - 1 - y, w - 1 - x)
+                8u16 => (y, w - 1 - x)
+                _ => (x, y)
+            }
+            let si = (y * w + x) * 4
+            let di = (dy * dst_w + dx) * 4
+            out[di] = src[si]
+            out[di + 1] = src[si + 1]
+            out[di + 2] = src[si + 2]
+            out[di + 3] = src[si + 3]
+        }
+    }
+    image.Image { w: dst_w.to_u32(), h: dst_h.to_u32(), pixels: out }
+}
+
+priv fn decode_raster(bytes: [u8]) -> image.Image fails { gymclaw.error.Error } {
+    if !is_png(bytes) && !is_jpeg(bytes) {
+        fail unsupported()
+    }
+    // Probe header first with uncapped pixels so we distinguish PHOTO_TOO_LARGE from PHOTO_INVALID
+    // before allocating any pixel buffer.
+    let probe_caps = image.Caps { max_pixels: std.u64.MAX, max_chunks: image.DEFAULT_MAX_CHUNKS }
+    let Some(header) = image.probe(bytes, probe_caps) else {
+        fail invalid()
+    }
+    match header.format {
+        .Jpeg | .Png => {}
+        _ => fail unsupported()
+    }
+    check_dimensions(header.w, header.h)?
+    let orient = if header.format == image.Format.Jpeg { jpeg_exif_orientation(bytes) } else { 1u16 }
+    let decode_caps = image.Caps { max_pixels: MAX_DECODE_PIXELS, max_chunks: image.DEFAULT_MAX_CHUNKS }
+    let decoded = try {
+        image.decode(bytes, decode_caps)?
+    } catch {
+        image.Error.PixelLimit { .. } => fail gymclaw.error.domain("PHOTO_TOO_LARGE", "Photo exceeds 50 MP size limit")
+        image.Error.Unsupported => fail unsupported()
+        image.Error.Malformed => fail invalid()
+    }
+    apply_orientation(move decoded, orient)
+}
+
+/// Decode, apply EXIF orientation, downscale to `max_edge` and re-encode as JPEG.
+pub fn to_jpeg(bytes: [u8], max_edge: u32) -> Photo fails { gymclaw.error.Error } {
+    if is_heif(bytes) {
+        fail unsupported()
+    }
+    let img = decode_raster(bytes)?
+    let longest = std.num.max(img.w, img.h)
+    let resized = if max_edge > 0 && longest > max_edge {
+        let wratio = max_edge.to_f64() / img.w.to_f64()
+        let hratio = max_edge.to_f64() / img.h.to_f64()
+        let ratio = std.f64.min(wratio, hratio)
+        let nw = std.num.max(std.f64.round(img.w.to_f64() * ratio).to_u64(), 1u64).to_u32()
+        let nh = std.num.max(std.f64.round(img.h.to_f64() * ratio).to_u64(), 1u64).to_u32()
+        try {
+            image.resize(img, nw, nh)?
+        } catch {
+            _ => fail invalid()
+        }
+    } else {
+        img
+    }
+    let out_w = resized.w
+    let out_h = resized.h
+    let jpeg = try {
+        image.jpeg_encode(resized, JPEG_QUALITY)?
+    } catch {
+        _ => fail invalid()
+    }
+    Photo { jpeg, width: out_w, height: out_h }
+}
+
+priv fn crc32(bytes: [u8]) -> u32 {
+    let crc: u32 = 0xFFFF_FFFFu32
+    for i in 0..bytes.len() {
+        crc = crc ^ bytes[i].to_u32()
+        for _ in 0..8 {
+            if (crc & 1u32) != 0u32 {
+                crc = (crc >> 1) ^ 0xEDB8_8320u32
+            } else {
+                crc = crc >> 1
+            }
+        }
+    }
+    crc ^ 0xFFFF_FFFFu32
+}
+
+test "decodes upright jpeg and downscales png" {
+    provide { std.sys.Host } {
+        let offset_jpg = std.sys.Fs.read("src/providers/testdata/photo/offset.jpg")?
+        let plain_png = std.sys.Fs.read("src/providers/testdata/photo/plain.png")?
+        // EXIF orientation 6: the 64x48 pixels display as 48x64.
+        let photo = to_jpeg(offset_jpg.view_of(), MAX_EDGE)?
+        assert photo.width == 48u32
+        assert photo.height == 64u32
+        assert photo.jpeg.len() >= 2 && photo.jpeg[0] == 0xFF && photo.jpeg[1] == 0xD8
+
+        let small = to_jpeg(plain_png.view_of(), 32u32)?
+        assert small.width == 32u32
+        assert small.height == 24u32
+
+        let gif_code = try {
+            let _ = to_jpeg(std.bytes.of_str("GIF89a....").view_of(), MAX_EDGE)?
+            ""
+        } catch {
+            e => e.code()
+        }
+        assert gif_code == "PHOTO_UNSUPPORTED"
+    }
+}
+
+test "heif detection and unsupported without libheif" {
+    provide { std.sys.Host } {
+        let heic = std.sys.Fs.read("src/providers/testdata/photo/offset.heic")?
+        assert is_heif(heic.view_of())
+        let code = try {
+            let _ = to_jpeg(heic.view_of(), MAX_EDGE)?
+            ""
+        } catch {
+            e => e.code()
+        }
+        assert code == "PHOTO_UNSUPPORTED"
+    }
+}
+
+test "rejects oversized image dimensions before decoding" {
+    check_dimensions(8000u32, 6000u32)?
+    let big_code = try {
+        check_dimensions(10_000u32, 10_000u32)?
+        ""
+    } catch {
+        e => e.code()
+    }
+    assert big_code == "PHOTO_TOO_LARGE"
+
+    let zero_code = try {
+        check_dimensions(0u32, 100u32)?
+        ""
+    } catch {
+        e => e.code()
+    }
+    assert zero_code == "PHOTO_INVALID"
+
+    provide { std.sys.Host } {
+        // Patch PLAIN_PNG's IHDR width/height to 10_000 x 10_000 (100 MP) with a valid CRC so the
+        // PNG header parses cleanly and decode_raster rejects it before allocating pixel buffers.
+        let bomb = std.sys.Fs.read("src/providers/testdata/photo/plain.png")?
+        let dim: u32 = 10_000u32
+        bomb[16] = ((dim >> 24) & 0xFF).to_u8()
+        bomb[17] = ((dim >> 16) & 0xFF).to_u8()
+        bomb[18] = ((dim >> 8) & 0xFF).to_u8()
+        bomb[19] = (dim & 0xFF).to_u8()
+        bomb[20] = ((dim >> 24) & 0xFF).to_u8()
+        bomb[21] = ((dim >> 16) & 0xFF).to_u8()
+        bomb[22] = ((dim >> 8) & 0xFF).to_u8()
+        bomb[23] = (dim & 0xFF).to_u8()
+        let crc_slice = bomb.slice(12, 29)
+        let crc = crc32(crc_slice.view_of())
+        bomb[29] = ((crc >> 24) & 0xFF).to_u8()
+        bomb[30] = ((crc >> 16) & 0xFF).to_u8()
+        bomb[31] = ((crc >> 8) & 0xFF).to_u8()
+        bomb[32] = (crc & 0xFF).to_u8()
+
+        let bomb_code = try {
+            let _ = to_jpeg(bomb.view_of(), MAX_EDGE)?
+            ""
+        } catch {
+            e => e.code()
+        }
+        assert bomb_code == "PHOTO_TOO_LARGE"
+    }
+}
+
+test "apply_orientation handles all 8 EXIF orientations" {
+    // 2x1 image: pixel (0,0)=red, pixel (1,0)=green.
+    let img = image.Image {
+        w: 2u32,
+        h: 1u32,
+        pixels: [255u8, 0u8, 0u8, 255u8, 0u8, 255u8, 0u8, 255u8],
+    }
+    let o1 = apply_orientation(move image.Image { w: img.w, h: img.h, pixels: img.pixels.clone() }, 1u16)
+    assert o1.w == 2u32 && o1.h == 1u32 && o1.pixels[0] == 255u8 && o1.pixels[5] == 255u8
+
+    let o2 = apply_orientation(move image.Image { w: img.w, h: img.h, pixels: img.pixels.clone() }, 2u16)
+    assert o2.w == 2u32 && o2.h == 1u32 && o2.pixels[1] == 255u8 && o2.pixels[4] == 255u8
+
+    let o3 = apply_orientation(move image.Image { w: img.w, h: img.h, pixels: img.pixels.clone() }, 3u16)
+    assert o3.w == 2u32 && o3.h == 1u32 && o3.pixels[1] == 255u8 && o3.pixels[4] == 255u8
+
+    let o6 = apply_orientation(move image.Image { w: img.w, h: img.h, pixels: img.pixels.clone() }, 6u16)
+    assert o6.w == 1u32 && o6.h == 2u32 && o6.pixels[0] == 255u8 && o6.pixels[5] == 255u8
+
+    let o8 = apply_orientation(move image.Image { w: img.w, h: img.h, pixels: img.pixels.clone() }, 8u16)
+    assert o8.w == 1u32 && o8.h == 2u32 && o8.pixels[1] == 255u8 && o8.pixels[4] == 255u8
+}

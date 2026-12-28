@@ -1,0 +1,1222 @@
+/// Read-only SQL for open-ended questions, chat search, and notes included in every agent prompt.
+namespace gymclaw.tools.meta
+
+/// Tables holding the private feed URL stay outside model access and turn-log changesets.
+pub const SECRET_TABLES: [str; 1] = ["personal_calendar_state"]
+
+priv const MAX_ROWS: u64 = 200
+
+priv fn is_secret_table(name: str) -> bool {
+    let lower = gymclaw.tools.to_lower_ascii(name)
+    for i in 0..SECRET_TABLES.len() {
+        if lower == SECRET_TABLES[i] {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_secret_column(table: str, col: str) -> bool {
+    gymclaw.tools.to_lower_ascii(table) == "user_profile" && gymclaw.tools.to_lower_ascii(col) == "ics_token"
+}
+
+priv fn is_schema_pragma(name: str) -> bool {
+    let lower = gymclaw.tools.to_lower_ascii(name)
+    lower == "table_info"
+        || lower == "table_xinfo"
+        || lower == "index_list"
+        || lower == "index_info"
+        || lower == "foreign_key_list"
+}
+
+priv fn is_ident_char(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+priv fn is_space(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r'
+}
+
+/// Tokenize SQL into words/symbols while skipping comments and string literals, checking:
+/// 1) single statement only (no trailing second statement after `;`),
+/// 2) read-only statement head (`SELECT`, `WITH`, `EXPLAIN`, or allowed `PRAGMA <schema_pragma>(...)`),
+/// 3) no write/attach keywords (`INSERT`, `UPDATE`, `DELETE`, `DROP`, `CREATE`, `ALTER`, `REPLACE`, `ATTACH`, `DETACH`, `VACUUM`, `REINDEX`),
+/// 4) no reference to `SECRET_TABLES`,
+/// 5) replaces `ics_token` identifiers outside string literals with `NULL` to prevent leakage via aliases/expressions/WHERE.
+priv fn sanitize_readonly_sql(sql: str) -> str fails { gymclaw.error.Error } {
+    let n = sql.len()
+    let i: u64 = 0
+    let first_word = ""
+    let second_word = ""
+    let seen_semicolon = false
+    let out = std.bytes.Bytes.with_capacity(n)
+
+    while i < n {
+        let b = sql.byte(i)
+        // Whitespace
+        if is_space(b) {
+            out.push_byte(b)
+            i += 1
+            continue
+        }
+        // Line comment --
+        if b == '-' && i + 1 < n && sql.byte(i + 1) == '-' {
+            out.push_byte(b)
+            out.push_byte('-')
+            i += 2
+            while i < n && sql.byte(i) != '\n' {
+                out.push_byte(sql.byte(i))
+                i += 1
+            }
+            continue
+        }
+        // Block comment /* ... */
+        if b == '/' && i + 1 < n && sql.byte(i + 1) == '*' {
+            out.push_byte('/')
+            out.push_byte('*')
+            i += 2
+            while i + 1 < n && !(sql.byte(i) == '*' && sql.byte(i + 1) == '/') {
+                out.push_byte(sql.byte(i))
+                i += 1
+            }
+            if i + 1 < n {
+                out.push_byte('*')
+                out.push_byte('/')
+                i += 2
+            }
+            continue
+        }
+        if seen_semicolon {
+            fail gymclaw.error.domain("INVALID_SQL", "sql_query only accepts a single SQL statement")
+        }
+        // Semicolon
+        if b == ';' {
+            seen_semicolon = true
+            out.push_byte(b)
+            i += 1
+            continue
+        }
+        // Single-quoted string literal
+        if b == '\'' {
+            out.push_byte(b)
+            i += 1
+            while i < n {
+                let c = sql.byte(i)
+                out.push_byte(c)
+                i += 1
+                if c == '\'' {
+                    if i < n && sql.byte(i) == '\'' {
+                        out.push_byte('\'')
+                        i += 1
+                    } else {
+                        break
+                    }
+                }
+            }
+            continue
+        }
+        // Quoted identifier ("...", `...`, [...])
+        if b == '"' || b == '`' || b == '[' {
+            let end_ch: u8 = if b == '[' { ']' } else { b }
+            let start = i + 1
+            i += 1
+            while i < n {
+                let c = sql.byte(i)
+                if c == end_ch {
+                    if end_ch != ']' && i + 1 < n && sql.byte(i + 1) == end_ch {
+                        i += 2
+                        continue
+                    }
+                    break
+                }
+                i += 1
+            }
+            let ident = sql[start..i].clone()
+            if i < n {
+                i += 1
+            }
+            let lower = gymclaw.tools.to_lower_ascii(ident)
+            if is_secret_table(lower) {
+                fail gymclaw.error.domain("INVALID_SQL", "not authorized: $ident")
+            }
+            if lower == "ics_token" {
+                out.push_str("NULL")
+            } else {
+                out.push_byte(b)
+                out.push_str(ident)
+                out.push_byte(end_ch)
+            }
+            continue
+        }
+        // Bare identifier / keyword
+        if is_ident_char(b) {
+            let start = i
+            while i < n && is_ident_char(sql.byte(i)) {
+                i += 1
+            }
+            let word = sql[start..i].clone()
+            let lower = gymclaw.tools.to_lower_ascii(word)
+            if first_word.is_empty() {
+                first_word = lower.clone()
+            } else if second_word.is_empty() {
+                second_word = lower.clone()
+            }
+            if is_secret_table(lower) {
+                fail gymclaw.error.domain("INVALID_SQL", "not authorized: $word")
+            }
+            if lower == "attach" || lower == "detach" || lower == "vacuum" || lower == "reindex" {
+                fail gymclaw.error.domain("NOT_READ_ONLY", "sql_query only reads; use the session tools to change sessions")
+            }
+            if lower == "ics_token" {
+                out.push_str("NULL")
+            } else {
+                out.push_str(word)
+            }
+            continue
+        }
+        // Reject '=' in PRAGMA statements (prevents PRAGMA foo = bar)
+        if first_word == "pragma" && b == '=' {
+            fail gymclaw.error.domain("NOT_READ_ONLY", "sql_query only allows read-only schema PRAGMAs")
+        }
+        out.push_byte(b)
+        i += 1
+    }
+
+    if first_word.is_empty() {
+        fail gymclaw.error.domain("INVALID_SQL", "Empty SQL query")
+    }
+    if first_word == "pragma" {
+        if !is_schema_pragma(second_word) {
+            fail gymclaw.error.domain("NOT_READ_ONLY", "sql_query only allows read-only schema PRAGMAs")
+        }
+    } else if first_word == "select" || first_word == "with" || first_word == "explain" || first_word == "values" {
+        // Check that WITH doesn't lead into INSERT/UPDATE/DELETE
+        // SQLite PRAGMA query_only=ON will also enforce this at prepare/step time.
+    } else {
+        fail gymclaw.error.domain("NOT_READ_ONLY", "sql_query only reads; use the session tools to change sessions")
+    }
+
+    try { out.to_str()? } catch { _ => fail gymclaw.error.domain("INVALID_SQL", "Invalid UTF-8 in SQL") }
+}
+
+priv fn cell(val: gymclaw.db.sqlite.SqlVal) -> std.json.Value {
+    match val {
+        .Null => gymclaw.json_util.null_val()
+        .Int(n) => gymclaw.json_util.i64_val(n)
+        .Real(x) => gymclaw.json_util.f64_val(x)
+        .Text(t) => {
+            if t.starts_with("{") || t.starts_with("[") {
+                try { gymclaw.json_util.parse(t)? } catch { _ => gymclaw.json_util.str_val(t) }
+            } else {
+                gymclaw.json_util.str_val(t)
+            }
+        }
+        .Blob(b) => gymclaw.json_util.str_val("<${b.len()} bytes>")
+    }
+}
+
+/// The model-visible schema, one `table(col, …)` line per table and view, read live so it always matches
+/// the migrated DB. Goes into the system prompt and into failed-query errors.
+pub fn schema(db: gymclaw.db.sqlite.Connection) -> Vec<(str, str)> needs { gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+    let rows = db.query(
+        "SELECT m.name, group_concat(p.name, ', ') FROM sqlite_master m JOIN pragma_table_info(m.name) p WHERE m.type IN ('table', 'view') AND m.name NOT LIKE 'sqlite_%' GROUP BY m.name ORDER BY m.name",
+        [],
+    )?
+    let out: Vec<(str, str)> = []
+    for i in 0..rows.len() {
+        let t = rows[i].get_str(0)?
+        if is_secret_table(t) {
+            continue
+        }
+        let cols_raw = rows[i].get_str(1)?
+        let cols = cols_raw.split(", ")
+        let visible: Vec<str> = []
+        for j in 0..cols.len() {
+            if !is_secret_column(t, cols[j]) {
+                visible.push(cols[j].clone())
+            }
+        }
+        let joined = std.text.join(visible, ", ")
+        out.push((t.clone(), "$t($joined)"))
+    }
+    out
+}
+
+priv fn split_ident_words(sql: str) -> Set<str> {
+    let words: Set<str> = Set.new()
+    let n = sql.len()
+    let i: u64 = 0
+    while i < n {
+        if is_ident_char(sql.byte(i)) {
+            let start = i
+            while i < n && is_ident_char(sql.byte(i)) {
+                i += 1
+            }
+            let _ = words.insert(sql[start..i].clone())
+        } else {
+            i += 1
+        }
+    }
+    words
+}
+
+/// Columns of the tables a failed query names (every table if it names none).
+priv fn schema_hint(db: gymclaw.db.sqlite.Connection, sql: str) -> str needs { gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+    let words = split_ident_words(sql)
+    let tables = schema(db)?
+    let named: Vec<str> = []
+    for i in 0..tables.len() {
+        let (t, line) = tables[i]
+        if words.contains(t) {
+            named.push(line.clone())
+        }
+    }
+    let lines: Vec<str> = if named.is_empty() {
+        let all: Vec<str> = []
+        for i in 0..tables.len() {
+            let (_, line) = tables[i]
+            all.push(line.clone())
+        }
+        all
+    } else {
+        named
+    }
+    let joined = std.text.join(lines, "; ")
+    "Schema: $joined"
+}
+
+priv fn db_file_path(db: gymclaw.db.sqlite.Connection) -> Option<str> needs { gymclaw.db.sqlite.Sqlite3, std.Unsafe } {
+    let rows = try { db.query("PRAGMA database_list", [])? } catch { _ => [] }
+    for i in 0..rows.len() {
+        let name = try { rows[i].get_str(1)? } catch { _ => "" }
+        if name == "main" {
+            let file = try { rows[i].get_str(2)? } catch { _ => "" }
+            if !file.is_empty() {
+                return .Some(move file)
+            }
+        }
+    }
+    .None
+}
+
+pub fn run_sql_query(
+    cx: gymclaw.tools.Ctx,
+    args: std.json.Value,
+) -> std.json.Value needs { gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+    let raw_sql = gymclaw.tools.req_str_field("sql_query", args, "sql")?
+    let safe_sql = sanitize_readonly_sql(raw_sql)?
+
+    let file_opt = db_file_path(cx.db)
+    let ro_conn_opt: Option<gymclaw.db.sqlite.Connection> = match file_opt {
+        .Some(path) => .Some(gymclaw.db.open_readonly(path)?)
+        .None => .None
+    }
+    let qdb = match ro_conn_opt {
+        .Some(c) => c
+        .None => {
+            cx.db.execute_batch("PRAGMA query_only=ON;")?
+            cx.db
+        }
+    }
+    defer {
+        match ro_conn_opt {
+            .Some(c) => c.close()
+            .None => {
+                try { cx.db.execute_batch("PRAGMA query_only=OFF;")? } catch { _ => {} }
+            }
+        }
+    }
+
+    let query_res = try {
+        Result<(Vec<str>, Vec<gymclaw.db.sqlite.Row>), gymclaw.error.Error>.Ok(qdb.query_with_names(safe_sql, [])?)
+    } catch {
+        e => Result<(Vec<str>, Vec<gymclaw.db.sqlite.Row>), gymclaw.error.Error>.Err(e)
+    }
+
+    let (columns, rows) = match query_res {
+        .Ok(pair) => pair
+        .Err(e) => {
+            let msg = e.message()
+            if msg.contains("no such ") {
+                let hint = schema_hint(qdb, raw_sql)?
+                fail gymclaw.error.domain("SQL_SCHEMA", "$msg. $hint")
+            }
+            if msg.contains("readonly") || msg.contains("read-only") {
+                fail gymclaw.error.domain("NOT_READ_ONLY", "sql_query only reads; use the session tools to change sessions")
+            }
+            fail gymclaw.error.domain("INVALID_SQL", msg)
+        }
+    }
+
+    let col_vals: Vec<std.json.Value> = []
+    let mask_col: Vec<bool> = []
+    for i in 0..columns.len() {
+        let cname = columns[i].clone()
+        mask_col.push(gymclaw.tools.to_lower_ascii(cname) == "ics_token")
+        col_vals.push(gymclaw.json_util.str_val(cname))
+    }
+
+    let truncated = rows.len() > MAX_ROWS
+    let limit = if truncated { MAX_ROWS } else { rows.len() }
+    let out_rows: Vec<std.json.Value> = Vec.with_capacity(limit)
+    for r in 0..limit {
+        let row = rows[r]
+        let cells: Vec<std.json.Value> = Vec.with_capacity(columns.len())
+        for c in 0..columns.len() {
+            if mask_col[c] {
+                cells.push(gymclaw.json_util.null_val())
+            } else {
+                cells.push(cell(row.cols[c]))
+            }
+        }
+        out_rows.push(gymclaw.json_util.list_val(move cells))
+    }
+
+    gymclaw.json_util.obj_val([
+        ("columns", gymclaw.json_util.list_val(move col_vals)),
+        ("rows", gymclaw.json_util.list_val(move out_rows)),
+        ("truncated", gymclaw.json_util.bool_val(truncated)),
+    ])
+}
+
+/// Count Unicode scalar values in a string (matches Rust `str::chars().count()`).
+priv fn char_count(s: str) -> u64 {
+    let n: u64 = 0
+    for _c in s.chars() {
+        n += 1
+    }
+    n
+}
+
+priv fn take_chars(s: str, max_chars: u64) -> str {
+    let out = ""
+    let n: u64 = 0
+    for c in s.chars() {
+        if n >= max_chars {
+            break
+        }
+        out.push(std.text.from_scalar(c))
+        n += 1
+    }
+    out
+}
+
+priv fn split_whitespace_lower(text: str) -> Vec<str> {
+    let terms: Vec<str> = []
+    let n = text.len()
+    let i: u64 = 0
+    while i < n {
+        while i < n && is_space(text.byte(i)) {
+            i += 1
+        }
+        let start = i
+        while i < n && !is_space(text.byte(i)) {
+            i += 1
+        }
+        if i > start {
+            terms.push(gymclaw.tools.to_lower_ascii(text[start..i].clone()))
+        }
+    }
+    terms
+}
+
+pub fn run_chat_search(
+    cx: gymclaw.tools.Ctx,
+    args: std.json.Value,
+) -> std.json.Value needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+    gymclaw.tools.deny_unknown_fields("chat_search", args, ["query", "days"])?
+    let query = gymclaw.tools.req_str_field("chat_search", args, "query")?
+    let days = gymclaw.tools.opt_i64_field("chat_search", args, "days")?
+    let terms = split_whitespace_lower(query)
+    if terms.is_empty() {
+        fail gymclaw.error.domain("INVALID_ARGUMENTS", "Pass a non-empty search query")
+    }
+    let tz = gymclaw.domain.profile.get_profile(cx.db)?.tz()
+    let cutoff: Option<gymclaw.time.Ts> = match days {
+        .Some(d) if d > 0 => .Some(cx.now.hours(0 - d * 24))
+        _ => .None
+    }
+    let rows = cx.db.query(
+        "SELECT at, role, text FROM chat_message WHERE (role = 'owner' AND coalesce(meta_json ->> 'kind', '') != 'set') OR (role = 'assistant' AND coalesce(meta_json ->> 'kind', '') != 'trigger_reminder') ORDER BY id DESC",
+        [],
+    )?
+    let hits: Vec<std.json.Value> = []
+    for i in 0..rows.len() {
+        let at = rows[i].get_ts(0)?
+        if cutoff is .Some(since) {
+            if at < since {
+                break
+            }
+        }
+        let role = rows[i].get_str(1)?
+        let text = rows[i].get_str(2)?
+        let lower = gymclaw.tools.to_lower_ascii(text)
+        let all_match = true
+        for t in 0..terms.len() {
+            if !lower.contains(terms[t]) {
+                all_match = false
+                break
+            }
+        }
+        if all_match {
+            let shown_text = if char_count(text) > 400 {
+                let prefix = take_chars(text, 400)
+                "$prefix…"
+            } else {
+                text.clone()
+            }
+            let local_dt = gymclaw.time.local_datetime(at, tz)
+            let d_str = std.time.format_date(local_dt.date)
+            let hm = gymclaw.time.local_hm(at, tz)
+            hits.push(gymclaw.json_util.obj_val([
+                ("at", gymclaw.json_util.str_val("$d_str $hm")),
+                ("role", gymclaw.json_util.str_val(role)),
+                ("text", gymclaw.json_util.str_val(shown_text)),
+            ]))
+            if hits.len() >= 25 {
+                break
+            }
+        }
+    }
+    // Reverse to chronological order
+    let rev: Vec<std.json.Value> = Vec.with_capacity(hits.len())
+    let k = hits.len()
+    while k > 0 {
+        k -= 1
+        rev.push(hits[k].clone())
+    }
+    let count = rev.len().to_i64()
+    gymclaw.json_util.obj_val([
+        ("matches", gymclaw.json_util.list_val(move rev)),
+        ("count", gymclaw.json_util.i64_val(count)),
+    ])
+}
+
+/// Parse an optional `YYYY-MM-DD` expiry date. Empty string returns `.None` (clears expiry on edit).
+priv fn parse_expires(raw: Option<str>) -> Option<str> fails { gymclaw.error.Error } {
+    match raw {
+        .None => .None
+        .Some(s) => {
+            let t = s.trim()
+            if t.is_empty() {
+                .None
+            } else {
+                let d = gymclaw.tools.date(t)?
+                .Some(std.time.format_date(d))
+            }
+        }
+    }
+}
+
+/// Today's local date string (`YYYY-MM-DD`) in the owner's timezone (read-only safe: never inserts a profile row).
+priv fn local_today(db: gymclaw.db.sqlite.Connection, now: gymclaw.time.Ts) -> str needs { std.sys.Fs, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+    let tz_opt: Option<str> = match db.query_opt("SELECT timezone FROM user_profile WHERE id = 1", [])? {
+        .Some(r) => r.get_opt_str(0)?
+        .None => .None
+    }
+    let tz = match tz_opt {
+        .Some(name) => try { gymclaw.time.zone(name)? } catch { _ => time.TimeZone.utc() }
+        .None => time.TimeZone.utc()
+    }
+    gymclaw.time.local_date_str(now, tz)
+}
+
+priv fn read_note_row(r: gymclaw.db.sqlite.Row) -> gymclaw.db.models.AgentNote fails { gymclaw.error.Error } {
+    gymclaw.db.models.AgentNote {
+        id: .Some(r.get_i64(0)?),
+        kind: gymclaw.db.models.NoteKind.parse(r.get_str(1)?)?,
+        text: r.get_str(2)?,
+        expires_at: r.get_opt_str(3)?,
+        created_at: r.get_ts(4)?,
+        updated_at: r.get_ts(5)?,
+    }
+}
+
+priv fn get_note(db: gymclaw.db.sqlite.Connection, id: i64) -> Option<gymclaw.db.models.AgentNote> needs { gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+    match db.query_opt("SELECT id, kind, text, expires_at, created_at, updated_at FROM agent_note WHERE id = ?1", [gymclaw.db.sqlite.val_int(id)])? {
+        .Some(r) => .Some(read_note_row(r)?)
+        .None => .None
+    }
+}
+
+priv fn insert_note(db: gymclaw.db.sqlite.Connection, note: gymclaw.db.models.AgentNote) -> i64 needs { gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
+    let _ = db.execute(
+        "INSERT INTO agent_note (kind, text, expires_at, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+        [
+            gymclaw.db.sqlite.val_text(note.kind.as_str()),
+            gymclaw.db.sqlite.val_text(note.text),
+            gymclaw.db.sqlite.val_opt_text(note.expires_at),
+            gymclaw.db.sqlite.val_ts(note.created_at),
+            gymclaw.db.sqlite.val_ts(note.updated_at),
+        ],
+    )?
+    db.last_insert_rowid()
+}
+
+priv fn update_note(db: gymclaw.db.sqlite.Connection, note: gymclaw.db.models.AgentNote) needs { gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
+    let id = note.id ?? 0
+    let _ = db.execute(
+        "UPDATE agent_note SET kind = ?1, text = ?2, expires_at = ?3, updated_at = ?4 WHERE id = ?5",
+        [
+            gymclaw.db.sqlite.val_text(note.kind.as_str()),
+            gymclaw.db.sqlite.val_text(note.text),
+            gymclaw.db.sqlite.val_opt_text(note.expires_at),
+            gymclaw.db.sqlite.val_ts(note.updated_at),
+            gymclaw.db.sqlite.val_int(id),
+        ],
+    )?
+}
+
+/// All notes in the DB, oldest first (including expired ones; prefer `active_notes` for prompts).
+pub fn notes(db: gymclaw.db.sqlite.Connection) -> Vec<gymclaw.db.models.AgentNote> needs { gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+    let rows = db.query("SELECT id, kind, text, expires_at, created_at, updated_at FROM agent_note ORDER BY kind, id", [])?
+    let out: Vec<gymclaw.db.models.AgentNote> = []
+    for i in 0..rows.len() {
+        out.push(read_note_row(rows[i])?)
+    }
+    out
+}
+
+/// Non-expired notes as of `now` (owner-local date), oldest first.
+pub fn active_notes(db: gymclaw.db.sqlite.Connection, now: gymclaw.time.Ts) -> Vec<gymclaw.db.models.AgentNote> needs { std.sys.Fs, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+    let today = local_today(db, now)?
+    let rows = db.query(
+        "SELECT id, kind, text, expires_at, created_at, updated_at FROM agent_note WHERE expires_at IS NULL OR expires_at >= ?1 ORDER BY kind, id",
+        [gymclaw.db.sqlite.val_text(today)],
+    )?
+    let out: Vec<gymclaw.db.models.AgentNote> = []
+    for i in 0..rows.len() {
+        out.push(read_note_row(rows[i])?)
+    }
+    out
+}
+
+/// Characters each kind of note may use in total.
+pub fn budget(kind: gymclaw.db.models.NoteKind) -> u64 {
+    match kind {
+        .Owner => 2000
+        .Learned => 1200
+    }
+}
+
+/// Characters the active notes of `kind` use as of `now`.
+pub fn used_at(db: gymclaw.db.sqlite.Connection, kind: gymclaw.db.models.NoteKind, now: gymclaw.time.Ts) -> u64 needs { std.sys.Fs, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+    let list = active_notes(db, now)?
+    let total: u64 = 0
+    for i in 0..list.len() {
+        if list[i].kind == kind {
+            total += char_count(list[i].text)
+        }
+    }
+    total
+}
+
+/// Characters the notes of `kind` use now.
+pub fn used(db: gymclaw.db.sqlite.Connection, kind: gymclaw.db.models.NoteKind) -> u64 needs { std.sys.Clock, std.sys.Fs, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+    used_at(db, kind, gymclaw.time.Ts.now())?
+}
+
+priv fn label(kind: gymclaw.db.models.NoteKind) -> str {
+    match kind {
+        .Owner => "Owner notes"
+        .Learned => "Learned notes"
+    }
+}
+
+priv fn check_budget_at(
+    db: gymclaw.db.sqlite.Connection,
+    kind: gymclaw.db.models.NoteKind,
+    old: u64,
+    text: str,
+    now: gymclaw.time.Ts,
+) needs { std.sys.Fs, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+    let new_len = char_count(text)
+    let cur = used_at(db, kind, now)?
+    let limit = budget(kind)
+    let after = if cur >= old { cur - old + new_len } else { new_len }
+    if new_len > old && after > limit {
+        let extra = new_len - old
+        fail gymclaw.error.domain(
+            "NOTE_BUDGET",
+            "${label(kind)} are at $cur/$limit chars and this needs $extra more. Use note(action: \"batch\") to delete/shorten stale notes and add the new one atomically.",
+        )
+    }
+}
+
+pub fn run_note_add(
+    cx: gymclaw.tools.Ctx,
+    args: std.json.Value,
+) -> std.json.Value needs { std.sys.Fs, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+    let kind_str = gymclaw.tools.req_str_field("note_add", args, "kind")?
+    let kind = gymclaw.db.models.NoteKind.parse(kind_str)?
+    let text = gymclaw.tools.req_str_field("note_add", args, "text")?.trim()
+    let expires_at = parse_expires(gymclaw.tools.opt_str_field("note_add", args, "expires_at")?)?
+    check_budget_at(cx.db, kind, 0, text, cx.now)?
+    let note = gymclaw.db.models.AgentNote {
+        id: .None,
+        kind,
+        text: text.clone(),
+        expires_at,
+        created_at: cx.now,
+        updated_at: cx.now,
+    }
+    let id = insert_note(cx.db, note)?
+    gymclaw.json_util.obj_val([("id", gymclaw.json_util.i64_val(id))])
+}
+
+pub fn run_note_edit(
+    cx: gymclaw.tools.Ctx,
+    args: std.json.Value,
+) -> std.json.Value needs { std.sys.Fs, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+    let id = gymclaw.tools.req_i64_field("note_edit", args, "id")?
+    let text = gymclaw.tools.req_str_field("note_edit", args, "text")?.trim()
+    let expires_raw = gymclaw.tools.opt_str_field("note_edit", args, "expires_at")?
+    let Some(note) = get_note(cx.db, id)? else {
+        fail gymclaw.error.domain("NOTE_NOT_FOUND", "No note $id")
+    }
+    check_budget_at(cx.db, note.kind, char_count(note.text), text, cx.now)?
+    let next_exp = match expires_raw {
+        .Some(raw) => parse_expires(.Some(raw))?
+        .None => note.expires_at
+    }
+    let updated = gymclaw.db.models.AgentNote {
+        id: note.id,
+        kind: note.kind,
+        text: text.clone(),
+        expires_at: next_exp,
+        created_at: note.created_at,
+        updated_at: cx.now,
+    }
+    update_note(cx.db, updated)?
+    gymclaw.json_util.obj_val([("id", gymclaw.json_util.i64_val(id))])
+}
+
+pub fn run_note_delete(
+    cx: gymclaw.tools.Ctx,
+    args: std.json.Value,
+) -> std.json.Value needs { gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
+    let id = gymclaw.tools.req_i64_field("note_delete", args, "id")?
+    let deleted = cx.db.execute("DELETE FROM agent_note WHERE id = ?1", [gymclaw.db.sqlite.val_int(id)])?
+    gymclaw.json_util.obj_val([("deleted", gymclaw.json_util.bool_val(deleted == 1))])
+}
+
+pub fn run_note_batch(
+    cx: gymclaw.tools.Ctx,
+    args: std.json.Value,
+) -> std.json.Value needs { std.sys.Fs, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+    let Some(ops_val) = args.get_view("operations") else {
+        fail gymclaw.error.domain("INVALID_ARGUMENTS", "note_batch: missing 'operations'")
+    }
+    let ops: Vec<std.json.Value> = match ops_val {
+        .List { items } => {
+            let v: Vec<std.json.Value> = []
+            for i in 0..items.len() {
+                v.push(items[i].clone())
+            }
+            v
+        }
+        _ => fail gymclaw.error.domain("INVALID_ARGUMENTS", "note_batch: 'operations' must be an array")
+    }
+    if ops.is_empty() {
+        fail gymclaw.error.domain("INVALID_ARGUMENTS", "Pass at least one operation in batch")
+    }
+    let before_owner = used_at(cx.db, gymclaw.db.models.NoteKind.Owner, cx.now)?
+    let before_learned = used_at(cx.db, gymclaw.db.models.NoteKind.Learned, cx.now)?
+    let touched_owner = false
+    let touched_learned = false
+    let added: Vec<std.json.Value> = []
+    for i in 0..ops.len() {
+        let op_obj = ops[i]
+        let op = gymclaw.tools.req_str_field("note_batch.op", op_obj, "op")?
+        match op {
+            "add" => {
+                gymclaw.tools.deny_unknown_fields("note_batch.add", op_obj, ["op", "kind", "text", "expires_at"])?
+                let kind = gymclaw.db.models.NoteKind.parse(gymclaw.tools.req_str_field("note_batch.add", op_obj, "kind")?)?
+                let text = gymclaw.tools.req_str_field("note_batch.add", op_obj, "text")?.trim()
+                let expires_at = parse_expires(gymclaw.tools.opt_str_field("note_batch.add", op_obj, "expires_at")?)?
+                let note = gymclaw.db.models.AgentNote {
+                    id: .None,
+                    kind,
+                    text: text.clone(),
+                    expires_at,
+                    created_at: cx.now,
+                    updated_at: cx.now,
+                }
+                let id = insert_note(cx.db, note)?
+                added.push(gymclaw.json_util.i64_val(id))
+                if kind == gymclaw.db.models.NoteKind.Owner {
+                    touched_owner = true
+                } else {
+                    touched_learned = true
+                }
+            }
+            "edit" => {
+                gymclaw.tools.deny_unknown_fields("note_batch.edit", op_obj, ["op", "id", "text", "expires_at"])?
+                let id = gymclaw.tools.req_i64_field("note_batch.edit", op_obj, "id")?
+                let text = gymclaw.tools.req_str_field("note_batch.edit", op_obj, "text")?.trim()
+                let expires_raw = gymclaw.tools.opt_str_field("note_batch.edit", op_obj, "expires_at")?
+                let Some(note) = get_note(cx.db, id)? else {
+                    fail gymclaw.error.domain("NOTE_NOT_FOUND", "No note $id")
+                }
+                let next_exp = match expires_raw {
+                    .Some(raw) => parse_expires(.Some(raw))?
+                    .None => note.expires_at
+                }
+                let updated = gymclaw.db.models.AgentNote {
+                    id: note.id,
+                    kind: note.kind,
+                    text: text.clone(),
+                    expires_at: next_exp,
+                    created_at: note.created_at,
+                    updated_at: cx.now,
+                }
+                update_note(cx.db, updated)?
+                if note.kind == gymclaw.db.models.NoteKind.Owner {
+                    touched_owner = true
+                } else {
+                    touched_learned = true
+                }
+            }
+            "delete" => {
+                gymclaw.tools.deny_unknown_fields("note_batch.delete", op_obj, ["op", "id"])?
+                let id = gymclaw.tools.req_i64_field("note_batch.delete", op_obj, "id")?
+                let _ = cx.db.execute("DELETE FROM agent_note WHERE id = ?1", [gymclaw.db.sqlite.val_int(id)])?
+            }
+            _ => fail gymclaw.error.domain("INVALID_ARGUMENTS", "note_batch: unknown op '$op'")
+        }
+    }
+    if touched_owner {
+        let after = used_at(cx.db, gymclaw.db.models.NoteKind.Owner, cx.now)?
+        let limit = budget(gymclaw.db.models.NoteKind.Owner)
+        if after > before_owner && after > limit {
+            let over = after - limit
+            fail gymclaw.error.domain(
+                "NOTE_BUDGET",
+                "${label(gymclaw.db.models.NoteKind.Owner)} would be at $after/$limit chars after this batch (free at least $over more chars).",
+            )
+        }
+    }
+    if touched_learned {
+        let after = used_at(cx.db, gymclaw.db.models.NoteKind.Learned, cx.now)?
+        let limit = budget(gymclaw.db.models.NoteKind.Learned)
+        if after > before_learned && after > limit {
+            let over = after - limit
+            fail gymclaw.error.domain(
+                "NOTE_BUDGET",
+                "${label(gymclaw.db.models.NoteKind.Learned)} would be at $after/$limit chars after this batch (free at least $over more chars).",
+            )
+        }
+    }
+    let owner_used = used_at(cx.db, gymclaw.db.models.NoteKind.Owner, cx.now)?.to_i64()
+    let learned_used = used_at(cx.db, gymclaw.db.models.NoteKind.Learned, cx.now)?.to_i64()
+    gymclaw.json_util.obj_val([
+        ("ok", gymclaw.json_util.bool_val(true)),
+        ("added_ids", gymclaw.json_util.list_val(move added)),
+        ("owner_used", gymclaw.json_util.i64_val(owner_used)),
+        ("learned_used", gymclaw.json_util.i64_val(learned_used)),
+    ])
+}
+
+pub fn run_note(
+    cx: gymclaw.tools.Ctx,
+    args: std.json.Value,
+) -> std.json.Value needs { std.sys.Fs, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+    let action = gymclaw.tools.req_str_field("note", args, "action")?
+    match action {
+        "add" => run_note_add(cx, args)?
+        "edit" => run_note_edit(cx, args)?
+        "delete" => run_note_delete(cx, args)?
+        "batch" => run_note_batch(cx, args)?
+        _ => fail gymclaw.error.domain("INVALID_ARGUMENTS", "note: unknown action '$action' (expected add, edit, delete or batch)")
+    }
+}
+
+pub fn schema_sql_query() -> std.json.Value {
+    gymclaw.json_util.obj_val([
+        ("type", gymclaw.json_util.str_val("object")),
+        ("required", gymclaw.json_util.list_val([gymclaw.json_util.str_val("sql")])),
+        ("properties", gymclaw.json_util.obj_val([
+            ("sql", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("string"))])),
+        ])),
+    ])
+}
+
+pub fn schema_chat_search() -> std.json.Value {
+    gymclaw.json_util.obj_val([
+        ("type", gymclaw.json_util.str_val("object")),
+        ("required", gymclaw.json_util.list_val([gymclaw.json_util.str_val("query")])),
+        ("properties", gymclaw.json_util.obj_val([
+            ("query", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("string")), ("description", gymclaw.json_util.str_val("Keywords or phrase to search in past owner/coach messages (case-insensitive; space-separated words all match)."))])),
+            ("days", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("integer")), ("description", gymclaw.json_util.str_val("Optional lookback in days (e.g. 30). Omit to search all history."))])),
+        ])),
+    ])
+}
+
+priv fn kind_enum() -> std.json.Value {
+    gymclaw.json_util.obj_val([
+        ("type", gymclaw.json_util.str_val("string")),
+        ("enum", gymclaw.json_util.list_val([gymclaw.json_util.str_val("owner"), gymclaw.json_util.str_val("learned")])),
+        ("description", gymclaw.json_util.str_val("`owner`: lasting preferences, constraints or dated exceptions. `learned`: corrections or multi-week behavioral patterns.")),
+    ])
+}
+
+pub fn schema_note_add() -> std.json.Value {
+    gymclaw.json_util.obj_val([
+        ("type", gymclaw.json_util.str_val("object")),
+        ("required", gymclaw.json_util.list_val([gymclaw.json_util.str_val("kind"), gymclaw.json_util.str_val("text")])),
+        ("properties", gymclaw.json_util.obj_val([
+            ("kind", kind_enum()),
+            ("text", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("string")), ("description", gymclaw.json_util.str_val("One concise line."))])),
+            ("expires_at", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("string")), ("description", gymclaw.json_util.str_val("Optional local expiry `YYYY-MM-DD` for temporary exceptions (auto-drops afterwards)."))])),
+        ])),
+    ])
+}
+
+pub fn schema_note_edit() -> std.json.Value {
+    gymclaw.json_util.obj_val([
+        ("type", gymclaw.json_util.str_val("object")),
+        ("required", gymclaw.json_util.list_val([gymclaw.json_util.str_val("id"), gymclaw.json_util.str_val("text")])),
+        ("properties", gymclaw.json_util.obj_val([
+            ("id", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("integer"))])),
+            ("text", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("string"))])),
+            ("expires_at", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("string")), ("description", gymclaw.json_util.str_val("Optional local expiry date `YYYY-MM-DD` (pass `\"\"` to clear expiry; omit to keep current expiry)."))])),
+        ])),
+    ])
+}
+
+pub fn schema_note_delete() -> std.json.Value {
+    gymclaw.json_util.obj_val([
+        ("type", gymclaw.json_util.str_val("object")),
+        ("required", gymclaw.json_util.list_val([gymclaw.json_util.str_val("id")])),
+        ("properties", gymclaw.json_util.obj_val([
+            ("id", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("integer"))])),
+        ])),
+    ])
+}
+
+pub fn schema_note() -> std.json.Value {
+    let op_item = gymclaw.json_util.obj_val([
+        ("type", gymclaw.json_util.str_val("object")),
+        ("required", gymclaw.json_util.list_val([gymclaw.json_util.str_val("op")])),
+        ("properties", gymclaw.json_util.obj_val([
+            ("op", gymclaw.json_util.obj_val([
+                ("type", gymclaw.json_util.str_val("string")),
+                ("enum", gymclaw.json_util.list_val([gymclaw.json_util.str_val("add"), gymclaw.json_util.str_val("edit"), gymclaw.json_util.str_val("delete")])),
+            ])),
+            ("id", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("integer"))])),
+            ("kind", kind_enum()),
+            ("text", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("string"))])),
+            ("expires_at", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("string"))])),
+        ])),
+    ])
+    gymclaw.json_util.obj_val([
+        ("type", gymclaw.json_util.str_val("object")),
+        ("required", gymclaw.json_util.list_val([gymclaw.json_util.str_val("action")])),
+        ("properties", gymclaw.json_util.obj_val([
+            ("action", gymclaw.json_util.obj_val([
+                ("type", gymclaw.json_util.str_val("string")),
+                ("enum", gymclaw.json_util.list_val([
+                    gymclaw.json_util.str_val("add"),
+                    gymclaw.json_util.str_val("edit"),
+                    gymclaw.json_util.str_val("delete"),
+                    gymclaw.json_util.str_val("batch"),
+                ])),
+            ])),
+            ("kind", kind_enum()),
+            ("text", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("string")), ("description", gymclaw.json_util.str_val("One concise line."))])),
+            ("expires_at", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("string")), ("description", gymclaw.json_util.str_val("Optional local expiry `YYYY-MM-DD` for temporary exceptions (auto-drops afterwards)."))])),
+            ("id", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("integer"))])),
+            ("operations", gymclaw.json_util.obj_val([
+                ("type", gymclaw.json_util.str_val("array")),
+                ("description", gymclaw.json_util.str_val("Atomic list of add/edit/delete operations; the char budget is checked once against the final state.")),
+                ("items", move op_item),
+            ])),
+        ])),
+    ])
+}
+
+pub fn tools() -> Vec<gymclaw.tools.ToolDef> {
+    [
+        gymclaw.tools.ToolDef {
+            name: "sql_query",
+            description: "Read-only SQL SELECT against the gymclaw DB (max 200 rows; `PRAGMA table_info(<table>)` for columns). Timestamps are UTC in WHERE, localized in results. `lift_history` has finished workouts with reps and e1RM.",
+            listed: gymclaw.tools.Listed.Always,
+            schema: schema_sql_query(),
+        },
+        gymclaw.tools.ToolDef {
+            name: "chat_search",
+            description: "Search past owner and coach messages (excludes reminders, cards, sets and system events). Use for \"what did I say about…\", past preferences or context that scrolled out of recent chat.",
+            listed: gymclaw.tools.Listed.Always,
+            schema: schema_chat_search(),
+        },
+        gymclaw.tools.ToolDef {
+            name: "note",
+            description: "Add, edit, delete or atomically batch-update remembered notes included in every prompt (kind owner or learned; ids are shown with the notes). Use `expires_at` (YYYY-MM-DD) for temporary exceptions so they auto-expire, and `batch` to condense and add in one call.",
+            listed: gymclaw.tools.Listed.Always,
+            schema: schema_note(),
+        },
+        gymclaw.tools.ToolDef {
+            name: "note_add",
+            description: "Remember something for every future conversation (it goes into your instructions). Each kind has a character budget, shown with the notes; when it's full, use `note` action `batch` to condense and add atomically.",
+            listed: gymclaw.tools.Listed.Never,
+            schema: schema_note_add(),
+        },
+        gymclaw.tools.ToolDef {
+            name: "note_edit",
+            description: "Rewrite a note (ids are shown with the notes in your instructions).",
+            listed: gymclaw.tools.Listed.Never,
+            schema: schema_note_edit(),
+        },
+        gymclaw.tools.ToolDef {
+            name: "note_delete",
+            description: "Forget a note that is wrong or outdated.",
+            listed: gymclaw.tools.Listed.Never,
+            schema: schema_note_delete(),
+        },
+    ]
+}
+
+pub fn call_tool(
+    cx: gymclaw.tools.Ctx,
+    name: str,
+    args: std.json.Value,
+) -> Option<std.json.Value> needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+    match name {
+        "sql_query" => .Some(run_sql_query(cx, args)?)
+        "chat_search" => .Some(run_chat_search(cx, args)?)
+        "note" => .Some(run_note(cx, args)?)
+        "note_add" => .Some(run_note_add(cx, args)?)
+        "note_edit" => .Some(run_note_edit(cx, args)?)
+        "note_delete" => .Some(run_note_delete(cx, args)?)
+        _ => .None
+    }
+}
+
+priv fn repeat_str(s: str, count: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() * count)
+    for _i in 0..count {
+        out.push_str(s)
+    }
+    try { out.to_str()? } catch { _ => "" }
+}
+
+test "query is read-only and capped" {
+    provide { std.sys.Host, gymclaw.db.sqlite.Sqlite3, std.Unsafe } {
+        let db = gymclaw.db.test_db()?
+        defer db.close()
+        let cx = gymclaw.tools.Ctx.test(db, gymclaw.time.Ts.now(), "r", "/tmp")
+        let bad_stmts = [
+            "DELETE FROM agent_note RETURNING id",
+            "INSERT INTO agent_note (kind, text, created_at, updated_at) VALUES ('owner','hi','2026-01-01T00:00:00','2026-01-01T00:00:00')",
+            "UPDATE user_profile SET timezone = 'UTC'",
+            "DELETE FROM user_profile",
+            "DROP TABLE user_profile",
+            "PRAGMA query_only=OFF",
+            "ATTACH DATABASE ':memory:' AS other",
+        ]
+        for i in 0..bad_stmts.len() {
+            let code = try {
+                let _ = run_sql_query(cx, gymclaw.json_util.obj_val([("sql", gymclaw.json_util.str_val(bad_stmts[i]))]))?
+                ""
+            } catch {
+                e => e.code()
+            }
+            assert code == "NOT_READ_ONLY" || code == "INVALID_SQL"
+        }
+        assert db.query_i64("SELECT count(*) FROM agent_note", [])? == 0
+
+        let secret_code = try {
+            let _ = run_sql_query(cx, gymclaw.json_util.obj_val([("sql", gymclaw.json_util.str_val("SELECT * FROM personal_calendar_state"))]))?
+            ""
+        } catch {
+            e => e.code()
+        }
+        assert secret_code == "INVALID_SQL"
+
+        let rec = run_sql_query(cx, gymclaw.json_util.obj_val([("sql", gymclaw.json_util.str_val("WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM n WHERE x<201) SELECT x FROM n"))]))?
+        assert gymclaw.json_util.get_bool(rec, "truncated") == .Some(true)
+        match rec.get_view("rows") {
+            .Some(.List { items }) => assert items.len() == 200
+            _ => assert false
+        }
+
+        let master = run_sql_query(cx, gymclaw.json_util.obj_val([("sql", gymclaw.json_util.str_val("SELECT name FROM sqlite_master"))]))?
+        match master.get_view("rows") {
+            .Some(.List { items }) => assert items.len() > 0
+            _ => assert false
+        }
+
+        let guessed = try {
+            let _ = run_sql_query(cx, gymclaw.json_util.obj_val([("sql", gymclaw.json_util.str_val("SELECT start_time FROM planned_session"))]))?
+            ""
+        } catch {
+            e => e.message()
+        }
+        assert guessed.contains("planned_session(") && guessed.contains("planned_start_at") && !guessed.contains("set_log(")
+
+        let missing = try {
+            let _ = run_sql_query(cx, gymclaw.json_util.obj_val([("sql", gymclaw.json_util.str_val("SELECT * FROM sessions"))]))?
+            ""
+        } catch {
+            e => e.message()
+        }
+        assert missing.contains("set_log(") && !missing.contains("personal_calendar_state")
+    }
+}
+
+test "notes stay within budget but can always shrink" {
+    provide { std.sys.Host, gymclaw.db.sqlite.Sqlite3, std.Unsafe } {
+        let db = gymclaw.db.test_db()?
+        defer db.close()
+        let now = gymclaw.time.Ts.parse("2026-12-20T12:00:00Z", .None)?
+        let cx = gymclaw.tools.Ctx.test(db, now, "r", "/tmp")
+        let limit = budget(gymclaw.db.models.NoteKind.Learned)
+        let r1 = run_note_add(cx, gymclaw.json_util.obj_val([
+            ("kind", gymclaw.json_util.str_val("learned")),
+            ("text", gymclaw.json_util.str_val(repeat_str("a", limit - 10))),
+        ]))?
+        let id = gymclaw.json_util.get_i64(r1, "id") ?? 0
+        let _ = run_note_add(cx, gymclaw.json_util.obj_val([
+            ("kind", gymclaw.json_util.str_val("learned")),
+            ("text", gymclaw.json_util.str_val(repeat_str("b", 10))),
+        ]))?
+        let full_err = try {
+            let _ = run_note_add(cx, gymclaw.json_util.obj_val([
+                ("kind", gymclaw.json_util.str_val("learned")),
+                ("text", gymclaw.json_util.str_val("c")),
+            ]))?
+            ("", "")
+        } catch {
+            e => (e.code(), e.message())
+        }
+        let (fc, fm) = full_err
+        assert fc == "NOTE_BUDGET"
+        assert fm.contains("$limit/$limit")
+        assert fm.contains("batch")
+
+        // Owner notes have their own budget
+        let _ = run_note_add(cx, gymclaw.json_util.obj_val([
+            ("kind", gymclaw.json_util.str_val("owner")),
+            ("text", gymclaw.json_util.str_val("Trains at noon")),
+        ]))?
+
+        // Atomic batch can condense and add in one call even when full
+        let _ = run_note_batch(cx, gymclaw.json_util.obj_val([
+            ("operations", gymclaw.json_util.list_val([
+                gymclaw.json_util.obj_val([
+                    ("op", gymclaw.json_util.str_val("edit")),
+                    ("id", gymclaw.json_util.i64_val(id)),
+                    ("text", gymclaw.json_util.str_val(repeat_str("a", 100))),
+                ]),
+                gymclaw.json_util.obj_val([
+                    ("op", gymclaw.json_util.str_val("add")),
+                    ("kind", gymclaw.json_util.str_val("learned")),
+                    ("text", gymclaw.json_util.str_val("c")),
+                ]),
+            ])),
+        ]))?
+
+        // Over budget already: shrinking still works, growing doesn't
+        let _ = db.execute("UPDATE agent_note SET text = ?1 WHERE id = ?2", [gymclaw.db.sqlite.val_text(repeat_str("a", limit)), gymclaw.db.sqlite.val_int(id)])?
+        let grow_code = try {
+            let _ = run_note_edit(cx, gymclaw.json_util.obj_val([
+                ("id", gymclaw.json_util.i64_val(id)),
+                ("text", gymclaw.json_util.str_val(repeat_str("a", limit + 1))),
+            ]))?
+            ""
+        } catch {
+            e => e.code()
+        }
+        assert grow_code == "NOTE_BUDGET"
+        let _ = run_note_edit(cx, gymclaw.json_util.obj_val([
+            ("id", gymclaw.json_util.i64_val(id)),
+            ("text", gymclaw.json_util.str_val(repeat_str("a", limit - 1))),
+        ]))?
+
+        // Expired notes drop out of active_notes and free budget automatically
+        let _ = run_note_add(cx, gymclaw.json_util.obj_val([
+            ("kind", gymclaw.json_util.str_val("owner")),
+            ("text", gymclaw.json_util.str_val("Holiday week")),
+            ("expires_at", gymclaw.json_util.str_val("2026-12-19")),
+        ]))?
+        let active = active_notes(db, now)?
+        let has_holiday = false
+        for i in 0..active.len() {
+            if active[i].text == "Holiday week" {
+                has_holiday = true
+            }
+        }
+        assert !has_holiday
+        assert gymclaw.domain.weekly.prune_expired_notes(db, now)? == 1
+    }
+}
+
+test "chat_search finds owner messages and ignores system noise" {
+    provide { std.sys.Host, gymclaw.db.sqlite.Sqlite3, std.Unsafe } {
+        let db = gymclaw.db.test_db()?
+        defer db.close()
+        let now = gymclaw.time.Ts.parse("2026-12-20T12:00:00Z", .None)?
+        let cx = gymclaw.tools.Ctx.test(db, now, "r", "/tmp")
+        let _ = db.execute(
+            "INSERT INTO chat_message (at, role, text, telegram_message_id, meta_json) VALUES (?1, ?2, ?3, NULL, ?4)",
+            [gymclaw.db.sqlite.val_ts(now.hours(-48)), gymclaw.db.sqlite.val_text("owner"), gymclaw.db.sqlite.val_text("I want two cardio sessions per week"), gymclaw.db.sqlite.val_text("{}")],
+        )?
+        let _ = db.execute(
+            "INSERT INTO chat_message (at, role, text, telegram_message_id, meta_json) VALUES (?1, ?2, ?3, NULL, ?4)",
+            [gymclaw.db.sqlite.val_ts(now.hours(-24)), gymclaw.db.sqlite.val_text("bot"), gymclaw.db.sqlite.val_text("Background events cardio noise"), gymclaw.db.sqlite.val_text("{\"kind\":\"agent_event\"}")],
+        )?
+        let _ = db.execute(
+            "INSERT INTO chat_message (at, role, text, telegram_message_id, meta_json) VALUES (?1, ?2, ?3, NULL, ?4)",
+            [gymclaw.db.sqlite.val_ts(now.hours(-12)), gymclaw.db.sqlite.val_text("assistant"), gymclaw.db.sqlite.val_text("Vitamins cardio trigger"), gymclaw.db.sqlite.val_text("{\"kind\":\"trigger_reminder\"}")],
+        )?
+        let res = run_chat_search(cx, gymclaw.json_util.obj_val([
+            ("query", gymclaw.json_util.str_val("two cardio")),
+            ("days", gymclaw.json_util.i64_val(7)),
+        ]))?
+        assert gymclaw.json_util.get_i64(res, "count") == .Some(1)
+        match res.get_view("matches") {
+            .Some(.List { items }) => {
+                let text = gymclaw.json_util.get_str(items[0], "text") ?? ""
+                assert text.contains("two cardio")
+            }
+            _ => assert false
+        }
+    }
+}
+
+test "sql_query masks ics_token and hides it from schema" {
+    provide { std.sys.Host, gymclaw.db.sqlite.Sqlite3, std.Unsafe } {
+        let tmp = std.r#test.TempDir.with_prefix("gymclaw-meta-")?
+        defer { try { tmp.close()? } catch { _ => {} } }
+        let db_path = std.path.join(tmp.path(), "test.db")
+        let db = gymclaw.db.open(db_path)?
+        defer db.close()
+        gymclaw.db.migrate(db)?
+        let _ = gymclaw.domain.profile.get_profile(db)?
+        let token = "secret-ics-token-value"
+        let _ = db.execute("UPDATE user_profile SET ics_token = ?1 WHERE id = 1", [gymclaw.db.sqlite.val_text(token)])?
+        let cx = gymclaw.tools.Ctx.test(db, gymclaw.time.Ts.now(), "r1", tmp.path())
+        let direct = run_sql_query(cx, gymclaw.json_util.obj_val([("sql", gymclaw.json_util.str_val("SELECT ics_token FROM user_profile"))]))?
+        match direct.get_view("rows") {
+            .Some(.List { items }) => {
+                assert items.len() == 1
+                match items[0] {
+                    .List { items: row } => assert row.len() == 1 && row[0] == std.json.Value.Null
+                    _ => assert false
+                }
+            }
+            _ => assert false
+        }
+        let star = run_sql_query(cx, gymclaw.json_util.obj_val([("sql", gymclaw.json_util.str_val("SELECT * FROM user_profile"))]))?
+        assert !("$star").contains(token)
+        let tables = schema(db)?
+        let user_cols = ""
+        for i in 0..tables.len() {
+            let (t, line) = tables[i]
+            if t == "user_profile" {
+                user_cols = line.clone()
+            }
+        }
+        assert !user_cols.is_empty() && !user_cols.contains("ics_token")
+    }
+}

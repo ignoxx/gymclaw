@@ -1,0 +1,588 @@
+/// Typed LLM tools & consolidated dispatch, shared by the agent and CLI (`gymclaw call <name> '<json>'`).
+namespace gymclaw.tools
+
+/// Whether the model is offered a tool. A hidden tool still runs when called by name;
+/// it just stops costing context on every call.
+@derive(Copy, Eq, Hash, Show)
+pub enum Listed {
+    Always
+    /// A read the state snapshot or `sql_query` already covers.
+    Never
+    /// Only until setup is finished; setup never restarts.
+    InSetup
+}
+
+/// Side effects a tool wants rendered after the transaction commits.
+@derive(Eq, Show)
+pub enum Effect {
+    Coach(gymclaw.domain.view.CoachView)
+}
+
+/// What a tool call runs with. Runs inside one transaction: an error rolls everything back.
+pub struct Ctx {
+    pub db: gymclaw.db.sqlite.Connection
+    pub now: gymclaw.time.Ts
+    /// Idempotency key for mutations, derived by the caller (Telegram message id + call index, or CLI).
+    pub request_id: str
+    pub data_dir: str
+    /// Delivery recipient (Telegram chat id) for initializing runtime settings without reading env vars.
+    pub recipient: Option<str>
+    /// Messages the tool wants shown (coach cards); rendered after the transaction commits.
+    pub effects: Vec<Effect>
+}
+
+pub fn Ctx.new(
+    db: gymclaw.db.sqlite.Connection,
+    now: gymclaw.time.Ts,
+    request_id: str,
+    data_dir: str,
+    recipient: Option<str>,
+) -> Ctx {
+    Ctx {
+        db: gymclaw.db.sqlite.Connection { handle: db.handle },
+        now,
+        request_id: request_id.clone(),
+        data_dir: data_dir.clone(),
+        recipient: recipient.clone(),
+        effects: [],
+    }
+}
+
+pub fn Ctx.test(
+    db: gymclaw.db.sqlite.Connection,
+    now: gymclaw.time.Ts,
+    request_id: str,
+    data_dir: str,
+) -> Ctx {
+    Ctx.new(db, now, request_id, data_dir, .None)
+}
+
+/// A call from a background turn (event or trigger wake, request ids `event-…`).
+pub fn Ctx.background(cx: Ctx) -> bool {
+    cx.request_id.starts_with("event-")
+}
+
+/// A time argument: owner-local unless the text has an offset.
+pub fn Ctx.local(
+    cx: Ctx,
+    text: str,
+) -> gymclaw.time.Ts needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+    let tz = gymclaw.domain.profile.get_profile(cx.db)?.tz()
+    gymclaw.time.Ts.parse(text, .Some(tz))?
+}
+
+pub fn Ctx.local_opt(
+    cx: Ctx,
+    text: Option<str>,
+) -> Option<gymclaw.time.Ts> needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+    match text {
+        .Some(t) => .Some(cx.local(t)?)
+        .None => .None
+    }
+}
+
+/// Resolve a user-supplied path confined to `data_dir/<subdir>`.
+pub fn Ctx.confined_path(
+    cx: Ctx,
+    subdir: str,
+    path: str,
+    code: str,
+    kind: str,
+) -> str needs { std.sys.Fs } fails { gymclaw.error.Error } {
+    let dir_opt: Option<str> = try {
+        Option<str>.Some(std.path.resolve(std.path.join(cx.data_dir, subdir))?)
+    } catch {
+        _ => Option<str>.None
+    }
+    let resolved_opt: Option<str> = try {
+        Option<str>.Some(std.path.resolve(path)?)
+    } catch {
+        _ => Option<str>.None
+    }
+    if dir_opt is .Some(d) {
+        if resolved_opt is .Some(p) {
+            if std.path.is_under_in(std.path.host_flavor(), p, d) {
+                return p
+            }
+        }
+    }
+    fail gymclaw.error.domain(code, "Pass the path of a $kind the owner sent (${cx.data_dir}/$subdir/…)")
+}
+
+/// A `YYYY-MM-DD` date argument.
+pub fn date(text: str) -> std.time.Date fails { gymclaw.error.Error } {
+    let t = text.trim()
+    try {
+        std.time.parse_date(t)?
+    } catch {
+        _ => fail gymclaw.error.domain("INVALID_DATE", "Not a date (YYYY-MM-DD): $text")
+    }
+}
+
+/// ASCII lowercase helper shared across tool modules.
+pub fn to_lower_ascii(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    try { out.to_str()? } catch { _ => s.clone() }
+}
+
+/// Reject unknown keys on strict tool argument objects.
+pub fn deny_unknown_fields(
+    tool: str,
+    args: std.json.Value,
+    allowed: [str],
+) fails { gymclaw.error.Error } {
+    match args {
+        .Object { keys, .. } => {
+            for i in 0..keys.len() {
+                let k = keys[i]
+                let ok = false
+                for j in 0..allowed.len() {
+                    if k == allowed[j] {
+                        ok = true
+                        break
+                    }
+                }
+                if !ok {
+                    fail gymclaw.error.domain("INVALID_ARGUMENTS", "$tool: unknown field '$k'")
+                }
+            }
+        }
+        _ => fail gymclaw.error.domain("INVALID_ARGUMENTS", "$tool: arguments must be a JSON object")
+    }
+}
+
+pub fn req_str_field(tool: str, args: std.json.Value, field: str) -> str fails { gymclaw.error.Error } {
+    match args.get_view(field) {
+        .Some(.Str { value }) => value.clone()
+        .Some(_) => fail gymclaw.error.domain("INVALID_ARGUMENTS", "$tool: field '$field' must be a string")
+        .None => fail gymclaw.error.domain("INVALID_ARGUMENTS", "$tool: missing required field '$field'")
+    }
+}
+
+pub fn opt_str_field(tool: str, args: std.json.Value, field: str) -> Option<str> fails { gymclaw.error.Error } {
+    match args.get_view(field) {
+        .None => .None
+        .Some(.Null) => .None
+        .Some(.Str { value }) => .Some(value.clone())
+        .Some(_) => fail gymclaw.error.domain("INVALID_ARGUMENTS", "$tool: field '$field' must be a string")
+    }
+}
+
+pub fn req_i64_field(tool: str, args: std.json.Value, field: str) -> i64 fails { gymclaw.error.Error } {
+    match args.get_view(field) {
+        .Some(v) => match v.as_i64() {
+            .Some(n) => n
+            .None => fail gymclaw.error.domain("INVALID_ARGUMENTS", "$tool: field '$field' must be an integer")
+        }
+        .None => fail gymclaw.error.domain("INVALID_ARGUMENTS", "$tool: missing required field '$field'")
+    }
+}
+
+pub fn opt_i64_field(tool: str, args: std.json.Value, field: str) -> Option<i64> fails { gymclaw.error.Error } {
+    match args.get_view(field) {
+        .None => .None
+        .Some(.Null) => .None
+        .Some(v) => match v.as_i64() {
+            .Some(n) => .Some(n)
+            .None => fail gymclaw.error.domain("INVALID_ARGUMENTS", "$tool: field '$field' must be an integer")
+        }
+    }
+}
+
+pub fn opt_f64_field(tool: str, args: std.json.Value, field: str) -> Option<f64> fails { gymclaw.error.Error } {
+    match args.get_view(field) {
+        .None => .None
+        .Some(.Null) => .None
+        .Some(v) => match v.as_f64() {
+            .Some(x) => .Some(x)
+            .None => fail gymclaw.error.domain("INVALID_ARGUMENTS", "$tool: field '$field' must be a number")
+        }
+    }
+}
+
+pub fn req_bool_field(tool: str, args: std.json.Value, field: str) -> bool fails { gymclaw.error.Error } {
+    match args.get_view(field) {
+        .Some(.Bool { value }) => value
+        .Some(_) => fail gymclaw.error.domain("INVALID_ARGUMENTS", "$tool: field '$field' must be a boolean")
+        .None => fail gymclaw.error.domain("INVALID_ARGUMENTS", "$tool: missing required field '$field'")
+    }
+}
+
+pub fn opt_bool_field(tool: str, args: std.json.Value, field: str) -> Option<bool> fails { gymclaw.error.Error } {
+    match args.get_view(field) {
+        .None => .None
+        .Some(.Null) => .None
+        .Some(.Bool { value }) => .Some(value)
+        .Some(_) => fail gymclaw.error.domain("INVALID_ARGUMENTS", "$tool: field '$field' must be a boolean")
+    }
+}
+
+/// Tool definition metadata and JSON Schema (inlined, root `type: "object"`, no `$ref`s or top-level `oneOf`).
+pub struct ToolDef {
+    pub name: str
+    pub description: str
+    pub listed: Listed
+    pub schema: std.json.Value
+}
+
+pub fn openai_spec(t: ToolDef) -> std.json.Value {
+    gymclaw.json_util.obj_val([
+        ("type", gymclaw.json_util.str_val("function")),
+        ("function", gymclaw.json_util.obj_val([
+            ("name", gymclaw.json_util.str_val(t.name.clone())),
+            ("description", gymclaw.json_util.str_val(t.description.clone())),
+            ("parameters", t.schema.clone()),
+        ])),
+    ])
+}
+
+pub fn all() -> Vec<ToolDef> {
+    let out: Vec<ToolDef> = []
+    let groups: Vec<Vec<ToolDef>> = [
+        gymclaw.tools.plan.tools(),
+        gymclaw.tools.train.tools(),
+        gymclaw.tools.exercises.tools(),
+        gymclaw.tools.meta.tools(),
+        gymclaw.tools.ops.tools(),
+        gymclaw.tools.extensions.tools(),
+    ]
+    for g in 0..groups.len() {
+        let items = groups[g]
+        for i in 0..items.len() {
+            out.push(ToolDef {
+                name: items[i].name.clone(),
+                description: items[i].description.clone(),
+                listed: items[i].listed,
+                schema: items[i].schema.clone(),
+            })
+        }
+    }
+    out
+}
+
+pub fn list_tools() -> Vec<ToolDef> {
+    all()
+}
+
+/// Tools offered to the model based on whether onboarding setup is finished.
+pub fn offered_tools(setup_done: bool) -> Vec<ToolDef> {
+    let items = all()
+    let out: Vec<ToolDef> = []
+    for i in 0..items.len() {
+        let include = match items[i].listed {
+            .Always => true
+            .Never => false
+            .InSetup => !setup_done
+        }
+        if include {
+            out.push(ToolDef {
+                name: items[i].name.clone(),
+                description: items[i].description.clone(),
+                listed: items[i].listed,
+                schema: items[i].schema.clone(),
+            })
+        }
+    }
+    out
+}
+
+/// Consolidated tool dispatch. Every error (argument parsing or domain rule) passes through `guide`.
+pub fn call(
+    mut cx: Ctx,
+    name: str,
+    args: std.json.Value,
+) -> std.json.Value needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+    let norm_args = match args {
+        .Null => gymclaw.json_util.empty_obj()
+        other => other
+    }
+    let res = try {
+        let dispatched: Option<std.json.Value> = match gymclaw.tools.plan.call_tool(cx, name, norm_args)? {
+            .Some(v) => .Some(move v)
+            .None => match gymclaw.tools.train.call_tool(mut cx, name, norm_args)? {
+                .Some(v) => .Some(move v)
+                .None => match gymclaw.tools.exercises.call_tool(mut cx, name, norm_args)? {
+                    .Some(v) => .Some(move v)
+                    .None => match gymclaw.tools.meta.call_tool(cx, name, norm_args)? {
+                        .Some(v) => .Some(move v)
+                        .None => match gymclaw.tools.ops.call_tool(cx, name, norm_args)? {
+                            .Some(v) => .Some(move v)
+                            .None => gymclaw.tools.extensions.call_tool(cx, name, norm_args)?
+                        }
+                    }
+                }
+            }
+        }
+        Result<Option<std.json.Value>, gymclaw.error.Error>.Ok(move dispatched)
+    } catch {
+        e => Result<Option<std.json.Value>, gymclaw.error.Error>.Err(e)
+    }
+    match res {
+        .Ok(.Some(v)) => v
+        .Ok(.None) => {
+            let tools = all()
+            let names: Vec<str> = Vec.with_capacity(tools.len())
+            for i in 0..tools.len() {
+                names.push(tools[i].name.clone())
+            }
+            let joined = std.text.join(names, ", ")
+            fail gymclaw.error.domain("UNKNOWN_TOOL", "No tool $name. Tools: $joined")
+        }
+        .Err(e) => fail guide(name, e)
+    }
+}
+
+priv fn indent_str(depth: u64) -> str {
+    let out = ""
+    for _i in 0..depth {
+        out.push("  ")
+    }
+    out
+}
+
+/// Short type of one schema field: `string`, `integer`, or `one of "A"|"B"` for enums.
+priv fn kind(spec: std.json.Value) -> str {
+    let variants: Vec<std.json.Value> = []
+    if spec.get_view("anyOf") is .Some(.List { items }) {
+        for i in 0..items.len() {
+            variants.push(items[i].clone())
+        }
+    }
+    if spec.get_view("oneOf") is .Some(.List { items }) {
+        for i in 0..items.len() {
+            variants.push(items[i].clone())
+        }
+    }
+    let sources: Vec<std.json.Value> = [spec.clone()]
+    for i in 0..variants.len() {
+        sources.push(variants[i].clone())
+    }
+    let values: Vec<str> = []
+    for i in 0..sources.len() {
+        if sources[i].get_view("enum") is .Some(.List { items }) {
+            for j in 0..items.len() {
+                if items[j] != std.json.Value.Null {
+                    values.push("${items[j]}")
+                }
+            }
+        }
+        if sources[i].get_view("const") is .Some(c) {
+            if c != std.json.Value.Null {
+                values.push("$c")
+            }
+        }
+    }
+    if !values.is_empty() {
+        let joined = std.text.join(values, "|")
+        return "one of $joined"
+    }
+    let types: Vec<str> = []
+    for i in 0..sources.len() {
+        match sources[i].get_view("type") {
+            .Some(.Str { value }) => {
+                if value != "null" {
+                    types.push(value.clone())
+                }
+            }
+            .Some(.List { items }) => {
+                for j in 0..items.len() {
+                    if items[j].as_str() is .Some(t) {
+                        if t != "null" {
+                            types.push(move t)
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if types.is_empty() { "any" } else { std.text.join(types, "|") }
+}
+
+/// The argument list of a tool schema, one line per field, nested objects indented.
+priv fn usage(schema: std.json.Value, depth: u64) -> str {
+    let req: Set<str> = Set.new()
+    if schema.get_view("required") is .Some(.List { items }) {
+        for i in 0..items.len() {
+            if items[i].as_str() is .Some(s) {
+                let _ = req.insert(move s)
+            }
+        }
+    }
+    let pad = indent_str(depth)
+    match schema.get_view("properties") {
+        .Some(.Object { keys, values }) => {
+            if keys.len() == 0 {
+                return "$pad(no arguments)"
+            }
+            let lines: Vec<str> = []
+            for i in 0..keys.len() {
+                let field = keys[i]
+                let spec = values[i]
+                let need = if req.contains(field) { "required" } else { "optional" }
+                let desc = match gymclaw.json_util.get_str(spec, "description") {
+                    .Some(d) => ": ${d.replace("\n", " ")}"
+                    .None => ""
+                }
+                lines.push("$pad- $field (${kind(spec)}, $need)$desc")
+                if spec.get_view("properties") is .Some(_) {
+                    lines.push(usage(spec, depth + 1))
+                }
+            }
+            std.text.join(lines, "\n")
+        }
+        _ => "$pad(no arguments)"
+    }
+}
+
+/// Turns a failed call's error into one the model can act on: what to do next, plus the tool's usage.
+pub fn guide(name: str, e: gymclaw.error.Error) -> gymclaw.error.Error {
+    let code = e.code()
+    let system = code == "DATABASE_ERROR"
+        || code == "NETWORK_ERROR"
+        || code == "IO_ERROR"
+        || code == "INTERNAL"
+        || code == "TELEGRAM_ERROR"
+        || code.ends_with("_UNAVAILABLE")
+    let next = if system {
+        "A system problem, not a wrong call: don't retry it this turn. Tell the owner what didn't happen."
+    } else {
+        let lookup = if code.ends_with("_NOT_FOUND") || code == "SESSION_AMBIGUOUS" {
+            "Look the id up (sql_query, get_week) instead of guessing it. "
+        } else {
+            ""
+        }
+        let tools = all()
+        let usage_str = ""
+        for i in 0..tools.len() {
+            if tools[i].name == name {
+                usage_str = "\nUsage of $name:\n${usage(tools[i].schema, 0)}"
+                break
+            }
+        }
+        "${lookup}Fix the call, use another tool, or ask the owner; don't repeat it unchanged.$usage_str"
+    }
+    gymclaw.error.domain(code, "${e.message()}\n$next")
+}
+
+priv fn schema_has_property(schema: std.json.Value, key: str) -> bool {
+    if schema.get_view("properties") is .Some(.Object { keys, .. }) {
+        for i in 0..keys.len() {
+            if keys[i] == key {
+                return true
+            }
+        }
+    }
+    match schema {
+        .Object { values, .. } => {
+            for i in 0..values.len() {
+                if schema_has_property(values[i], key) {
+                    return true
+                }
+            }
+            false
+        }
+        .List { items } => {
+            for i in 0..items.len() {
+                if schema_has_property(items[i], key) {
+                    return true
+                }
+            }
+            false
+        }
+        _ => false
+    }
+}
+
+test "errors say what to do next" {
+    let wrong = guide("session_update", gymclaw.error.domain("SESSION_NOT_FOUND", "Unknown session")).message()
+    assert wrong.contains("Look the id up") && wrong.contains("- session_id (string, required)")
+
+    let down = guide("crowd_forecast", gymclaw.error.domain("GYM_API_UNAVAILABLE", "No source")).message()
+    assert down.contains("don't retry") && !down.contains("Usage")
+
+    let blocked = guide("workout", gymclaw.error.domain("AVAILABILITY_BLOCKED", "Block")).message()
+    assert !blocked.contains("don't retry")
+}
+
+test "offered tools have object schemas and consolidated dispatch works" {
+    provide { std.sys.Host, gymclaw.db.sqlite.Sqlite3, std.Unsafe } {
+        let flags = [false, true]
+        for f in 0..flags.len() {
+            let offered = offered_tools(flags[f])
+            for i in 0..offered.len() {
+                let spec = openai_spec(offered[i])
+                let func = match spec.get_view("function") {
+                    .Some(v) => v.to_owned()
+                    .None => gymclaw.json_util.empty_obj()
+                }
+                let params = match func.get_view("parameters") {
+                    .Some(v) => v.to_owned()
+                    .None => gymclaw.json_util.empty_obj()
+                }
+                assert gymclaw.json_util.get_str(params, "type") == .Some("object")
+                assert params.get_view("oneOf") is .None
+            }
+        }
+        let offered_ready = offered_tools(true)
+        let names: Set<str> = Set.new()
+        let total_chars: u64 = 0
+        for i in 0..offered_ready.len() {
+            let _ = names.insert(offered_ready[i].name.clone())
+            let spec = openai_spec(offered_ready[i])
+            total_chars += ("$spec").len()
+        }
+        let required = ["note", "chat_search", "week_set", "delivery", "runtime", "extension", "crowd", "personal_calendar", "template", "body"]
+        for i in 0..required.len() {
+            assert names.contains(required[i])
+        }
+        assert total_chars < 23000
+
+        // Smoke-test consolidated dispatch
+        let db = gymclaw.db.test_db()?
+        defer db.close()
+        let tpl = gymclaw.domain.templates.TemplateDef.from_json(gymclaw.json_util.obj_val([
+            ("id", gymclaw.json_util.str_val("short")),
+            ("name", gymclaw.json_util.str_val("Short")),
+            ("exercises", gymclaw.json_util.list_val([
+                gymclaw.json_util.obj_val([
+                    ("id", gymclaw.json_util.str_val("bench-press")),
+                    ("name", gymclaw.json_util.str_val("Bench Press")),
+                    ("role", gymclaw.json_util.str_val("press")),
+                    ("guide_id", gymclaw.json_util.str_val("barbell-bench-press")),
+                    ("target_weight", gymclaw.json_util.f64_val(60.0)),
+                ]),
+            ])),
+        ]))?
+        let _ = gymclaw.domain.templates.upsert_template(db, tpl)?
+        let cx = Ctx.test(db, gymclaw.time.Ts.now(), "t1", "/tmp")
+        let _ = call(mut cx, "template", gymclaw.json_util.obj_val([("action", gymclaw.json_util.str_val("get")), ("template_id", gymclaw.json_util.str_val("short"))]))?
+        let _ = call(mut cx, "body", gymclaw.json_util.obj_val([
+            ("action", gymclaw.json_util.str_val("log")),
+            ("entries", gymclaw.json_util.list_val([gymclaw.json_util.obj_val([("kg", gymclaw.json_util.f64_val(80.0))])])),
+        ]))?
+        let _ = call(mut cx, "note", gymclaw.json_util.obj_val([
+            ("action", gymclaw.json_util.str_val("add")),
+            ("kind", gymclaw.json_util.str_val("owner")),
+            ("text", gymclaw.json_util.str_val("test")),
+        ]))?
+        let _ = call(mut cx, "crowd", gymclaw.json_util.obj_val([("action", gymclaw.json_util.str_val("status"))]))?
+        let _ = call(mut cx, "personal_calendar", gymclaw.json_util.obj_val([("action", gymclaw.json_util.str_val("status"))]))?
+    }
+}
+
+test "tool schemas enforce boundary invariants" {
+    let tools = all()
+    for i in 0..tools.len() {
+        assert !schema_has_property(tools[i].schema, "request_id")
+        assert !tools[i].name.contains("sql") || tools[i].name == "sql_query"
+    }
+}
