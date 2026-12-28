@@ -707,8 +707,11 @@ pub fn main() -> u8 {
         gymclaw.db.sqlite.Sqlite3,
         gymclaw.agent.turnlog.SqliteSession,
     } {
-        let args = std.os.args()
-        dispatch(args.view_of())
+        let proxy_env = gymclaw.providers.proxy.ProxyEnv.from_env()
+        provide { gymclaw.providers.proxy.EnvProxy(proxy_env) } {
+            let args = std.os.args()
+            dispatch(args.view_of())
+        }
     }
 }
 

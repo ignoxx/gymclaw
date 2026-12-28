@@ -6,6 +6,8 @@ Package {
         Dep { name: "regex", source: .Blood }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "http.tls", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+        Dep { name: "tls.io", source: .Blood, caps: [.Fs, .Net] }
         Dep { name: "image", source: .Blood }
     ]
     test_deps: [
@@ -13,8 +15,6 @@ Package {
     ]
     grants: [
         Grant { via: ["http", "schedule"], caps: [.Clock] }
-        Grant { via: ["http", "tls"], caps: [.Fs] }
-        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
     ]
     ffi: Ffi {
         symbols: ["sqlite3_*", "sqlite3session_*", "sqlite3changeset_*", "gymclaw_sqlite_*"]
