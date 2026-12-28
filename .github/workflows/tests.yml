@@ -1,22 +1,13 @@
 name: Tests
 
-# Feature branches run once, via their PR. main runs again after a merge; a pass publishes the image (image.yml).
 on:
   push:
     branches: [main]
   pull_request:
 
-# A newer push to the same branch/PR supersedes the run in flight.
 concurrency:
   group: tests-${{ github.ref }}
   cancel-in-progress: true
-
-env:
-  # Debug info is never read in CI; skipping it shortens every compile and shrinks the cache.
-  CARGO_PROFILE_DEV_DEBUG: 0
-  CARGO_INCREMENTAL: 0
-  # lld links the test binary much faster than GNU ld.
-  RUSTFLAGS: -C link-arg=-fuse-ld=lld
 
 permissions:
   contents: read
@@ -26,11 +17,6 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt
-      - run: cargo fmt --check
-      # Every shell script: deploy, the egress proxy, the hooks and the bash scripts in scripts/.
       - run: shellcheck -S warning deploy/*.sh deploy/egress/*.sh .githooks/* $(grep -lx '#!/usr/bin/env bash' scripts/*)
       - uses: actions/cache@v4
         with:
@@ -41,48 +27,32 @@ jobs:
           node --check web/app.js && node --check web/sw.js
           npx --yes oxlint@1 --deny-warnings web/app.js web/sw.js
 
-  clippy:
+  blood:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
-      # libheif >= 1.17 plus the HEVC decoder for HEIC photos (the `heic` feature), and lld.
-      - uses: awalsh128/cache-apt-pkgs-action@v2
-        with:
-          packages: libheif-dev libheif-plugin-libde265 lld
-          version: "1.0"
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy
-      - uses: Swatinem/rust-cache@v2
-        with:
-          cache-on-failure: true
-      - run: cargo clippy --all-targets --all-features --locked -- -D warnings
-
-  test:
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v7
-      # Same package list as clippy so both jobs share one apt cache entry.
-      - uses: awalsh128/cache-apt-pkgs-action@v2
-        with:
-          packages: libheif-dev libheif-plugin-libde265 lld
-          version: "1.0"
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-        with:
-          cache-on-failure: true
-      # Inline #[cfg(test)] tests only; skips empty doc-tests (~2.5s saved).
-      - run: cargo test --locked --all-features --lib --bins
+      - name: Install system deps (clang, lld, libsqlite3-dev)
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends clang lld libsqlite3-dev
+      - name: Install Blood toolchain
+        run: |
+          curl -fsSL https://blood-lang.org/install.sh | sh
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - name: Check, lint, test, and build
+        run: |
+          blood pkg fetch --frozen
+          blood check --frozen
+          blood lint --frozen
+          blood test --frozen
+          blood build --frozen -o gymclaw
 
   secrets:
     runs-on: ubuntu-24.04
     permissions:
       contents: read
-      pull-requests: read  # gitleaks-action lists the PR's commits
+      pull-requests: read
     steps:
       - uses: actions/checkout@v7
-        with:
-          fetch-depth: 0
+        fetch-depth: 0
       - uses: gitleaks/gitleaks-action@v2
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

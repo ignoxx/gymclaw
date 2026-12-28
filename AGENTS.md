@@ -1,5 +1,7 @@
-# gymclaw
+# gymclaw (Blood runtime)
 
-- Optional iPhone HEIC decoding needs system `libheif`: pass `--features heic` (Docker/CI enable it).
-- Schema changes: add `src/db/migrations/<NNN>_<name>.sql`, register in `MIGRATIONS` (`src/db/mod.rs`), run `cargo test schema_snapshot`.
-- Never test against a production DB; use temp copies.
+- Built with Blood (`v0.0.25`) linking system `libsqlite3` (`package.blood`).
+- Schema changes: add `src/db/migrations/<NNN>_<name>.sql`, regenerate `src/db/schema_sql.blood`, and run `blood test src/db/mod.blood`.
+- Web asset changes: regenerate `src/web/assets.blood` from `web/` and run `blood test src/web/assets.blood`.
+- Finish gate: `blood check && blood lint && blood test && blood build`.
+- Never test against a production DB; use in-memory SQLite (`gymclaw.db.test_db()`) or temp copies.
