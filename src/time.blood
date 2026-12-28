@@ -1,0 +1,391 @@
+/// UTC instants, stored as naive UTC text with microseconds (`YYYY-MM-DD HH:MM:SS.ffffff`).
+/// Uses Blood's `std.time` and `time` (IANA TZDB) for full DST and local-time resolution.
+namespace gymclaw.time
+
+/// UTC timestamp represented as nanoseconds since Unix epoch (matching `std.time.Timestamp`).
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct Ts {
+    pub ns: i64
+}
+
+pub const NS_PER_US: i64 = 1_000
+pub const NS_PER_SEC: i64 = 1_000_000_000
+pub const NS_PER_MIN: i64 = 60_000_000_000
+pub const NS_PER_HOUR: i64 = 3_600_000_000_000
+pub const NS_PER_DAY: i64 = 86_400_000_000_000
+
+pub fn Ts.now() -> Ts needs { std.sys.Clock } {
+    Ts { ns: std.time.wall_ns() }
+}
+
+pub fn Ts.from_secs(secs: i64) -> Ts {
+    Ts { ns: secs * NS_PER_SEC }
+}
+
+pub fn Ts.from_timestamp(t: std.time.Timestamp) -> Ts {
+    Ts { ns: t.ns }
+}
+
+pub fn Ts.to_timestamp(t: Ts) -> std.time.Timestamp {
+    std.time.Timestamp { ns: t.ns }
+}
+
+pub fn Ts.unix_secs(t: Ts) -> i64 {
+    if t.ns >= 0 {
+        t.ns / NS_PER_SEC
+    } else {
+        (t.ns - (NS_PER_SEC - 1)) / NS_PER_SEC
+    }
+}
+
+pub fn Ts.subsec_micros(t: Ts) -> i64 {
+    let rem = t.ns - t.unix_secs() * NS_PER_SEC
+    rem / NS_PER_US
+}
+
+pub fn Ts.mins(t: Ts, n: i64) -> Ts {
+    Ts { ns: t.ns + n * NS_PER_MIN }
+}
+
+pub fn Ts.secs(t: Ts, n: i64) -> Ts {
+    Ts { ns: t.ns + n * NS_PER_SEC }
+}
+
+pub fn Ts.hours(t: Ts, n: i64) -> Ts {
+    Ts { ns: t.ns + n * NS_PER_HOUR }
+}
+
+pub fn Ts.days(t: Ts, n: i64) -> Ts {
+    Ts { ns: t.ns + n * NS_PER_DAY }
+}
+
+/// Difference in seconds (`later - earlier`).
+pub fn Ts.diff_secs(later: Ts, earlier: Ts) -> i64 {
+    (later.ns - earlier.ns) / NS_PER_SEC
+}
+
+/// Difference in minutes (`later - earlier`).
+pub fn Ts.diff_mins(later: Ts, earlier: Ts) -> i64 {
+    (later.ns - earlier.ns) / NS_PER_MIN
+}
+
+/// Load an IANA timezone from the system tzdb (e.g. `Europe/Berlin`, `UTC`).
+pub fn zone(name: str) -> time.TimeZone needs { std.sys.Fs } fails { gymclaw.error.Error } {
+    if name == "UTC" || name == "Etc/UTC" || name == "Z" {
+        return time.TimeZone.utc()
+    }
+    try {
+        time.load_system(name)?
+    } catch {
+        _ => fail gymclaw.error.domain(
+            "INVALID_TIMEZONE",
+            "Unknown timezone: $name (use an IANA name like America/New_York or Europe/Berlin)",
+        )
+    }
+}
+
+priv fn pad2(n: i64) -> str {
+    if n < 10 { "0$n" } else { "$n" }
+}
+
+priv fn pad4(n: i64) -> str {
+    if n < 10 { "000$n" }
+    else if n < 100 { "00$n" }
+    else if n < 1000 { "0$n" }
+    else { "$n" }
+}
+
+priv fn pad6(n: i64) -> str {
+    let s = "$n"
+    let out = ""
+    let i: u64 = s.len()
+    while i < 6 {
+        out.push("0")
+        i += 1
+    }
+    out.push(s)
+    out
+}
+
+priv fn format_offset(offset_secs: i32) -> str {
+    let sign = if offset_secs < 0 { "-" } else { "+" }
+    let abs_s: i64 = if offset_secs < 0 { 0 - offset_secs.to_i64() } else { offset_secs.to_i64() }
+    let h = abs_s / 3600
+    let m = (abs_s % 3600) / 60
+    "$sign${pad2(h)}:${pad2(m)}"
+}
+
+/// Format a `std.time.DateTime` as `YYYY-MM-DD HH:MM:SS.ffffff`.
+pub fn Ts.db(t: Ts) -> str {
+    let dt = std.time.utc(t.to_timestamp())
+    let y = pad4(dt.date.year.to_i64())
+    let mo = pad2(dt.date.month.to_i64())
+    let d = pad2(dt.date.day.to_i64())
+    let h = pad2(dt.time.hour.to_i64())
+    let mi = pad2(dt.time.minute.to_i64())
+    let s = pad2(dt.time.second.to_i64())
+    let us = pad6((dt.time.nano.to_i64()) / 1000)
+    "$y-$mo-$d $h:$mi:$s.$us"
+}
+
+/// ISO 8601 in UTC: `2026-10-14T10:30:00+00:00` (micros only when non-zero).
+pub fn Ts.iso(t: Ts) -> str {
+    iso_in(t, time.TimeZone.utc())
+}
+
+/// ISO 8601 with the zone's offset: `2026-10-16T12:00:00+02:00` (micros only when non-zero).
+pub fn iso_in(t: Ts, tz: time.TimeZone) -> str {
+    let dt = tz.date_time_at(t.to_timestamp())
+    let info = tz.offset_at_timestamp(t.to_timestamp())
+    let y = pad4(dt.date.year.to_i64())
+    let mo = pad2(dt.date.month.to_i64())
+    let d = pad2(dt.date.day.to_i64())
+    let h = pad2(dt.time.hour.to_i64())
+    let mi = pad2(dt.time.minute.to_i64())
+    let s = pad2(dt.time.second.to_i64())
+    let us = dt.time.nano.to_i64() / 1000
+    let off = format_offset(info.offset_secs)
+    if us == 0 {
+        "$y-$mo-${d}T$h:$mi:$s$off"
+    } else {
+        "$y-$mo-${d}T$h:$mi:$s.${pad6(us)}$off"
+    }
+}
+
+pub fn local_datetime(t: Ts, tz: time.TimeZone) -> std.time.DateTime {
+    tz.date_time_at(t.to_timestamp())
+}
+
+/// Local date string `YYYY-MM-DD` in `tz`.
+pub fn local_date_str(t: Ts, tz: time.TimeZone) -> str {
+    let dt = tz.date_time_at(t.to_timestamp())
+    let y = pad4(dt.date.year.to_i64())
+    let mo = pad2(dt.date.month.to_i64())
+    let d = pad2(dt.date.day.to_i64())
+    "$y-$mo-$d"
+}
+
+/// Local `HH:MM` in `tz`.
+pub fn local_hm(t: Ts, tz: time.TimeZone) -> str {
+    let dt = tz.date_time_at(t.to_timestamp())
+    "${pad2(dt.time.hour.to_i64())}:${pad2(dt.time.minute.to_i64())}"
+}
+
+/// Parse an unsigned integer slice of ASCII digits.
+priv fn parse_digits(s: str) -> Option<i64> {
+    if s.is_empty() { return .None }
+    let acc: i64 = 0
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < '0' || b > '9' { return .None }
+        acc = acc * 10 + (b - '0').to_i64()
+    }
+    .Some(acc)
+}
+
+/// Parse naive civil datetime `YYYY-MM-DD[T ]HH:MM[:SS[.frac]]` or date `YYYY-MM-DD`.
+priv fn parse_civil(text: str) -> Option<(i32, u8, u8, u8, u8, u8, i64)> {
+    let n = text.len()
+    if n < 10 { return .None }
+    if text.byte(4) != '-' || text.byte(7) != '-' { return .None }
+    let y = parse_digits(text[0..4])?
+    let mo = parse_digits(text[5..7])?
+    let d = parse_digits(text[8..10])?
+    if mo < 1 || mo > 12 || d < 1 || d > 31 { return .None }
+    if n == 10 {
+        return .Some((y.to_i32(), mo.to_u8(), d.to_u8(), 0u8, 0u8, 0u8, 0))
+    }
+    let sep = text.byte(10)
+    if sep != 'T' && sep != 't' && sep != ' ' { return .None }
+    if n < 16 || text.byte(13) != ':' { return .None }
+    let h = parse_digits(text[11..13])?
+    let mi = parse_digits(text[14..16])?
+    if h < 0 || h > 23 || mi < 0 || mi > 59 { return .None }
+    if n == 16 {
+        return .Some((y.to_i32(), mo.to_u8(), d.to_u8(), h.to_u8(), mi.to_u8(), 0u8, 0))
+    }
+    if n < 19 || text.byte(16) != ':' { return .None }
+    let s = parse_digits(text[17..19])?
+    if s < 0 || s > 59 { return .None }
+    let nanos: i64 = 0
+    if n > 19 {
+        if text.byte(19) != '.' || n == 20 { return .None }
+        let frac = text[20..n]
+        let scale: i64 = 100_000_000
+        for i in 0..frac.len() {
+            let b = frac.byte(i)
+            if b < '0' || b > '9' { return .None }
+            if scale > 0 {
+                nanos += (b - '0').to_i64() * scale
+                scale = scale / 10
+            }
+        }
+    }
+    .Some((y.to_i32(), mo.to_u8(), d.to_u8(), h.to_u8(), mi.to_u8(), s.to_u8(), nanos))
+}
+
+/// Convert civil Y-M-D H:M:S + nanos to Unix nanoseconds assuming UTC.
+priv fn civil_to_utc_ns(y: i32, mo: u8, d: u8, h: u8, mi: u8, s: u8, nanos: i64) -> Option<i64> {
+    let m = std.time.Month.check(mo)?
+    let day = std.time.Day.check(d)?
+    let dt = try {
+        std.time.date(y, m, day)?
+    } catch {
+        _ => return .None
+    }
+    let days = std.time.days_from_civil(dt)
+    let secs = days * 86400 + h.to_i64() * 3600 + mi.to_i64() * 60 + s.to_i64()
+    .Some(secs * NS_PER_SEC + nanos)
+}
+
+/// Resolve civil time in `tz` to a UTC `Ts` (compatible with jiff's `Disambiguation::Compatible`:
+/// earlier offset on fall-back overlap, forward shift across spring-forward gap).
+pub fn resolve_local(y: i32, mo: u8, d: u8, h: u8, mi: u8, s: u8, nanos: i64, tz: time.TimeZone) -> Option<Ts> {
+    let local_ns = civil_to_utc_ns(y, mo, d, h, mi, s, nanos)?
+    let local_secs = if local_ns >= 0 { local_ns / NS_PER_SEC } else { (local_ns - (NS_PER_SEC - 1)) / NS_PER_SEC }
+    let sub_ns = local_ns - local_secs * NS_PER_SEC
+    match tz.resolve_local(local_secs) {
+        .Unique(info) => .Some(Ts { ns: (local_secs - info.offset_secs.to_i64()) * NS_PER_SEC + sub_ns })
+        .Ambiguous { earlier, .. } => .Some(Ts { ns: (local_secs - earlier.offset_secs.to_i64()) * NS_PER_SEC + sub_ns })
+        .Gap { before, after, gap_secs } => {
+            // Shift forward by gap_secs and apply the post-gap offset.
+            let shifted = local_secs + gap_secs
+            .Some(Ts { ns: (shifted - after.offset_secs.to_i64()) * NS_PER_SEC + sub_ns })
+        }
+    }
+}
+
+/// Parse DB storage text (`2026-10-12 12:07:18.231715` or without fractional seconds) as UTC.
+pub fn Ts.from_db(text: str) -> Option<Ts> {
+    let trimmed = text.trim()
+    let (y, mo, d, h, mi, s, nanos) = parse_civil(trimmed)?
+    let ns = civil_to_utc_ns(y, mo, d, h, mi, s, nanos)?
+    .Some(Ts { ns })
+}
+
+/// RFC 3339 with an offset. Naive input is the owner's local time when `local` is given, else an error.
+pub fn Ts.parse(text: str, local: Option<time.TimeZone>) -> Ts fails { gymclaw.error.Error } {
+    let trimmed = text.trim()
+    // Try RFC 3339 first (includes offset or Z).
+    let rfc = try {
+        let t = std.time.parse_rfc3339(trimmed)?
+        Option<Ts>.Some(Ts { ns: t.ns })
+    } catch {
+        _ => Option<Ts>.None
+    }
+    if rfc is .Some(ts) {
+        return ts
+    }
+    let Some((y, mo, d, h, mi, s, nanos)) = parse_civil(trimmed) else {
+        fail gymclaw.error.domain("INVALID_TIME", "Not a timestamp: $trimmed")
+    }
+    let Some(tz) = local else {
+        fail gymclaw.error.domain("INVALID_TIME", "Timestamp must include timezone")
+    }
+    match resolve_local(y, mo, d, h, mi, s, nanos, tz) {
+        .Some(ts) => ts
+        .None => fail gymclaw.error.domain("INVALID_TIME", "Invalid date/time: $trimmed")
+    }
+}
+
+/// Exactly the `Ts.db` shape (`2026-10-22 13:15:00` with optional fraction), nothing looser.
+pub fn is_db_text(text: str) -> bool {
+    let n = text.len()
+    if !(n == 19 || (n > 20 && text.byte(19) == '.')) {
+        return false
+    }
+    for i in 0..n {
+        let c = text.byte(i)
+        let ok = match i {
+            4 => c == '-'
+            7 => c == '-'
+            10 => c == ' '
+            13 => c == ':'
+            16 => c == ':'
+            19 => c == '.'
+            _ => c >= '0' && c <= '9'
+        }
+        if !ok { return false }
+    }
+    true
+}
+
+/// Rewrite a timestamp string as owner-local ISO if it is DB text or RFC 3339.
+pub fn localize_str(text: str, tz: time.TimeZone) -> Option<str> {
+    if is_db_text(text) {
+        match Ts.from_db(text) {
+            .Some(ts) => .Some(iso_in(ts, tz))
+            .None => .None
+        }
+    } else {
+        try {
+            let t = std.time.parse_rfc3339(text)?
+            Option<str>.Some(iso_in(Ts { ns: t.ns }, tz))
+        } catch {
+            _ => Option<str>.None
+        }
+    }
+}
+
+/// Rewrites every timestamp string in a JSON value as owner-local ISO with offset.
+pub fn localize_value(v: std.json.Value, tz: time.TimeZone) -> std.json.Value {
+    match v {
+        .Str { value } => {
+            match localize_str(value, tz) {
+                .Some(loc) => std.json.Value.Str { value: loc }
+                .None => std.json.Value.Str { value: value.clone() }
+            }
+        }
+        .List { items } => {
+            let out: Vec<std.json.Value> = []
+            let i: u64 = 0
+            while i < items.len() {
+                out.push(localize_value(items[i], tz))
+                i += 1
+            }
+            std.json.Value.List { items: out.items }
+        }
+        .Object { keys, values } => {
+            let out_k: Vec<str> = []
+            let out_v: Vec<std.json.Value> = []
+            let i: u64 = 0
+            while i < keys.len() {
+                out_k.push(keys[i].clone())
+                out_v.push(localize_value(values[i], tz))
+                i += 1
+            }
+            std.json.Value.Object { keys: out_k.items, values: out_v.items }
+        }
+        other => other.clone()
+    }
+}
+
+test "db and iso formats" {
+    provide { std.sys.Host } {
+        let Some(ts) = Ts.from_db("2026-10-12 12:07:18.231715") else {
+            assert false
+            return
+        }
+        assert ts.db() == "2026-10-12 12:07:18.231715"
+        assert ts.iso() == "2026-10-12T12:07:18.231715+00:00"
+        let berlin = zone("Europe/Berlin")?
+        let local = Ts.parse("2026-10-16T12:00", .Some(berlin.clone()))?
+        assert local.iso() == "2026-10-16T10:00:00+00:00"
+        assert iso_in(local, berlin) == "2026-10-16T12:00:00+02:00"
+    }
+}
+
+test "localize rewrites utc for the agent" {
+    provide { std.sys.Host } {
+        let berlin = zone("Europe/Berlin")?
+        let raw = "{\"rows\":[[\"2026-10-22 13:15:00.000000\",\"2026-10-22 14:15:00\"]],\"start\":\"2026-10-22T10:45:00+00:00\",\"keep\":[\"2026-10-22\",\"Move Legs to 11:15\",\"2026-10-22 13:15\",7]}"
+        let v = std.json.Value.parse(raw)?
+        let loc = localize_value(v, berlin)
+        let enc = loc.encode()
+        assert enc.contains("2026-10-22T15:15:00+02:00")
+        assert enc.contains("2026-10-22T16:15:00+02:00")
+        assert enc.contains("2026-10-22T12:45:00+02:00")
+        assert enc.contains("\"2026-10-22\"")
+        assert enc.contains("\"2026-10-22 13:15\"")
+    }
+}

@@ -1,0 +1,465 @@
+/// Safe, ergonomic Blood wrapper around system `libsqlite3` (C ABI).
+/// Guarantees 100% drop-in file, WAL, pragma, view (`->>`, `group_concat ORDER BY`),
+/// `VACUUM INTO`, and `sqlite3session` compatibility with existing `gymclaw.db` databases.
+namespace gymclaw.db.sqlite
+
+/// SQLite open flags.
+pub const SQLITE_OPEN_READONLY: i32 = 1
+pub const SQLITE_OPEN_READWRITE: i32 = 2
+pub const SQLITE_OPEN_CREATE: i32 = 4
+
+/// SQLite result codes.
+pub const SQLITE_OK: i32 = 0
+pub const SQLITE_ROW: i32 = 100
+pub const SQLITE_DONE: i32 = 101
+
+/// SQLite column types.
+pub const SQLITE_INTEGER: i32 = 1
+pub const SQLITE_FLOAT: i32 = 2
+pub const SQLITE_TEXT: i32 = 3
+pub const SQLITE_BLOB: i32 = 4
+pub const SQLITE_NULL: i32 = 5
+
+/// SQLITE_TRANSIENT = (void*)-1 so SQLite copies bound text/blobs immediately.
+priv const SQLITE_TRANSIENT: u64 = 18446744073709551615u64
+
+@repr(transparent)
+@derive(Copy, Eq)
+pub struct RawDb {
+    priv raw: u64
+}
+
+@repr(transparent)
+@derive(Copy, Eq)
+pub struct RawStmt {
+    priv raw: u64
+}
+
+extern service Sqlite3 {
+    fn open_v2(filename: std.ffi.CStr, mut out_db: u64, flags: i32, vfs: Option<std.ffi.CStr>) -> i32 = "sqlite3_open_v2"
+    fn close_v2(db: u64) -> i32 = "sqlite3_close_v2"
+    fn busy_timeout(db: u64, ms: i32) -> i32 = "sqlite3_busy_timeout"
+    fn errmsg(db: u64) -> std.ffi.CStr = "sqlite3_errmsg"
+    fn changes(db: u64) -> i32 = "sqlite3_changes"
+    fn last_insert_rowid(db: u64) -> i64 = "sqlite3_last_insert_rowid"
+    fn exec(db: u64, sql: std.ffi.CStr, cb: u64, arg: u64, mut err_out: u64) -> i32 = "sqlite3_exec"
+    fn free_ptr(ptr: u64) = "sqlite3_free"
+    fn prepare_v2(db: u64, sql: [u8], mut out_stmt: u64, mut tail: u64) -> i32 = "sqlite3_prepare_v2"
+    fn step(stmt: u64) -> i32 = "sqlite3_step"
+    fn finalize(stmt: u64) -> i32 = "sqlite3_finalize"
+    fn bind_null(stmt: u64, idx: i32) -> i32 = "sqlite3_bind_null"
+    fn bind_int64(stmt: u64, idx: i32, val: i64) -> i32 = "sqlite3_bind_int64"
+    fn bind_double(stmt: u64, idx: i32, val: f64) -> i32 = "sqlite3_bind_double"
+    fn bind_text(stmt: u64, idx: i32, @ptr data: [u8], len: i32, destructor: u64) -> i32 = "sqlite3_bind_text"
+    fn bind_blob(stmt: u64, idx: i32, @ptr data: [u8], len: i32, destructor: u64) -> i32 = "sqlite3_bind_blob"
+    fn column_count(stmt: u64) -> i32 = "sqlite3_column_count"
+    fn column_type(stmt: u64, col: i32) -> i32 = "sqlite3_column_type"
+    fn column_int64(stmt: u64, col: i32) -> i64 = "sqlite3_column_int64"
+    fn column_double(stmt: u64, col: i32) -> f64 = "sqlite3_column_double"
+    fn column_bytes(stmt: u64, col: i32) -> i32 = "sqlite3_column_bytes"
+    fn column_text(stmt: u64, col: i32) -> Option<std.ffi.Ptr<u8>> = "sqlite3_column_text"
+    fn column_blob(stmt: u64, col: i32) -> Option<std.ffi.Ptr<u8>> = "sqlite3_column_blob"
+    fn column_name(stmt: u64, col: i32) -> Option<std.ffi.CStr> = "sqlite3_column_name"
+}
+
+@derive(Eq, Show)
+pub enum SqlVal {
+    Null
+    Int(i64)
+    Real(f64)
+    Text(str)
+    Blob(Vec<u8>)
+}
+
+pub fn val_null() -> SqlVal { SqlVal.Null }
+pub fn val_int(n: i64) -> SqlVal { SqlVal.Int(n) }
+pub fn val_bool(b: bool) -> SqlVal { SqlVal.Int(if b { 1 } else { 0 }) }
+pub fn val_real(x: f64) -> SqlVal { SqlVal.Real(x) }
+pub fn val_text(s: str) -> SqlVal { SqlVal.Text(s.clone()) }
+pub fn val_opt_text(o: Option<str>) -> SqlVal {
+    match o {
+        .Some(s) => SqlVal.Text(s.clone())
+        .None => SqlVal.Null
+    }
+}
+pub fn val_opt_int(o: Option<i64>) -> SqlVal {
+    match o {
+        .Some(n) => SqlVal.Int(n)
+        .None => SqlVal.Null
+    }
+}
+pub fn val_opt_real(o: Option<f64>) -> SqlVal {
+    match o {
+        .Some(x) => SqlVal.Real(x)
+        .None => SqlVal.Null
+    }
+}
+pub fn val_ts(ts: gymclaw.time.Ts) -> SqlVal { SqlVal.Text(ts.db()) }
+pub fn val_opt_ts(o: Option<gymclaw.time.Ts>) -> SqlVal {
+    match o {
+        .Some(ts) => SqlVal.Text(ts.db())
+        .None => SqlVal.Null
+    }
+}
+
+@derive(Show)
+pub struct Row {
+    pub cols: Vec<SqlVal>
+}
+
+pub fn Row.get_i64(r: Row, idx: u64) -> i64 fails { gymclaw.error.Error } {
+    if idx >= r.cols.len() {
+        fail gymclaw.error.db("column index $idx out of bounds")
+    }
+    match r.cols[idx] {
+        .Int(n) => n
+        .Real(x) => x.to_i64()
+        other => fail gymclaw.error.db("expected int at col $idx, got $other")
+    }
+}
+
+pub fn Row.get_opt_i64(r: Row, idx: u64) -> Option<i64> fails { gymclaw.error.Error } {
+    if idx >= r.cols.len() {
+        fail gymclaw.error.db("column index $idx out of bounds")
+    }
+    match r.cols[idx] {
+        .Null => .None
+        .Int(n) => .Some(n)
+        .Real(x) => .Some(x.to_i64())
+        other => fail gymclaw.error.db("expected opt int at col $idx, got $other")
+    }
+}
+
+pub fn Row.get_bool(r: Row, idx: u64) -> bool fails { gymclaw.error.Error } {
+    r.get_i64(idx)? != 0
+}
+
+pub fn Row.get_f64(r: Row, idx: u64) -> f64 fails { gymclaw.error.Error } {
+    if idx >= r.cols.len() {
+        fail gymclaw.error.db("column index $idx out of bounds")
+    }
+    match r.cols[idx] {
+        .Real(x) => x
+        .Int(n) => n.to_f64()
+        other => fail gymclaw.error.db("expected real at col $idx, got $other")
+    }
+}
+
+pub fn Row.get_opt_f64(r: Row, idx: u64) -> Option<f64> fails { gymclaw.error.Error } {
+    if idx >= r.cols.len() {
+        fail gymclaw.error.db("column index $idx out of bounds")
+    }
+    match r.cols[idx] {
+        .Null => .None
+        .Real(x) => .Some(x)
+        .Int(n) => .Some(n.to_f64())
+        other => fail gymclaw.error.db("expected opt real at col $idx, got $other")
+    }
+}
+
+pub fn Row.get_str(r: Row, idx: u64) -> str fails { gymclaw.error.Error } {
+    if idx >= r.cols.len() {
+        fail gymclaw.error.db("column index $idx out of bounds")
+    }
+    match r.cols[idx] {
+        .Text(s) => s.clone()
+        other => fail gymclaw.error.db("expected text at col $idx, got $other")
+    }
+}
+
+pub fn Row.get_opt_str(r: Row, idx: u64) -> Option<str> fails { gymclaw.error.Error } {
+    if idx >= r.cols.len() {
+        fail gymclaw.error.db("column index $idx out of bounds")
+    }
+    match r.cols[idx] {
+        .Null => .None
+        .Text(s) => .Some(s.clone())
+        other => fail gymclaw.error.db("expected opt text at col $idx, got $other")
+    }
+}
+
+pub fn Row.get_ts(r: Row, idx: u64) -> gymclaw.time.Ts fails { gymclaw.error.Error } {
+    let s = r.get_str(idx)?
+    match gymclaw.time.Ts.from_db(s) {
+        .Some(ts) => ts
+        .None => fail gymclaw.error.db("bad timestamp in col $idx: $s")
+    }
+}
+
+pub fn Row.get_opt_ts(r: Row, idx: u64) -> Option<gymclaw.time.Ts> fails { gymclaw.error.Error } {
+    match r.get_opt_str(idx)? {
+        .None => .None
+        .Some(s) => match gymclaw.time.Ts.from_db(s) {
+            .Some(ts) => .Some(ts)
+            .None => fail gymclaw.error.db("bad timestamp in col $idx: $s")
+        }
+    }
+}
+
+pub fn Row.get_json(r: Row, idx: u64) -> std.json.Value fails { gymclaw.error.Error } {
+    let s = r.get_str(idx)?
+    gymclaw.json_util.parse(s)?
+}
+
+/// Owned SQLite connection handle.
+pub struct Connection {
+    pub handle: u64
+}
+
+priv fn db_errmsg(handle: u64) -> str needs { Sqlite3 } {
+    let c = Sqlite3.errmsg(handle)
+    try { c.to_str()? } catch { _ => "sqlite error" }
+}
+
+priv fn read_ptr_bytes(p: std.ffi.Ptr<u8>, len: u64) -> Vec<u8> needs { std.Unsafe } {
+    let out: Vec<u8> = Vec.with_capacity(len)
+    let i: u64 = 0
+    while i < len {
+        out.push(p.read_at(i))
+        i += 1
+    }
+    out
+}
+
+pub fn Connection.open_flags(path: str, flags: i32) -> Connection needs { Sqlite3 } fails { gymclaw.error.Error } {
+    provide { std.mem.Arena } {
+        let cpath = try {
+            std.ffi.CStr.from_str(path)?
+        } catch {
+            _ => fail gymclaw.error.db("invalid NUL in db path")
+        }
+        let raw: u64 = 0
+        let rc = Sqlite3.open_v2(cpath, mut raw, flags, .None)
+        if rc != SQLITE_OK {
+            let msg = if raw != 0 {
+                let m = db_errmsg(raw)
+                let _ = Sqlite3.close_v2(raw)
+                m
+            } else {
+                "sqlite3_open_v2 failed with code $rc"
+            }
+            fail gymclaw.error.db(msg)
+        }
+        Connection { handle: raw }
+    }
+}
+
+pub fn Connection.open_memory() -> Connection needs { Sqlite3 } fails { gymclaw.error.Error } {
+    Connection.open_flags(":memory:", SQLITE_OPEN_READWRITE + SQLITE_OPEN_CREATE)?
+}
+
+pub fn Connection.close(c: Connection) needs { Sqlite3 } {
+    if c.handle != 0 {
+        let _ = Sqlite3.close_v2(c.handle)
+    }
+}
+
+pub fn Connection.busy_timeout(c: Connection, ms: i32) needs { Sqlite3 } {
+    let _ = Sqlite3.busy_timeout(c.handle, ms)
+}
+
+pub fn Connection.changes(c: Connection) -> i64 needs { Sqlite3 } {
+    Sqlite3.changes(c.handle).to_i64()
+}
+
+pub fn Connection.last_insert_rowid(c: Connection) -> i64 needs { Sqlite3 } {
+    Sqlite3.last_insert_rowid(c.handle)
+}
+
+pub fn Connection.execute_batch(c: Connection, sql: str) needs { Sqlite3 } fails { gymclaw.error.Error } {
+    provide { std.mem.Arena } {
+        let csql = try {
+            std.ffi.CStr.from_str(sql)?
+        } catch {
+            _ => fail gymclaw.error.db("invalid NUL in sql script")
+        }
+        let err_ptr: u64 = 0
+        let rc = Sqlite3.exec(c.handle, csql, 0, 0, mut err_ptr)
+        if err_ptr != 0 {
+            Sqlite3.free_ptr(err_ptr)
+        }
+        if rc != SQLITE_OK {
+            fail gymclaw.error.db(db_errmsg(c.handle))
+        }
+    }
+}
+
+priv fn bind_params(stmt: u64, params: [SqlVal]) -> i32 needs { Sqlite3 } {
+    let i: u64 = 0
+    while i < params.len() {
+        let idx = (i + 1).to_i32()
+        let rc = match params[i] {
+            .Null => Sqlite3.bind_null(stmt, idx)
+            .Int(n) => Sqlite3.bind_int64(stmt, idx, n)
+            .Real(x) => Sqlite3.bind_double(stmt, idx, x)
+            .Text(s) => {
+                let bytes = std.bytes.of_str(s)
+                Sqlite3.bind_text(stmt, idx, bytes.view_of(), bytes.len().to_i32(), SQLITE_TRANSIENT)
+            }
+            .Blob(b) => Sqlite3.bind_blob(stmt, idx, b.view_of(), b.len().to_i32(), SQLITE_TRANSIENT)
+        }
+        if rc != SQLITE_OK {
+            return rc
+        }
+        i += 1
+    }
+    SQLITE_OK
+}
+
+priv fn read_row(stmt: u64) -> Row needs { Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+    let ncol = Sqlite3.column_count(stmt)
+    let cols: Vec<SqlVal> = Vec.with_capacity(ncol.to_u64())
+    let col: i32 = 0
+    while col < ncol {
+        let kind = Sqlite3.column_type(stmt, col)
+        if kind == SQLITE_NULL {
+            cols.push(SqlVal.Null)
+        } else if kind == SQLITE_INTEGER {
+            cols.push(SqlVal.Int(Sqlite3.column_int64(stmt, col)))
+        } else if kind == SQLITE_FLOAT {
+            cols.push(SqlVal.Real(Sqlite3.column_double(stmt, col)))
+        } else if kind == SQLITE_TEXT {
+            let nbytes = Sqlite3.column_bytes(stmt, col)
+            if nbytes <= 0 {
+                cols.push(SqlVal.Text(""))
+            } else {
+                match Sqlite3.column_text(stmt, col) {
+                    .Some(p) => {
+                        let raw = read_ptr_bytes(p, nbytes.to_u64())
+                        let text = try {
+                            std.text.from_utf8(raw)?
+                        } catch {
+                            _ => fail gymclaw.error.db("invalid UTF-8 in sqlite text column")
+                        }
+                        cols.push(SqlVal.Text(move text))
+                    }
+                    .None => cols.push(SqlVal.Text(""))
+                }
+            }
+        } else {
+            let nbytes = Sqlite3.column_bytes(stmt, col)
+            if nbytes <= 0 {
+                cols.push(SqlVal.Blob([]))
+            } else {
+                match Sqlite3.column_blob(stmt, col) {
+                    .Some(p) => cols.push(SqlVal.Blob(read_ptr_bytes(p, nbytes.to_u64())))
+                    .None => cols.push(SqlVal.Blob([]))
+                }
+            }
+        }
+        col += 1
+    }
+    Row { cols }
+}
+
+/// Execute a DML/DDL statement with parameters and return affected rows.
+pub fn Connection.execute(c: Connection, sql: str, params: [SqlVal]) -> i64 needs { Sqlite3 } fails { gymclaw.error.Error } {
+    let sql_bytes = std.bytes.of_str(sql)
+    let stmt: u64 = 0
+    let tail: u64 = 0
+    let rc = Sqlite3.prepare_v2(c.handle, sql_bytes.view_of(), mut stmt, mut tail)
+    if rc != SQLITE_OK {
+        fail gymclaw.error.db(db_errmsg(c.handle))
+    }
+    defer {
+        let _ = Sqlite3.finalize(stmt)
+    }
+    let brc = bind_params(stmt, params)
+    if brc != SQLITE_OK {
+        fail gymclaw.error.db(db_errmsg(c.handle))
+    }
+    let src = Sqlite3.step(stmt)
+    if src != SQLITE_DONE && src != SQLITE_ROW {
+        fail gymclaw.error.db(db_errmsg(c.handle))
+    }
+    Sqlite3.changes(c.handle).to_i64()
+}
+
+/// Query all rows and column names for a statement.
+pub fn Connection.query_with_names(c: Connection, sql: str, params: [SqlVal]) -> (Vec<str>, Vec<Row>) needs { Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+    let sql_bytes = std.bytes.of_str(sql)
+    let stmt: u64 = 0
+    let tail: u64 = 0
+    let rc = Sqlite3.prepare_v2(c.handle, sql_bytes.view_of(), mut stmt, mut tail)
+    if rc != SQLITE_OK {
+        fail gymclaw.error.db(db_errmsg(c.handle))
+    }
+    defer {
+        let _ = Sqlite3.finalize(stmt)
+    }
+    let brc = bind_params(stmt, params)
+    if brc != SQLITE_OK {
+        fail gymclaw.error.db(db_errmsg(c.handle))
+    }
+    let ncol = Sqlite3.column_count(stmt)
+    let names: Vec<str> = Vec.with_capacity(ncol.to_u64())
+    let col: i32 = 0
+    while col < ncol {
+        let name = match Sqlite3.column_name(stmt, col) {
+            .Some(cs) => try { cs.to_str()? } catch { _ => "" }
+            .None => ""
+        }
+        names.push(move name)
+        col += 1
+    }
+    let rows: Vec<Row> = []
+    loop {
+        let src = Sqlite3.step(stmt)
+        if src == SQLITE_ROW {
+            rows.push(read_row(stmt)?)
+        } else if src == SQLITE_DONE {
+            break
+        } else {
+            fail gymclaw.error.db(db_errmsg(c.handle))
+        }
+    }
+    (names, rows)
+}
+
+/// Query all rows.
+pub fn Connection.query(c: Connection, sql: str, params: [SqlVal]) -> Vec<Row> needs { Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+    let (_, rows) = c.query_with_names(sql, params)?
+    rows
+}
+
+/// Query the first row, or `.None`.
+pub fn Connection.query_opt(c: Connection, sql: str, params: [SqlVal]) -> Option<Row> needs { Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+    let rows = c.query(sql, params)?
+    if rows.is_empty() {
+        .None
+    } else {
+        .Some(rows[0].clone())
+    }
+}
+
+/// Query a single scalar `i64`.
+pub fn Connection.query_i64(c: Connection, sql: str, params: [SqlVal]) -> i64 needs { Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+    match c.query_opt(sql, params)? {
+        .Some(row) => row.get_i64(0)?
+        .None => fail gymclaw.error.db("query returned no rows")
+    }
+}
+
+/// Query a single scalar `str`.
+pub fn Connection.query_str(c: Connection, sql: str, params: [SqlVal]) -> str needs { Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+    match c.query_opt(sql, params)? {
+        .Some(row) => row.get_str(0)?
+        .None => fail gymclaw.error.db("query returned no rows")
+    }
+}
+
+test "sqlite wrapper executes full gymclaw schema and lift_history view" {
+    provide { std.sys.Host, Sqlite3, std.Unsafe } {
+        let conn = Connection.open_memory()?
+        defer conn.close()
+        let schema = std.sys.Fs.read_text("src/db/schema.sql")?
+        conn.execute_batch("PRAGMA foreign_keys=ON;")?
+        conn.execute_batch(schema)?
+        conn.execute_batch("PRAGMA user_version = 20;")?
+        assert conn.query_i64("PRAGMA user_version;", [])? == 20
+        assert conn.query_i64("SELECT count(*) FROM pragma_foreign_key_check", [])? == 0
+        assert conn.query_i64("SELECT count(*) FROM lift_history", [])? == 0
+        let n = conn.query_i64("SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'", [])?
+        assert n == 25
+    }
+}

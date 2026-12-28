@@ -1,0 +1,102 @@
+/// One error type. `Domain` errors carry a stable code the agent and CLI see; the rest are infrastructure.
+namespace gymclaw.error
+
+@derive(Eq, Show)
+pub enum Error {
+    Domain { code: str, message: str }
+    Telegram { method: str, status: u16, description: str, retry_after: Option<u64> }
+    Db { message: str }
+    Json { message: str }
+    Time { message: str }
+    Http { message: str }
+    Io { message: str }
+}
+
+pub fn domain(code: str, message: str) -> Error {
+    Error.Domain { code: code.clone(), message: message.clone() }
+}
+
+pub fn telegram(method: str, status: u16, description: str, retry_after: Option<u64>) -> Error {
+    Error.Telegram { method: method.clone(), status, description: description.clone(), retry_after }
+}
+
+pub fn db(message: str) -> Error {
+    Error.Db { message: message.clone() }
+}
+
+pub fn json(message: str) -> Error {
+    Error.Json { message: message.clone() }
+}
+
+pub fn time_err(message: str) -> Error {
+    Error.Time { message: message.clone() }
+}
+
+pub fn http_err(message: str) -> Error {
+    Error.Http { message: message.clone() }
+}
+
+pub fn io_err(message: str) -> Error {
+    Error.Io { message: message.clone() }
+}
+
+pub fn Error.code(e: Error) -> str {
+    match e {
+        .Domain { code, .. } => code.clone()
+        .Telegram { .. } => "TELEGRAM_ERROR"
+        .Db { .. } => "DATABASE_ERROR"
+        .Json { .. } => "INVALID_JSON"
+        .Time { .. } => "INVALID_TIME"
+        .Http { .. } => "NETWORK_ERROR"
+        .Io { .. } => "IO_ERROR"
+    }
+}
+
+pub fn Error.message(e: Error) -> str {
+    match e {
+        .Domain { message, .. } => message.clone()
+        .Telegram { method, description, .. } => "$method: $description"
+        .Db { message } => message.clone()
+        .Json { message } => message.clone()
+        .Time { message } => message.clone()
+        .Http { message } => message.clone()
+        .Io { message } => message.clone()
+    }
+}
+
+pub fn Error.telegram_status(e: Error) -> Option<u16> {
+    match e {
+        .Telegram { status, .. } => .Some(status)
+        _ => .None
+    }
+}
+
+pub fn Error.retry_after(e: Error) -> Option<u64> {
+    match e {
+        .Telegram { retry_after, .. } => retry_after
+        _ => .None
+    }
+}
+
+/// Stable JSON error envelope for CLI and tool results.
+pub fn Error.to_json_str(e: Error) -> str {
+    let code = std.json.encode(e.code())
+    let msg = std.json.encode(e.message())
+    "{\"ok\":false,\"error\":{\"code\":$code,\"message\":$msg}}"
+}
+
+test "error codes and json envelope" {
+    let e = domain("NO_SESSION", "nothing planned")
+    assert e.code() == "NO_SESSION"
+    assert e.message() == "nothing planned"
+    assert e.telegram_status() is .None
+    let js = e.to_json_str()
+    assert js.contains("\"ok\":false")
+    assert js.contains("\"code\":\"NO_SESSION\"")
+    assert js.contains("\"message\":\"nothing planned\"")
+
+    let tg = telegram("sendMessage", 429u16, "Too Many Requests", .Some(5u64))
+    assert tg.code() == "TELEGRAM_ERROR"
+    assert tg.telegram_status() == .Some(429u16)
+    assert tg.retry_after() == .Some(5u64)
+}

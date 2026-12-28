@@ -1,0 +1,187 @@
+/// SQLite database lifecycle: open, WAL, transactions, migrations, snapshots, and UUIDs.
+namespace gymclaw.db
+
+pub fn expected_version() -> i64 {
+    gymclaw.db.schema_sql.MIGRATION_COUNT
+}
+
+/// Generate a random UUID v4 string (`xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx`).
+pub fn new_id() -> str needs { std.sys.Random } {
+    let bytes = try {
+        std.sys.Random.bytes(16)?
+    } catch {
+        _ => Vec.filled<u8>(16, 0u8)
+    }
+    if bytes.len() < 16 {
+        return "00000000-0000-4000-8000-000000000000"
+    }
+    bytes[6] = (bytes[6] & 0x0fu8) | 0x40u8
+    bytes[8] = (bytes[8] & 0x3fu8) | 0x80u8
+    let out = std.bytes.Bytes.with_capacity(36)
+    let i: u64 = 0
+    while i < 16 {
+        if i == 4 || i == 6 || i == 8 || i == 10 {
+            out.push_byte('-')
+        }
+        out.push_hex(bytes[i].to_u64(), 2, std.enc.Case.Lower)
+        i += 1
+    }
+    try { out.to_str()? } catch { _ => "00000000-0000-4000-8000-000000000000" }
+}
+
+/// Open a read-write SQLite connection with WAL, foreign keys, and 5s busy timeout.
+pub fn open(path: str) -> gymclaw.db.sqlite.Connection needs { std.sys.Fs, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
+    let parent_opt = try {
+        Option<str>.Some(std.path.parent(path)?)
+    } catch {
+        _ => Option<str>.None
+    }
+    if parent_opt is .Some(dir) {
+        if !dir.is_empty() {
+            try {
+                std.sys.Fs.make_dir_all(dir)?
+            } catch {
+                e => fail gymclaw.error.io_err("mkdir $dir failed: $e")
+            }
+        }
+    }
+    let flags = gymclaw.db.sqlite.SQLITE_OPEN_READWRITE + gymclaw.db.sqlite.SQLITE_OPEN_CREATE
+    let conn = gymclaw.db.sqlite.Connection.open_flags(path, flags)?
+    conn.busy_timeout(5000)
+    conn.execute_batch("PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL;")?
+    conn
+}
+
+/// Open an in-memory SQLite connection with foreign keys enabled (for fast isolated tests).
+pub fn open_memory() -> gymclaw.db.sqlite.Connection needs { gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
+    let conn = gymclaw.db.sqlite.Connection.open_memory()?
+    conn.execute_batch("PRAGMA foreign_keys=ON;")?
+    conn
+}
+
+/// Open a read-only SQLite connection (for dashboard and agent `sql_query`).
+pub fn open_readonly(path: str) -> gymclaw.db.sqlite.Connection needs { gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
+    let conn = gymclaw.db.sqlite.Connection.open_flags(path, gymclaw.db.sqlite.SQLITE_OPEN_READONLY)?
+    conn.busy_timeout(5000)
+    conn.execute_batch("PRAGMA busy_timeout=5000; PRAGMA query_only=ON;")?
+    conn
+}
+
+/// Run `body` inside a `BEGIN IMMEDIATE` transaction; commit on success, rollback on failure.
+pub fn in_tx<T>(conn: gymclaw.db.sqlite.Connection, body: () -> T from { body } fails E) -> T needs { gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error, E } {
+    conn.execute_batch("BEGIN IMMEDIATE;")?
+    let committed = false
+    errdefer {
+        if !committed {
+            try { conn.execute_batch("ROLLBACK;")? } catch { _ => {} }
+        }
+    }
+    let result = body()?
+    conn.execute_batch("COMMIT;")?
+    committed = true
+    result
+}
+
+/// Consistent backup copy of the database (`VACUUM INTO`).
+pub fn snapshot(conn: gymclaw.db.sqlite.Connection, dest: str) needs { std.sys.Fs, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
+    let parent_opt = try {
+        Option<str>.Some(std.path.parent(dest)?)
+    } catch {
+        _ => Option<str>.None
+    }
+    if parent_opt is .Some(dir) {
+        if !dir.is_empty() {
+            try {
+                std.sys.Fs.make_dir_all(dir)?
+            } catch {
+                e => fail gymclaw.error.io_err("mkdir $dir failed: $e")
+            }
+        }
+    }
+    let _ = conn.execute("VACUUM INTO ?1", [gymclaw.db.sqlite.val_text(dest)])?
+}
+
+/// Create or upgrade the database schema to `expected_version()`.
+/// Disables foreign keys during migration (for table rebuilds) and verifies no new FK violations.
+pub fn migrate(conn: gymclaw.db.sqlite.Connection) needs { std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+    let enforced = conn.query_i64("PRAGMA foreign_keys;", [])? != 0
+    conn.execute_batch("PRAGMA foreign_keys=OFF;")?
+    defer {
+        if enforced {
+            try { conn.execute_batch("PRAGMA foreign_keys=ON;")? } catch { _ => {} }
+        }
+    }
+    in_tx(conn) {
+        let before = conn.query_i64("SELECT count(*) FROM pragma_foreign_key_check", [])?
+        let version = conn.query_i64("PRAGMA user_version;", [])?
+        let tables = conn.query_i64("SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'", [])?
+        let migs = gymclaw.db.schema_sql.migrations()
+        if version == 0 && tables == 0 {
+            conn.execute_batch(gymclaw.db.schema_sql.SCHEMA)?
+            let n = migs.len().to_i64()
+            conn.execute_batch("PRAGMA user_version = $n;")?
+        } else {
+            let has_alembic = conn.query_i64("SELECT count(*) FROM sqlite_master WHERE name = 'alembic_version'", [])? > 0
+            if has_alembic {
+                let marker = conn.query_str("SELECT version_num FROM alembic_version", [])?
+                if marker != gymclaw.db.schema_sql.BASELINE_MARKER {
+                    fail gymclaw.error.domain(
+                        "SCHEMA_MISMATCH",
+                        "Database has baseline marker $marker, expected ${gymclaw.db.schema_sql.BASELINE_MARKER}",
+                    )
+                }
+            } else if version == 0 {
+                fail gymclaw.error.domain(
+                    "SCHEMA_MISMATCH",
+                    "Database has existing tables with user_version = 0 and no baseline marker",
+                )
+            }
+        }
+        let cur = conn.query_i64("PRAGMA user_version;", [])?
+        let idx: u64 = if cur < 0 { 0 } else { cur.to_u64() }
+        while idx < migs.len() {
+            conn.execute_batch(migs[idx])?
+            let next_v = (idx + 1).to_i64()
+            conn.execute_batch("PRAGMA user_version = $next_v;")?
+            idx += 1
+        }
+        let after = conn.query_i64("SELECT count(*) FROM pragma_foreign_key_check", [])?
+        if after > before {
+            let diff = after - before
+            fail gymclaw.error.domain("SCHEMA_MISMATCH", "Migrations broke $diff foreign keys")
+        }
+        let token = new_id().replace("-", "")
+        let _ = conn.execute("UPDATE user_profile SET ics_token = ?1 WHERE ics_token IS NULL", [gymclaw.db.sqlite.val_text(token)])?
+    }?
+}
+
+/// Open a migrated in-memory database (test helper).
+pub fn test_db() -> gymclaw.db.sqlite.Connection needs { std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+    let conn = open_memory()?
+    migrate(conn)?
+    conn
+}
+
+test "migrate fresh database and replay baseline migrations" {
+    provide { std.sys.Host, gymclaw.db.sqlite.Sqlite3, std.Unsafe } {
+        // Fresh DB from SCHEMA
+        let fresh = test_db()?
+        defer fresh.close()
+        assert fresh.query_i64("PRAGMA user_version;", [])? == expected_version()
+
+        // Baseline + all 20 migrations
+        let upgraded = open_memory()?
+        defer upgraded.close()
+        upgraded.execute_batch(gymclaw.db.schema_sql.BASELINE)?
+        upgraded.execute_batch("INSERT INTO alembic_version (version_num) VALUES ('3d5e7f9a1b20');")?
+        migrate(upgraded)?
+        assert upgraded.query_i64("PRAGMA user_version;", [])? == expected_version()
+        let has_alembic = upgraded.query_i64("SELECT count(*) FROM sqlite_master WHERE name = 'alembic_version'", [])?
+        assert has_alembic == 0
+
+        // UUID format check
+        let id = new_id()
+        assert id.len() == 36
+        assert id.byte(8) == '-' && id.byte(14) == '4'
+    }
+}
