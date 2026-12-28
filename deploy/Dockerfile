@@ -4,7 +4,7 @@
 # Build from repo root: docker build -f deploy/Dockerfile .
 FROM debian:trixie-slim AS build
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    ca-certificates curl clang lld libsqlite3-dev libheif-dev \
+    ca-certificates curl git clang lld libsqlite3-dev libheif-dev \
     && rm -rf /var/lib/apt/lists/*
 
 # Install pinned Blood v0.0.25 toolchain with SHA-256 verification.
