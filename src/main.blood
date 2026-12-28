@@ -15,6 +15,7 @@ pub layer AgentTurnRunner(
     std.sys.Random,
     gymclaw.db.sqlite.Sqlite3,
     gymclaw.agent.turnlog.SqliteSession,
+    gymclaw.providers.photo.LibHeif,
 } {
     fn run_turn(input: gymclaw.runtime.bot.TurnInput) -> gymclaw.runtime.bot.Outcome {
         let a_in = gymclaw.agent.TurnInput {
@@ -368,7 +369,7 @@ priv fn cmd_doctor() -> std.json.Value needs {
 
 priv fn cmd_serve() needs {
     http.Client, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs,
-    std.sys.Random, std.sys.Stdio, gymclaw.db.sqlite.Sqlite3, gymclaw.agent.turnlog.SqliteSession,
+    std.sys.Random, std.sys.Stdio, gymclaw.db.sqlite.Sqlite3, gymclaw.agent.turnlog.SqliteSession, gymclaw.providers.photo.LibHeif,
 } fails { gymclaw.error.Error } {
     let cfg = gymclaw.config.from_env()?
     let conn = gymclaw.db.open(cfg.db_path)?
@@ -414,7 +415,7 @@ priv fn cmd_serve() needs {
 priv fn dispatch(args: [str]) -> u8 needs {
     http.Client, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs,
     std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio,
-    gymclaw.db.sqlite.Sqlite3, gymclaw.agent.turnlog.SqliteSession,
+    gymclaw.db.sqlite.Sqlite3, gymclaw.agent.turnlog.SqliteSession, gymclaw.providers.photo.LibHeif,
 } {
     if args.is_empty() || args[0] == "-h" || args[0] == "--help" || args[0] == "help" {
         write_stdout(usage_text())
@@ -706,6 +707,7 @@ pub fn main() -> u8 {
         http.ClientFetch(http.ClientFetchConfig.default()),
         gymclaw.db.sqlite.Sqlite3,
         gymclaw.agent.turnlog.SqliteSession,
+        gymclaw.providers.photo.LibHeif,
     } {
         let proxy_env = gymclaw.providers.proxy.ProxyEnv.from_env()
         provide { gymclaw.providers.proxy.EnvProxy(proxy_env) } {

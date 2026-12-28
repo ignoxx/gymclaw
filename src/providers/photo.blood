@@ -1,7 +1,11 @@
 /// Inbound photos/documents (JPEG, PNG, HEIC/HEIF) -> JPEG for the vision model.
-///
-/// HEIC returns `PHOTO_UNSUPPORTED` (no libheif linked in the Blood build).
 namespace gymclaw.providers.photo
+
+/// `shareable` extern FFI service wrapping `libheif` via `src/providers/heif_shim.c` (zero `std.Unsafe`).
+pub shareable extern service LibHeif {
+    fn probe(@ptr data: [u8], len: u64, mut out_w: u32, mut out_h: u32) -> i32 = "gymclaw_heif_probe"
+    fn decode_rgba(@ptr data: [u8], len: u64, @ptr mut dst: [u8], cap: u64, mut out_w: u32, mut out_h: u32) -> i32 = "gymclaw_heif_decode_rgba"
+}
 
 /// Longest edge sent to the vision model.
 pub const MAX_EDGE: u32 = 1600
@@ -239,12 +243,34 @@ priv fn decode_raster(bytes: [u8]) -> image.Image fails { gymclaw.error.Error } 
     apply_orientation(move decoded, orient)
 }
 
-/// Decode, apply EXIF orientation, downscale to `max_edge` and re-encode as JPEG.
-pub fn to_jpeg(bytes: [u8], max_edge: u32) -> Photo fails { gymclaw.error.Error } {
-    if is_heif(bytes) {
-        fail unsupported()
+priv fn decode_heif(bytes: [u8]) -> image.Image needs { LibHeif } fails { gymclaw.error.Error } {
+    let w: u32 = 0u32
+    let h: u32 = 0u32
+    let prc = LibHeif.probe(bytes, bytes.len(), mut w, mut h)
+    if prc != 0i32 {
+        fail invalid()
     }
-    let img = decode_raster(bytes)?
+    // Enforce the 50 MP bomb guard before allocating the RGBA buffer.
+    check_dimensions(w, h)?
+    let cap = w.to_u64() * h.to_u64() * 4u64
+    let pixels: Vec<u8> = Vec.filled(cap, 0u8)
+    let dw: u32 = 0u32
+    let dh: u32 = 0u32
+    let drc = LibHeif.decode_rgba(bytes, bytes.len(), mut pixels.items.slice_mut(0, cap), cap, mut dw, mut dh)
+    if drc != 0i32 {
+        fail invalid()
+    }
+    check_dimensions(dw, dh)?
+    image.Image { w: dw, h: dh, pixels }
+}
+
+/// Decode, apply EXIF orientation, downscale to `max_edge` and re-encode as JPEG.
+pub fn to_jpeg(bytes: [u8], max_edge: u32) -> Photo needs { LibHeif } fails { gymclaw.error.Error } {
+    let img = if is_heif(bytes) {
+        decode_heif(bytes)?
+    } else {
+        decode_raster(bytes)?
+    }
     let longest = std.num.max(img.w, img.h)
     let resized = if max_edge > 0 && longest > max_edge {
         let wratio = max_edge.to_f64() / img.w.to_f64()
@@ -286,7 +312,7 @@ priv fn crc32(bytes: [u8]) -> u32 {
 }
 
 test "decodes upright jpeg and downscales png" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, LibHeif } {
         let offset_jpg = std.sys.Fs.read("src/providers/testdata/photo/offset.jpg")?
         let plain_png = std.sys.Fs.read("src/providers/testdata/photo/plain.png")?
         // EXIF orientation 6: the 64x48 pixels display as 48x64.
@@ -309,17 +335,13 @@ test "decodes upright jpeg and downscales png" {
     }
 }
 
-test "heif detection and unsupported without libheif" {
-    provide { std.sys.Host } {
+test "heif decodes upright heic via libheif" {
+    provide { std.sys.Host, LibHeif } {
         let heic = std.sys.Fs.read("src/providers/testdata/photo/offset.heic")?
         assert is_heif(heic.view_of())
-        let code = try {
-            let _ = to_jpeg(heic.view_of(), MAX_EDGE)?
-            ""
-        } catch {
-            e => e.code()
-        }
-        assert code == "PHOTO_UNSUPPORTED"
+        let photo = to_jpeg(heic.view_of(), MAX_EDGE)?
+        assert photo.jpeg.len() >= 2 && photo.jpeg[0] == 0xFF && photo.jpeg[1] == 0xD8
+        assert std.num.max(photo.width, photo.height) == 64u32
     }
 }
 
@@ -341,7 +363,7 @@ test "rejects oversized image dimensions before decoding" {
     }
     assert zero_code == "PHOTO_INVALID"
 
-    provide { std.sys.Host } {
+    provide { std.sys.Host, LibHeif } {
         // Patch PLAIN_PNG's IHDR width/height to 10_000 x 10_000 (100 MP) with a valid CRC so the
         // PNG header parses cleanly and decode_raster rejects it before allocating pixel buffers.
         let bomb = std.sys.Fs.read("src/providers/testdata/photo/plain.png")?

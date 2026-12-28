@@ -7,8 +7,22 @@
 /// Strings are scrubbed of secrets everywhere; only previews are cut.
 namespace gymclaw.agent.turnlog
 
-/// Git commit this binary was built from.
-pub const COMMIT: str = "dev"
+/// Git commit this binary was built from (compiled into `gymclaw.build_info.COMMIT`).
+pub const COMMIT: str = gymclaw.build_info.COMMIT
+
+/// Effective commit stamp: uses the compile-time `COMMIT`, falling back to runtime `GYMCLAW_COMMIT` env var.
+pub fn resolved_commit() -> str needs { std.sys.Env } {
+    if COMMIT != "dev" && !COMMIT.is_empty() {
+        return COMMIT.clone()
+    }
+    match std.sys.Env.var("GYMCLAW_COMMIT") {
+        .Some(v) => {
+            let trimmed = v.trim()
+            if trimmed.is_empty() { "dev" } else { trimmed.clone() }
+        }
+        .None => "dev"
+    }
+}
 
 priv const SQLITE_OK: i32 = 0
 priv const SQLITE_ROW: i32 = 100

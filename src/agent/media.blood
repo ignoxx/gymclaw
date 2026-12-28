@@ -115,7 +115,7 @@ pub fn save_import(
 
 /// Bytes the vision model can read: JPEG, PNG and HEIC as an upright, downscaled JPEG; WebP and GIF
 /// (which `photo` doesn't decode) as is. None when a JPEG/PNG/HEIC can't be decoded.
-pub fn viewable(media: gymclaw.telegram.Media, bytes: Vec<u8>) -> Option<(str, Vec<u8>)> {
+pub fn viewable(media: gymclaw.telegram.Media, bytes: Vec<u8>) -> Option<(str, Vec<u8>)> needs { gymclaw.providers.photo.LibHeif } {
     let converted = try {
         let photo = gymclaw.providers.photo.to_jpeg(bytes.view_of(), gymclaw.providers.photo.MAX_EDGE)?
         Option<(str, Vec<u8>)>.Some(("image/jpeg", photo.jpeg))
@@ -161,7 +161,7 @@ priv fn replace_content(msg: std.json.Value, new_content: std.json.Value) -> std
 pub fn attach(
     mut messages: Vec<std.json.Value>,
     images: [gymclaw.telegram.Media],
-) -> u64 needs { std.sys.Fs } {
+) -> u64 needs { std.sys.Fs, gymclaw.providers.photo.LibHeif } {
     if images.is_empty() || messages.is_empty() {
         return 0
     }
@@ -225,7 +225,7 @@ pub fn attach(
 }
 
 test "photos reach the model upright" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, gymclaw.providers.photo.LibHeif } {
         let offset_jpg = std.sys.Fs.read("src/providers/testdata/photo/offset.jpg")?
         let m_jpg = gymclaw.telegram.Media { path: "", mime: "image/jpeg" }
         let Some((mime, jpeg)) = viewable(m_jpg, offset_jpg) else {
@@ -249,7 +249,7 @@ test "photos reach the model upright" {
 }
 
 test "attach deduplicates identical images and encodes data urls" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, gymclaw.providers.photo.LibHeif } {
         let tmp = std.r#test.TempDir.with_prefix("gymclaw-media-")?
         defer { try { std.r#test.TempDir.close(move tmp)? } catch { _ => {} } }
         let offset_jpg = std.sys.Fs.read("src/providers/testdata/photo/offset.jpg")?

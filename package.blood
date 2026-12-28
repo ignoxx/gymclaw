@@ -17,10 +17,14 @@ Package {
         Grant { via: ["http", "schedule"], caps: [.Clock] }
     ]
     ffi: Ffi {
-        symbols: ["sqlite3_*", "sqlite3session_*", "sqlite3changeset_*", "gymclaw_sqlite_*"]
+        symbols: ["sqlite3_*", "sqlite3session_*", "sqlite3changeset_*", "gymclaw_sqlite_*", "gymclaw_heif_*"]
         common: Link {
-            c_sources: ["src/db/sqlite_shim.c"]
-            libs: ["sqlite3"]
+            c_sources: ["src/db/sqlite_shim.c", "src/providers/heif_shim.c"]
+            libs: ["sqlite3", "heif"]
+        }
+        macos: Link {
+            c_flags: ["-I/opt/homebrew/include"]
+            ld_flags: ["-L/opt/homebrew/lib"]
         }
     }
 }

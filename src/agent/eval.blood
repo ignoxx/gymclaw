@@ -307,7 +307,7 @@ priv layer CostTracker(): gymclaw.agent.ChatModel, CostCtrl needs { gymclaw.agen
 pub fn run_suite(
     chat_model: str,
     filter: Option<str>,
-) -> Vec<CaseResult> needs { gymclaw.agent.ChatModel, std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, gymclaw.agent.turnlog.SqliteSession } fails { gymclaw.error.Error } {
+) -> Vec<CaseResult> needs { gymclaw.agent.ChatModel, std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, gymclaw.agent.turnlog.SqliteSession, gymclaw.providers.photo.LibHeif } fails { gymclaw.error.Error } {
     let all = cases()
     let selected: Vec<Case> = []
     for i in 0..all.len() {
@@ -476,7 +476,7 @@ priv layer EvalScripted(replies: Vec<gymclaw.agent.openrouter.ModelReply>): gymc
 }
 
 test "eval harness grades passing and failing cases deterministically" {
-    provide { std.sys.Host, gymclaw.db.sqlite.Sqlite3, gymclaw.agent.turnlog.SqliteSession } {
+    provide { std.sys.Host, gymclaw.db.sqlite.Sqlite3, gymclaw.agent.turnlog.SqliteSession, gymclaw.providers.photo.LibHeif } {
         provide { EvalScripted([reply_call(gymclaw.json_util.obj_val([
             ("message", gymclaw.json_util.obj_val([
                 ("text", gymclaw.json_util.str_val("Great goal! Which days of the week work best for you?")),

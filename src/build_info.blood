@@ -1,0 +1,4 @@
+/// Build metadata stamped at compile time (`GYMCLAW_COMMIT` in Docker/CI).
+namespace gymclaw.build_info
+
+pub const COMMIT: str = "dev"
