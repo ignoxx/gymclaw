@@ -447,29 +447,34 @@ pub fn get_profile(db: gymclaw.db.sqlite.Connection) -> Profile needs { std.sys.
     let now = gymclaw.time.Ts.now()
     let token = gymclaw.db.new_id().replace("-", "")
     let sql = "INSERT INTO user_profile (id, timezone, weekly_min_sessions, weekly_target_sessions, weekly_max_sessions, weekdays_allowed, minimum_full_rest_days_between_sessions, earliest_workout_start, latest_workout_finish, preferred_workout_minutes, minimum_workout_minutes, prep_minutes, commute_to_gym_minutes, commute_home_minutes, rest_seconds, crowd_preference_weight, gym_address, weight_unit, session_reminders, ics_token, created_at, updated_at) VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)"
-    let _ = db.execute(sql, [
-        gymclaw.db.sqlite.val_text(p.timezone),
-        gymclaw.db.sqlite.val_int(p.weekly_min_sessions),
-        gymclaw.db.sqlite.val_int(p.weekly_target_sessions),
-        gymclaw.db.sqlite.val_int(p.weekly_max_sessions),
-        gymclaw.db.sqlite.val_text(weekdays_json_str(p.weekdays_allowed.view_of())),
-        gymclaw.db.sqlite.val_int(p.minimum_full_rest_days_between_sessions),
-        gymclaw.db.sqlite.val_text(format_local_time(p.earliest_workout_start)),
-        gymclaw.db.sqlite.val_text(format_local_time(p.latest_workout_finish)),
-        gymclaw.db.sqlite.val_int(p.preferred_workout_minutes),
-        gymclaw.db.sqlite.val_int(p.minimum_workout_minutes),
-        gymclaw.db.sqlite.val_int(p.prep_minutes),
-        gymclaw.db.sqlite.val_int(p.commute_to_gym_minutes),
-        gymclaw.db.sqlite.val_int(p.commute_home_minutes),
-        gymclaw.db.sqlite.val_int(p.rest_seconds),
-        gymclaw.db.sqlite.val_real(p.crowd_preference_weight),
-        gymclaw.db.sqlite.val_opt_text(p.gym_address),
-        gymclaw.db.sqlite.val_text(p.weight_unit.as_str()),
-        gymclaw.db.sqlite.val_text(reminders_json_str(p.session_reminders.view_of())),
-        gymclaw.db.sqlite.val_text(token),
-        gymclaw.db.sqlite.val_ts(now),
-        gymclaw.db.sqlite.val_ts(now),
-    ])?
+    try {
+        let _ = db.execute(sql, [
+            gymclaw.db.sqlite.val_text(p.timezone),
+            gymclaw.db.sqlite.val_int(p.weekly_min_sessions),
+            gymclaw.db.sqlite.val_int(p.weekly_target_sessions),
+            gymclaw.db.sqlite.val_int(p.weekly_max_sessions),
+            gymclaw.db.sqlite.val_text(weekdays_json_str(p.weekdays_allowed.view_of())),
+            gymclaw.db.sqlite.val_int(p.minimum_full_rest_days_between_sessions),
+            gymclaw.db.sqlite.val_text(format_local_time(p.earliest_workout_start)),
+            gymclaw.db.sqlite.val_text(format_local_time(p.latest_workout_finish)),
+            gymclaw.db.sqlite.val_int(p.preferred_workout_minutes),
+            gymclaw.db.sqlite.val_int(p.minimum_workout_minutes),
+            gymclaw.db.sqlite.val_int(p.prep_minutes),
+            gymclaw.db.sqlite.val_int(p.commute_to_gym_minutes),
+            gymclaw.db.sqlite.val_int(p.commute_home_minutes),
+            gymclaw.db.sqlite.val_int(p.rest_seconds),
+            gymclaw.db.sqlite.val_real(p.crowd_preference_weight),
+            gymclaw.db.sqlite.val_opt_text(p.gym_address),
+            gymclaw.db.sqlite.val_text(p.weight_unit.as_str()),
+            gymclaw.db.sqlite.val_text(reminders_json_str(p.session_reminders.view_of())),
+            gymclaw.db.sqlite.val_text(token),
+            gymclaw.db.sqlite.val_ts(now),
+            gymclaw.db.sqlite.val_ts(now),
+        ])?
+    } catch {
+        // Read-only connections (dashboard /export.csv, /api/state) fall back to the default profile.
+        _ => {}
+    }
     p
 }
 

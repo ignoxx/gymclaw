@@ -469,13 +469,21 @@ priv fn Bot.send_chunks(
     let chunks = gymclaw.telegram.split_message(text, gymclaw.telegram.TEXT_LIMIT)
     let last_idx = if chunks.len() > 0 { chunks.len() - 1 } else { 0 }
     let sent: Vec<(i64, str)> = []
+    let empty_kb: Vec<Vec<gymclaw.domain.view.Button>> = []
     for i in 0..chunks.len() {
         let chunk = chunks[i]
-        let kb: Vec<Vec<gymclaw.domain.view.Button>> = if i == last_idx { keyboard.clone() } else { [] }
-        let res: Result<i64, gymclaw.error.Error> = try {
-            Result<i64, gymclaw.error.Error>.Ok(gymclaw.telegram.Telegram.send(b.owner, chunk, .None, kb, .None)?)
-        } catch {
-            e => Result<i64, gymclaw.error.Error>.Err(e)
+        let res: Result<i64, gymclaw.error.Error> = if i == last_idx {
+            try {
+                Result<i64, gymclaw.error.Error>.Ok(gymclaw.telegram.Telegram.send(b.owner, chunk, .None, keyboard, .None)?)
+            } catch {
+                e => Result<i64, gymclaw.error.Error>.Err(e)
+            }
+        } else {
+            try {
+                Result<i64, gymclaw.error.Error>.Ok(gymclaw.telegram.Telegram.send(b.owner, chunk, .None, empty_kb, .None)?)
+            } catch {
+                e => Result<i64, gymclaw.error.Error>.Err(e)
+            }
         }
         match res {
             .Ok(id) => sent.push((id, chunk.clone()))

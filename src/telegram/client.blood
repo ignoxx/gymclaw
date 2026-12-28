@@ -106,7 +106,7 @@ pub fn markup(buttons: Vec<Vec<gymclaw.domain.view.Button>>, dashboard_url: Opti
             } catch {
                 _ => Option<str>.None
             }
-            let btn_val = match (dashboard_url.clone(), swap_ref) {
+            let btn_val = match (dashboard_url, swap_ref) {
                 (.Some(base), .Some(r)) => {
                     let sep = if base.contains("?") { "&" } else { "?" }
                     let web_app = gymclaw.json_util.obj_val([

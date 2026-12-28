@@ -416,7 +416,7 @@ pub fn parse_csv(
             let row = rows[ri]
             let order = get_field(row.view_of(), .Some(c_order))
             let date_str = get_field(row.view_of(), .Some(c_date))
-            let at = parse_strong_date(date_str, zone.clone())?
+            let at = parse_strong_date(date_str, zone)?
             let title = get_field(row.view_of(), c_title)
             let secs = duration_secs(get_field(row.view_of(), c_dur))
             let u_str = std.text.ascii_lower_str(get_field(row.view_of(), c_unit))
@@ -476,10 +476,10 @@ pub fn parse_csv(
         for ri in 1..rows.len() {
             let row = rows[ri]
             let start_str = get_field(row.view_of(), .Some(c_start))
-            let at = parse_hevy_date(start_str, zone.clone())?
+            let at = parse_hevy_date(start_str, zone)?
             let end_str = get_field(row.view_of(), c_end)
             let fin_opt = try {
-                Option<gymclaw.time.Ts>.Some(parse_hevy_date(end_str, zone.clone())?)
+                Option<gymclaw.time.Ts>.Some(parse_hevy_date(end_str, zone)?)
             } catch {
                 _ => .None
             }
@@ -1270,7 +1270,7 @@ pub fn export_csv(
         let Some(at) = w_rows[wi].get_opt_ts(1)? else { continue }
         let snap = w_rows[wi].get_json(2)?
         let dur_secs = w_rows[wi].get_opt_i64(3)? ?? 0
-        let date = format_local_dt(at, zone.clone())
+        let date = format_local_dt(at, zone)
         let title = gymclaw.json_util.get_str(snap, "name") ?? "Workout"
         let mins = dur_secs / 60
         let length = if mins >= 60 { "${mins / 60}h ${mins % 60}m" } else { "${mins}m" }
@@ -1348,7 +1348,7 @@ test "import joins plan history once, sets next weights, and export round-trips"
         let history = parse_csv(STRONG_SAMPLE, .None, time.TimeZone.utc())?
 
         let empty_map: Map<str, Option<str>> = Map.new()
-        let dry = import(db, history.clone(), empty_map.clone(), true, now, "r1")?
+        let _dry = import(db, history.clone(), empty_map.clone(), true, now, "r1")?
         assert db.query_i64("SELECT count(*) FROM workout_session", [])? == 0
         let unmapped = try { let _ = import(db, history.clone(), empty_map, false, now, "r2")?; "OK" } catch { e => e.code() }
         assert unmapped == "IMPORT_UNMAPPED"

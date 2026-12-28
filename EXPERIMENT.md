@@ -25,10 +25,19 @@ Full drop-in rewrite of `gymclaw` from Rust (`edition = 2024`, 74 `.rs` files) t
 | `gymclaw call profile_update` (SQLite `IMMEDIATE` tx write) | **10.46 ms** | **8.54 ms** | **1.23x faster** |
 | `gymclaw migrate` (fresh 25-table DB) | **10.45 ms** | **10.66 ms** | **0.98x** (SQLite DDL bound) |
 
-### Cross-Binary Drop-In Verification
+### Cross-Binary & Live HTTP Verification
 
 - Migrated a fresh DB with the Blood binary (`gymclaw migrate` -> `{"ok":true}`), verified with the Rust binary (`gymclaw doctor` -> `db.ok: true, schema_version: 20, expected_schema_version: 20`).
 - Verified identical tool catalog count (`41` in Blood, `41` in Rust), `call` JSON envelopes, `export` CSV, and `backup` (`VACUUM INTO`).
+- Started `gymclaw dashboard --addr 127.0.0.1:18766` from the native Blood binary and verified live TCP HTTP responses:
+  - `GET /` (gzip) -> `200 OK` (36.5 KB gzip, weak `ETag`)
+  - `GET /` (`If-None-Match`) -> `304 Not Modified`
+  - `GET /api/today` -> `200 OK` (valid JSON)
+  - `GET /api/state` -> `200 OK` (valid JSON)
+  - `GET /api/catalog` -> `200 OK` (56.3 KB JSON)
+  - `GET /export.csv` -> `200 OK` (Strong CSV; also caught & fixed `profile.get_profile` attempting `INSERT` on a read-only connection on a fresh DB!)
+  - `GET /` (`Host: evil.example`) -> `403 Forbidden` (DNS rebinding guard)
+- Fixed 9 discovered bugs directly in the Blood codebase (`personal_calendar.connect`, `extensions.has_workout_today` DST midnight + `fire_due_with_outbox` midnight grace window, `coach.handle_tap` empty prefix guard, `workout.cut_rest` 600s cap, `audit.refresh_progression` upsert for skipped exercises, `import.write` 0 kg assisted progression, `http.Response.retry_after` -> `openrouter`, and read-only `profile.get_profile`), and achieved clean `blood lint` exit `0` (0 errors, 0 warnings).
 
 ## 2. Bugs & Logical Issues Found in the Existing Rust Codebase
 

@@ -2141,7 +2141,7 @@ pub fn log_text(
         if is_warmup {
             value.set_type = gymclaw.db.models.SetType.Warmup
         }
-        let req = if chunks.len() == 1 { request_id.clone() } else { "$request_id:s$idx" }
+        let req = if chunks.len() == 1 { "$request_id" } else { "$request_id:s$idx" }
         let result = gymclaw.domain.workout.log_set(db, workout.id, value, now, req)?
         let data = gymclaw.json_util.empty_obj()
         if result.get_view("data") is .Some(d) {
