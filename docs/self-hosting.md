@@ -110,15 +110,14 @@ docker compose exec gymclaw gymclaw call delivery_resolve '{"delivery_id": "ID",
 
 ## Running it without Docker
 
-Rust stable. The default `heic` feature (iPhone photos) needs system libheif ≥ 1.17 (Debian:
-`libheif-dev` from bookworm-backports; macOS: `brew install libheif`); build with
-`--no-default-features` without it.
+Blood `v0.0.25`, `clang`, `lld`, SQLite >= 3.44 (`libsqlite3-dev`), and `libheif` (`libheif-dev` +
+`libheif-plugin-libde265` on Debian; `brew install libheif` on macOS).
 
 ```bash
-cargo build --release
+blood build --frozen -o gymclaw
 set -a; source .env; set +a   # .env is not loaded automatically; set GYMCLAW_TIMEZONE there, not TZ
-target/release/gymclaw migrate   # create or upgrade data/gymclaw.db
-target/release/gymclaw serve     # the bot
+./gymclaw migrate             # create or upgrade data/gymclaw.db
+./gymclaw serve               # the bot
 ```
 
 The container entrypoint runs `migrate` on every start; `serve` does not.

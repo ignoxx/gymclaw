@@ -1,7 +1,8 @@
 # Build context for deploy/Dockerfile (BuildKit prefers this over the root .dockerignore).
 *
-!Cargo.toml
-!Cargo.lock
+!package.blood
+!package.lock
+!blood-lint.json
 !src
 !web
 !assets/workout-guide
