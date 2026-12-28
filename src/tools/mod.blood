@@ -257,11 +257,15 @@ pub fn all() -> Vec<ToolDef> {
     for g in 0..groups.len() {
         let items = groups[g]
         for i in 0..items.len() {
+            let schema = match gymclaw.tools.schemas.for_tool(items[i].name) {
+                .Some(s) => s
+                .None => items[i].schema.clone()
+            }
             out.push(ToolDef {
                 name: items[i].name.clone(),
                 description: items[i].description.clone(),
                 listed: items[i].listed,
-                schema: items[i].schema.clone(),
+                schema,
             })
         }
     }
@@ -581,8 +585,29 @@ test "offered tools have object schemas and consolidated dispatch works" {
 
 test "tool schemas enforce boundary invariants" {
     let tools = all()
+    assert tools.len() == 41
+    let saw_ext = false
     for i in 0..tools.len() {
         assert !schema_has_property(tools[i].schema, "request_id")
         assert !tools[i].name.contains("sql") || tools[i].name == "sql_query"
+        assert gymclaw.tools.schemas.for_tool(tools[i].name) is .Some(_)
+        if tools[i].name == "extension" {
+            saw_ext = true
+            let encoded = tools[i].schema.encode()
+            assert encoded.contains("\"session\"")
+            assert encoded.contains("\"workout_started\"")
+            assert !encoded.contains("\"before_session\"")
+            assert !encoded.contains("\"after_session\"")
+        }
+        if tools[i].name == "delivery" {
+            assert tools[i].schema.encode().contains("\"pattern\":\"^(sent|not-sent)$$\"")
+        }
+        if tools[i].name == "template" {
+            assert tools[i].schema.encode().contains("\"minimum\":0")
+        }
+        if tools[i].name == "body" {
+            assert tools[i].schema.encode().contains("The weight on the scale")
+        }
     }
+    assert saw_ext
 }
