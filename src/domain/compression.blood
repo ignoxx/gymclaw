@@ -1,0 +1,231 @@
+/// Fit a template into a shorter slot: drop lowest-priority volume first and
+/// keep the first primary exercise plus its prerequisites.
+namespace gymclaw.domain.compression
+
+priv fn compute_duration(
+    template: gymclaw.domain.templates.TemplateDef,
+    profile: gymclaw.domain.profile.Profile,
+    first_primary: Option<str>,
+    counts: [i64],
+) -> i64 {
+    let kept_indices: Vec<u64> = []
+    for i in 0..template.exercises.len() {
+        if counts[i] > 0 {
+            kept_indices.push(i)
+        }
+    }
+    let seconds: i64 = 0
+    if first_primary is .Some(pid) {
+        for i in 0..template.exercises.len() {
+            if template.exercises[i].id == pid && counts[i] > 0 {
+                seconds += template.set_duration_seconds
+                break
+            }
+        }
+    }
+    let klen = kept_indices.len()
+    for ki in 0..klen {
+        let idx = kept_indices[ki]
+        let spec = template.exercises[idx]
+        let sets = counts[idx]
+        let per_set = spec.set_seconds() ?? template.set_duration_seconds
+        seconds += sets * per_set
+        // In a superset only the round's last exercise rests.
+        let paired_with_later = if spec.group is .Some(g) {
+            let found = false
+            for kj in (ki + 1)..klen {
+                let other = template.exercises[kept_indices[kj]]
+                if other.group is .Some(og) {
+                    if og == g {
+                        found = true
+                        break
+                    }
+                }
+            }
+            found
+        } else {
+            false
+        }
+        if paired_with_later {
+            continue
+        }
+        let rest = spec.rest_seconds ?? profile.rest_seconds
+        if sets > 1 {
+            seconds += (sets - 1) * rest
+        }
+        if ki + 1 < klen {
+            seconds += rest + template.transition_seconds
+        }
+    }
+    seconds
+}
+
+/// `{template, sets, budget_seconds, estimated_duration_seconds, reduced}`;
+/// fails with `WORKOUT_SLOT_TOO_SHORT` if nothing fits.
+pub fn compress_template(
+    template: gymclaw.domain.templates.TemplateDef,
+    profile: gymclaw.domain.profile.Profile,
+    budget_seconds: i64,
+) -> std.json.Value fails { gymclaw.error.Error } {
+    let n = template.exercises.len()
+    let counts: Vec<i64> = []
+    for i in 0..n {
+        counts.push(template.exercises[i].working_sets)
+    }
+    let first_primary: Option<str> = match template.warmup_exercise() {
+        .Some(e) => .Some(e.id.clone())
+        .None => .None
+    }
+    let protected: Vec<str> = []
+    if first_primary is .Some(pid) {
+        protected.push(pid.clone())
+    }
+    // Walk exercises in reverse to transitively protect prerequisites of protected exercises.
+    let ri = n
+    while ri > 0 {
+        ri -= 1
+        let spec = template.exercises[ri]
+        if protected.contains(spec.id) {
+            for j in 0..spec.requires_completed.len() {
+                let req = spec.requires_completed[j]
+                if !protected.contains(req) {
+                    protected.push(req.clone())
+                }
+            }
+        }
+    }
+
+    while compute_duration(template, profile, first_primary, counts.view_of()) > budget_seconds {
+        let kept_count: u64 = 0
+        for i in 0..n {
+            if counts[i] > 0 { kept_count += 1 }
+        }
+        // Pick lowest priority; on tie, pick highest index (latest in plan).
+        let best_idx: Option<u64> = .None
+        let best_prio: i64 = 0
+        for i in 0..n {
+            if counts[i] <= 0 { continue }
+            let spec = template.exercises[i]
+            let is_prot = protected.contains(spec.id)
+            if (is_prot && counts[i] == 1) || (kept_count == 1 && counts[i] == 1) {
+                continue
+            }
+            match best_idx {
+                .None => {
+                    best_idx = .Some(i)
+                    best_prio = spec.priority
+                }
+                .Some(prev) => {
+                    if spec.priority < best_prio || (spec.priority == best_prio && i > prev) {
+                        best_idx = .Some(i)
+                        best_prio = spec.priority
+                    }
+                }
+            }
+        }
+        let Some(drop_idx) = best_idx else {
+            fail gymclaw.error.domain(
+                "WORKOUT_SLOT_TOO_SHORT",
+                "Edited slot cannot fit required warm-up and primary movement; event kept, explicit adjustment needed",
+            )
+        }
+        counts[drop_idx] -= 1
+        // Removing a prerequisite cannot silently create an invalid execution order.
+        for i in 0..n {
+            let spec = template.exercises[i]
+            let broken = false
+            for j in 0..spec.requires_completed.len() {
+                let req_id = spec.requires_completed[j]
+                for k in 0..n {
+                    if template.exercises[k].id == req_id && counts[k] == 0 {
+                        broken = true
+                        break
+                    }
+                }
+                if broken { break }
+            }
+            if broken {
+                counts[i] = 0
+            }
+        }
+    }
+
+    let final_dur = compute_duration(template, profile, first_primary, counts.view_of())
+    let set_pairs: Vec<(str, std.json.Value)> = []
+    let reduced: Vec<std.json.Value> = []
+    for i in 0..n {
+        let spec = template.exercises[i]
+        set_pairs.push((spec.id.clone(), gymclaw.json_util.i64_val(counts[i])))
+        if counts[i] != spec.working_sets {
+            reduced.push(gymclaw.json_util.obj_val([
+                ("exercise_id", gymclaw.json_util.str_val(spec.id)),
+                ("from_sets", gymclaw.json_util.i64_val(spec.working_sets)),
+                ("to_sets", gymclaw.json_util.i64_val(counts[i])),
+            ]))
+        }
+    }
+    gymclaw.json_util.obj_val([
+        ("template", template.to_json()),
+        ("sets", gymclaw.json_util.obj_val(move set_pairs)),
+        ("budget_seconds", gymclaw.json_util.i64_val(budget_seconds)),
+        ("estimated_duration_seconds", gymclaw.json_util.i64_val(final_dur)),
+        ("reduced", gymclaw.json_util.list_val(move reduced)),
+    ])
+}
+
+test "compress_template fits full template, trims lowest priority first, and protects primary" {
+    provide { std.sys.Host } {
+        let raw = std.sys.Fs.read_text("src/domain/testdata/template.json")?
+        let tpl = gymclaw.domain.templates.TemplateDef.from_json(gymclaw.json_util.parse(raw)?)?
+        let prof = gymclaw.domain.profile.default_profile()
+
+        // Plenty of budget: no reductions.
+        let full = compress_template(tpl, prof, 7200)?
+        let est = gymclaw.json_util.get_i64(full, "estimated_duration_seconds") ?? 0
+        assert est > 0 && est <= 7200
+        match full.get_view("reduced") {
+            .Some(.List { items }) => assert items.len() == 0
+            _ => assert false
+        }
+
+        // Tighter budget: lateral-raise (priority 4) drops before bench (priority 10).
+        let tight = compress_template(tpl, prof, 1200)?
+        let tight_est = gymclaw.json_util.get_i64(tight, "estimated_duration_seconds") ?? 9999
+        assert tight_est <= 1200
+        let Some(sets_val) = tight.get_view("sets") else {
+            assert false
+            return
+        }
+        let bench_sets = gymclaw.json_util.get_i64(sets_val, "bench") ?? 0
+        let lat_sets = gymclaw.json_util.get_i64(sets_val, "lateral-raise") ?? 99
+        assert bench_sets >= 1
+        assert lat_sets < 3
+
+        // Impossible budget: fails with WORKOUT_SLOT_TOO_SHORT.
+        let err = try {
+            let _ = compress_template(tpl, prof, 10)?
+            "OK"
+        } catch {
+            e => e.code()
+        }
+        assert err == "WORKOUT_SLOT_TOO_SHORT"
+    }
+}
+
+test "compress_template respects superset rest sharing and prerequisite protection" {
+    let raw = "{\"id\":\"s\",\"name\":\"Superset\",\"exercises\":["
+    raw.push("{\"id\":\"pre\",\"name\":\"Pre\",\"role\":\"a\",\"working_sets\":2,\"target_weight\":20,\"priority\":1},")
+    raw.push("{\"id\":\"main\",\"name\":\"Main\",\"role\":\"b\",\"primary\":true,\"working_sets\":2,\"target_weight\":80,\"warmup_weight\":40,\"priority\":10,\"requires_completed\":[\"pre\"],\"group\":\"g1\"},")
+    raw.push("{\"id\":\"pair\",\"name\":\"Pair\",\"role\":\"c\",\"working_sets\":2,\"target_weight\":30,\"priority\":5,\"group\":\"g1\"}")
+    raw.push("]}")
+    let tpl = gymclaw.domain.templates.TemplateDef.from_json(gymclaw.json_util.parse(raw)?)?
+    let prof = gymclaw.domain.profile.default_profile()
+    // Tight budget that keeps at least 1 set of pre (prerequisite of primary) and 1 set of main.
+    let res = compress_template(tpl, prof, 360)?
+    let Some(sets_val) = res.get_view("sets") else {
+        assert false
+        return
+    }
+    assert (gymclaw.json_util.get_i64(sets_val, "pre") ?? 0) >= 1
+    assert (gymclaw.json_util.get_i64(sets_val, "main") ?? 0) >= 1
+}

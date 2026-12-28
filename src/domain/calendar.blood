@@ -1,0 +1,401 @@
+/// Week helpers over planned sessions (local week of a timestamp, workout names, slot allocation,
+/// weekly listing) plus RFC 5545 ICS calendar feed generation.
+namespace gymclaw.domain.calendar
+
+priv fn monday_zero_offset(w: std.time.Weekday) -> i64 {
+    match w {
+        .Mon => 0
+        .Tue => 1
+        .Wed => 2
+        .Thu => 3
+        .Fri => 4
+        .Sat => 5
+        .Sun => 6
+    }
+}
+
+/// Monday of the local week containing `stamp`.
+pub fn week_of(stamp: gymclaw.time.Ts, tz: time.TimeZone) -> std.time.Date {
+    let dt = gymclaw.time.local_datetime(stamp, tz)
+    let off = monday_zero_offset(std.time.weekday(dt.date))
+    std.time.add_days(dt.date, 0 - off)
+}
+
+/// Fail with `INVALID_WEEK_START` if `d` is not a Monday.
+pub fn require_monday(d: std.time.Date) fails { gymclaw.error.Error } {
+    if std.time.weekday(d) != std.time.Weekday.Mon {
+        fail gymclaw.error.domain("INVALID_WEEK_START", "week_start must be a Monday: ${std.time.format_date(d)}")
+    }
+}
+
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+/// Capitalize each alphabetic run: "leg day" -> "Leg Day", "upper-a" -> "Upper-A".
+priv fn title_case(text: str) -> str {
+    let out = ""
+    let prev_alpha = false
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if is_ascii_alpha(b) {
+            let nb = if prev_alpha {
+                if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+            } else {
+                if b >= 'a' && b <= 'z' { b - 32u8 } else { b }
+            }
+            out.push(std.text.from_scalar(nb.to_u32()))
+            prev_alpha = true
+        } else {
+            out.push(std.text.from_scalar(b.to_u32()))
+            prev_alpha = false
+        }
+    }
+    out
+}
+
+pub fn workout_name(session: gymclaw.db.models.PlannedSession) -> str {
+    if session.workout_plan_json.get_view("template") is .Some(tpl) {
+        if gymclaw.json_util.get_str(tpl, "name") is .Some(name) {
+            if !name.is_empty() {
+                return name
+            }
+        }
+    }
+    let raw = session.workout_template_id ?? "Workout"
+    title_case(raw)
+}
+
+/// Average seconds per set from completed (`PLAN_UPDATED`) workout history, else `default_seconds`.
+pub fn historical_set_duration(db: gymclaw.db.sqlite.Connection, default_seconds: f64) -> f64 needs { gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+    let sql = "SELECT workout_exercise_id, logged_at, rest_due_at FROM set_log WHERE workout_exercise_id IN (SELECT e.id FROM workout_exercise e JOIN workout_session w ON w.id = e.workout_session_id WHERE w.status = 'PLAN_UPDATED') ORDER BY workout_exercise_id, logged_at"
+    let rows = db.query(sql, [])?
+    let sum: f64 = 0.0
+    let count: i64 = 0
+    let i: u64 = 1
+    while i < rows.len() {
+        let prev_ex = rows[i - 1].get_str(0)?
+        let cur_ex = rows[i].get_str(0)?
+        if prev_ex == cur_ex {
+            let prev_start = rows[i - 1].get_opt_ts(2)? ?? rows[i - 1].get_ts(1)?
+            let cur_logged = rows[i].get_ts(1)?
+            let secs = (cur_logged.ns - prev_start.ns).to_f64() / 1_000_000_000.0
+            if secs >= 10.0 && secs <= 180.0 {
+                sum += secs
+                count += 1
+            }
+        }
+        i += 1
+    }
+    if count == 0 { default_seconds } else { sum / count.to_f64() }
+}
+
+priv fn extract_crowd_keys(plan: std.json.Value) -> std.json.Value {
+    let pairs: Vec<(str, std.json.Value)> = []
+    match plan {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                if keys[i].starts_with("crowd_") {
+                    pairs.push((keys[i].clone(), values[i].clone()))
+                }
+            }
+        }
+        _ => {}
+    }
+    gymclaw.json_util.obj_val(move pairs)
+}
+
+/// Fit the session's workout into its slot: `workout_plan_json` becomes the compressed plan
+/// (or an `error` entry if it can't fit), keeping any `crowd_*` keys. Caller saves the session.
+pub fn allocation(db: gymclaw.db.sqlite.Connection, mut session: gymclaw.db.models.PlannedSession) needs { std.sys.Env, std.sys.Clock, std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+    let Some(template_id) = session.workout_template_id else {
+        return
+    }
+    let tpl = match session.workout_plan_json.get_view("template") {
+        .Some(snap) => {
+            if !snap.is_null() {
+                gymclaw.domain.templates.TemplateDef.from_json(snap)?
+            } else {
+                gymclaw.domain.templates.get_template(db, template_id)?
+            }
+        }
+        .None => gymclaw.domain.templates.get_template(db, template_id)?
+    }
+    let hist = historical_set_duration(db, tpl.set_duration_seconds.to_f64())?
+    tpl.set_duration_seconds = std.f64.ceil(hist).to_i64()
+    let budget = session.planned_end_at.diff_secs(session.planned_start_at)
+    let crowd = extract_crowd_keys(session.workout_plan_json)
+    let prof = gymclaw.domain.profile.get_profile(db)?
+    let plan = try {
+        gymclaw.domain.compression.compress_template(tpl, prof, budget)?
+    } catch {
+        e => {
+            match e {
+                .Domain { code, .. } => {
+                    gymclaw.json_util.obj_val([
+                        ("template", tpl.to_json()),
+                        ("budget_seconds", gymclaw.json_util.i64_val(budget)),
+                        ("error", gymclaw.json_util.str_val(code)),
+                    ])
+                }
+                other => fail other
+            }
+        }
+    }
+    session.workout_plan_json = gymclaw.json_util.merge_objects(plan, crowd)
+}
+
+/// Read a `PlannedSession` from a SQLite row with standard column projection.
+pub fn planned_session_from_row(row: gymclaw.db.sqlite.Row) -> gymclaw.db.models.PlannedSession fails { gymclaw.error.Error } {
+    gymclaw.db.models.PlannedSession {
+        id: row.get_str(0)?,
+        week_id: row.get_str(1)?,
+        workout_template_id: row.get_opt_str(2)?,
+        workout_plan_json: row.get_json(3)?,
+        status: gymclaw.db.models.SessionStatus.parse(row.get_str(4)?)?,
+        planned_start_at: row.get_ts(5)?,
+        planned_end_at: row.get_ts(6)?,
+        prep_start_at: row.get_ts(7)?,
+        leave_home_at: row.get_ts(8)?,
+        user_locked: row.get_bool(9)?,
+        source_revision: row.get_i64(10)?,
+        created_at: row.get_ts(11)?,
+        updated_at: row.get_ts(12)?,
+        follows_session_id: row.get_opt_str(13)?,
+    }
+}
+
+pub const PLANNED_SESSION_COLS: str = "id, week_id, workout_template_id, workout_plan_json, status, planned_start_at, planned_end_at, prep_start_at, leave_home_at, user_locked, source_revision, created_at, updated_at, follows_session_id"
+
+pub fn session_to_json(s: gymclaw.db.models.PlannedSession) -> std.json.Value {
+    gymclaw.json_util.obj_val([
+        ("id", gymclaw.json_util.str_val(s.id)),
+        ("week_id", gymclaw.json_util.str_val(s.week_id)),
+        ("workout_template_id", gymclaw.json_util.opt_str_val(s.workout_template_id)),
+        ("workout_name", gymclaw.json_util.str_val(workout_name(s))),
+        ("status", gymclaw.json_util.str_val(s.status.as_str())),
+        ("planned_start_at", gymclaw.json_util.str_val(s.planned_start_at.iso())),
+        ("planned_end_at", gymclaw.json_util.str_val(s.planned_end_at.iso())),
+        ("prep_start_at", gymclaw.json_util.str_val(s.prep_start_at.iso())),
+        ("leave_home_at", gymclaw.json_util.str_val(s.leave_home_at.iso())),
+        ("user_locked", gymclaw.json_util.bool_val(s.user_locked)),
+        ("source_revision", gymclaw.json_util.i64_val(s.source_revision)),
+        ("workout_plan", s.workout_plan_json.clone()),
+    ])
+}
+
+/// Every session of the week starting `week_start` (any status).
+pub fn get_week(db: gymclaw.db.sqlite.Connection, week_start: std.time.Date) -> std.json.Value needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+    require_monday(week_start)?
+    let tz = gymclaw.domain.profile.get_profile(db)?.tz()
+    let rows = db.query("SELECT $PLANNED_SESSION_COLS FROM planned_session ORDER BY planned_start_at", [])?
+    let sessions: Vec<std.json.Value> = []
+    for i in 0..rows.len() {
+        let s = planned_session_from_row(rows[i])?
+        if week_of(s.planned_start_at, tz) == week_start {
+            sessions.push(session_to_json(s))
+        }
+    }
+    gymclaw.json_util.obj_val([
+        ("week_start", gymclaw.json_util.str_val(std.time.format_date(week_start))),
+        ("sessions", gymclaw.json_util.list_val(move sessions)),
+    ])
+}
+
+priv fn pad2(n: i64) -> str {
+    if n < 10 { "0$n" } else { "$n" }
+}
+
+priv fn pad4(n: i64) -> str {
+    if n < 10 { "000$n" }
+    else if n < 100 { "00$n" }
+    else if n < 1000 { "0$n" }
+    else { "$n" }
+}
+
+/// Format a UTC timestamp as RFC 5545 `YYYYMMDDTHHMMSSZ`.
+pub fn ics_utc(ts: gymclaw.time.Ts) -> str {
+    let dt = std.time.utc(ts.to_timestamp())
+    let y = pad4(dt.date.year.to_i64())
+    let mo = pad2(dt.date.month.to_i64())
+    let d = pad2(dt.date.day.to_i64())
+    let h = pad2(dt.time.hour.to_i64())
+    let mi = pad2(dt.time.minute.to_i64())
+    let s = pad2(dt.time.second.to_i64())
+    "$y$mo${d}T$h$mi${s}Z"
+}
+
+/// Escape RFC 5545 TEXT property values (`\`, `;`, `,`, newline).
+pub fn ics_escape(s: str) -> str {
+    let out = ""
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '\\' {
+            out.push("\\\\")
+        } else if b == ';' {
+            out.push("\\;")
+        } else if b == ',' {
+            out.push("\\,")
+        } else if b == '\n' {
+            out.push("\\n")
+        } else if b == '\r' {
+            // Skip CR in CRLF
+        } else {
+            out.push(s[i..(i + 1)])
+        }
+    }
+    out
+}
+
+priv fn plan_description_lines(s: gymclaw.db.models.PlannedSession) -> Vec<str> {
+    let out: Vec<str> = []
+    let Some(tpl_val) = s.workout_plan_json.get_view("template") else {
+        return out
+    }
+    let Some(exs_val) = tpl_val.get_view("exercises") else {
+        return out
+    }
+    let sets_val = s.workout_plan_json.get_view("sets")
+    match exs_val {
+        .List { items } => {
+            for i in 0..items.len() {
+                let item = items[i]
+                let id = gymclaw.json_util.get_str(item, "id") ?? ""
+                let name = gymclaw.json_util.get_str(item, "name") ?? id
+                let planned_sets = match sets_val {
+                    .Some(sv) => gymclaw.json_util.get_i64(sv, id) ?? (gymclaw.json_util.get_i64(item, "working_sets") ?? 0)
+                    .None => gymclaw.json_util.get_i64(item, "working_sets") ?? 0
+                }
+                if planned_sets > 0 {
+                    out.push("$name ($planned_sets sets)")
+                }
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+/// Generate a read-only RFC 5545 ICS calendar feed of active/completed sessions from the last 30 days onward.
+pub fn generate_ics(db: gymclaw.db.sqlite.Connection, now: gymclaw.time.Ts) -> str needs { std.sys.Env, std.sys.Clock, std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+    let profile = gymclaw.domain.profile.get_profile(db)?
+    let cutoff = now.days(-30)
+    let sql = "SELECT $PLANNED_SESSION_COLS FROM planned_session WHERE status NOT IN ('CANCELLED', 'SKIPPED', 'MISSED') AND planned_end_at >= ?1 ORDER BY planned_start_at"
+    let rows = db.query(sql, [gymclaw.db.sqlite.val_ts(cutoff)])?
+    let stamp = ics_utc(now)
+    let lines: Vec<str> = [
+        "BEGIN:VCALENDAR",
+        "VERSION:2.0",
+        "PRODID:-//gymclaw//Workouts//EN",
+        "X-WR-CALNAME:gymclaw",
+        "METHOD:PUBLISH",
+    ]
+    for i in 0..rows.len() {
+        let s = planned_session_from_row(rows[i])?
+        let summary = workout_name(s)
+        let desc_lines = plan_description_lines(s)
+        lines.push("BEGIN:VEVENT")
+        lines.push("UID:${s.id}@gymclaw")
+        lines.push("DTSTAMP:$stamp")
+        lines.push("DTSTART:${ics_utc(s.planned_start_at)}")
+        lines.push("DTEND:${ics_utc(s.planned_end_at)}")
+        lines.push("SUMMARY:${ics_escape(summary)}")
+        if profile.gym_address is .Some(addr) {
+            if !addr.is_empty() {
+                lines.push("LOCATION:${ics_escape(addr)}")
+            }
+        }
+        if !desc_lines.is_empty() {
+            lines.push("DESCRIPTION:${ics_escape(std.text.join(desc_lines, "\n"))}")
+        }
+        lines.push("END:VEVENT")
+    }
+    lines.push("END:VCALENDAR")
+    let body = std.text.join(lines, "\r\n")
+    body.push("\r\n")
+    body
+}
+
+test "week_of, workout_name, allocation, and ICS feed generation" {
+    provide { std.sys.Host, gymclaw.db.sqlite.Sqlite3, std.Unsafe } {
+        let db = gymclaw.db.test_db()?
+        defer db.close()
+        let berlin = gymclaw.time.zone("Europe/Berlin")?
+
+        // Wednesday 2026-10-14 10:00 UTC -> Monday 2026-10-12
+        let wed = gymclaw.time.Ts.parse("2026-10-14T10:00:00+00:00", .None)?
+        let mon = week_of(wed, berlin)
+        assert std.time.format_date(mon) == "2026-10-12"
+        require_monday(mon)?
+        let not_mon = try { require_monday(std.time.add_days(mon, 2))?; "OK" } catch { e => e.code() }
+        assert not_mon == "INVALID_WEEK_START"
+
+        // Seed template & profile address
+        let raw = std.sys.Fs.read_text("src/domain/testdata/template.json")?
+        let tpl = gymclaw.domain.templates.TemplateDef.from_json(gymclaw.json_util.parse(raw)?)?
+        let _ = gymclaw.domain.templates.upsert_template(db, tpl)?
+        let _ = gymclaw.domain.profile.update_profile(db, gymclaw.json_util.obj_val([
+            ("gym_address", gymclaw.json_util.str_val("123 Main St, Berlin")),
+        ]))?
+
+        // Build a planned session and allocate it
+        let session = gymclaw.db.models.PlannedSession {
+            id: "sess-1",
+            week_id: "2026-10-12",
+            workout_template_id: .Some("upper-a"),
+            workout_plan_json: gymclaw.json_util.obj_val([("crowd_score", gymclaw.json_util.f64_val(0.3))]),
+            status: gymclaw.db.models.SessionStatus.Committed,
+            planned_start_at: wed,
+            planned_end_at: wed.mins(70),
+            prep_start_at: wed.mins(-35),
+            leave_home_at: wed.mins(-20),
+            user_locked: false,
+            source_revision: 1,
+            created_at: wed,
+            updated_at: wed,
+            follows_session_id: .None,
+        }
+        allocation(db, mut session)?
+        assert workout_name(session) == "Upper A"
+        // crowd_score preserved
+        assert gymclaw.json_util.get_f64(session.workout_plan_json, "crowd_score") == .Some(0.3)
+
+        // Insert into DB and test get_week + generate_ics
+        let _ = db.execute(
+            "INSERT INTO planned_session (id, week_id, workout_template_id, workout_plan_json, status, planned_start_at, planned_end_at, prep_start_at, leave_home_at, user_locked, source_revision, created_at, updated_at, follows_session_id) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+            [
+                gymclaw.db.sqlite.val_text(session.id),
+                gymclaw.db.sqlite.val_text(session.week_id),
+                gymclaw.db.sqlite.val_opt_text(session.workout_template_id),
+                gymclaw.db.sqlite.val_text(session.workout_plan_json.encode()),
+                gymclaw.db.sqlite.val_text(session.status.as_str()),
+                gymclaw.db.sqlite.val_ts(session.planned_start_at),
+                gymclaw.db.sqlite.val_ts(session.planned_end_at),
+                gymclaw.db.sqlite.val_ts(session.prep_start_at),
+                gymclaw.db.sqlite.val_ts(session.leave_home_at),
+                gymclaw.db.sqlite.val_bool(session.user_locked),
+                gymclaw.db.sqlite.val_int(session.source_revision),
+                gymclaw.db.sqlite.val_ts(session.created_at),
+                gymclaw.db.sqlite.val_ts(session.updated_at),
+                gymclaw.db.sqlite.val_opt_text(session.follows_session_id),
+            ],
+        )?
+
+        let wk = get_week(db, mon)?
+        assert gymclaw.json_util.get_str(wk, "week_start") == .Some("2026-10-12")
+        match wk.get_view("sessions") {
+            .Some(.List { items }) => assert items.len() == 1
+            _ => assert false
+        }
+
+        let ics = generate_ics(db, wed)?
+        assert ics.contains("BEGIN:VCALENDAR\r\n")
+        assert ics.contains("BEGIN:VEVENT\r\n")
+        assert ics.contains("UID:sess-1@gymclaw\r\n")
+        assert ics.contains("SUMMARY:Upper A\r\n")
+        assert ics.contains("LOCATION:123 Main St\\, Berlin\r\n")
+        assert ics.contains("DTSTART:20261014T100000Z\r\n")
+        assert ics.contains("DESCRIPTION:Bench Press")
+        assert ics.contains("END:VCALENDAR\r\n")
+    }
+}

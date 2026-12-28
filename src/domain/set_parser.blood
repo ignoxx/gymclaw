@@ -1,0 +1,730 @@
+/// Parse a whole-message set in either order ("9x80", "80kgx9", "9 reps at 80").
+/// Reps first is the default; "+" marks weight ("+10x8", "8x+10"), per-side suffixes are ignored
+/// ("8/side", "8 per side"), bodyweight phrases log 0 kg, timed exercises take a duration
+/// ("25 min", "25m", "90s", "1:30"), distance exercises take a distance ("2 km", "40 m").
+namespace gymclaw.domain.set_parser
+
+@derive(Copy, Eq, Show)
+pub struct SetInput {
+    pub weight: f64
+    pub reps: i64
+    pub set_type: gymclaw.db.models.SetType
+    /// A timed set's length (reps 0, weight 0).
+    pub seconds: Option<i64>
+    /// A distance set's length (reps 0, weight 0).
+    pub meters: Option<f64>
+}
+
+pub fn SetInput.reps_set(weight: f64, reps: i64, set_type: gymclaw.db.models.SetType) -> SetInput {
+    SetInput { weight, reps, set_type, seconds: .None, meters: .None }
+}
+
+pub fn SetInput.timed(seconds: i64) -> SetInput {
+    SetInput { weight: 0.0, reps: 0, set_type: gymclaw.db.models.SetType.Working, seconds: .Some(seconds), meters: .None }
+}
+
+pub fn SetInput.distance(meters: f64) -> SetInput {
+    SetInput { weight: 0.0, reps: 0, set_type: gymclaw.db.models.SetType.Working, seconds: .None, meters: .Some(meters) }
+}
+
+pub fn SetInput.measure(s: SetInput) -> gymclaw.domain.templates.Measure {
+    match (s.seconds, s.meters) {
+        (.Some(_), _) => gymclaw.domain.templates.Measure.Time
+        (.None, .Some(_)) => gymclaw.domain.templates.Measure.Distance
+        (.None, .None) => gymclaw.domain.templates.Measure.Reps
+    }
+}
+
+pub fn SetInput.validate(s: SetInput) fails { gymclaw.error.Error } {
+    if !std.f64.is_finite(s.weight) || s.weight < 0.0 || s.reps < 0 {
+        fail gymclaw.error.domain("INVALID_SET", "Weight must be >= 0, reps > 0")
+    }
+    let block = s.reps != 0 || s.set_type != gymclaw.db.models.SetType.Working
+    match (s.seconds, s.meters) {
+        (.None, .None) => {
+            if s.reps == 0 {
+                fail gymclaw.error.domain("INVALID_SET", "Weight must be >= 0, reps > 0")
+            }
+        }
+        (.Some(sec), .None) => {
+            if sec < 1 || sec > 6 * 3600 || block {
+                fail gymclaw.error.domain("INVALID_SET", "A timed set is one working set of 1 s to 6 h, without reps")
+            }
+        }
+        (.None, .Some(m)) => {
+            if !std.f64.is_finite(m) || m <= 0.0 || m > 1_000_000.0 || block {
+                fail gymclaw.error.domain("INVALID_SET", "A distance set is one working set of up to 1000 km, without reps")
+            }
+        }
+        (.Some(_), .Some(_)) => {
+            fail gymclaw.error.domain("INVALID_SET", "A set is a time or a distance, not both")
+        }
+    }
+}
+
+pub fn SetInput.to_json(s: SetInput) -> std.json.Value {
+    let pairs: Vec<(str, std.json.Value)> = [
+        ("weight", gymclaw.json_util.f64_val(s.weight)),
+        ("reps", gymclaw.json_util.i64_val(s.reps)),
+        ("set_type", gymclaw.json_util.str_val(s.set_type.as_str())),
+        ("seconds", gymclaw.json_util.opt_i64_val(s.seconds)),
+    ]
+    if s.meters is .Some(m) {
+        pairs.push(("meters", gymclaw.json_util.f64_val(m)))
+    }
+    gymclaw.json_util.obj_val(move pairs)
+}
+
+priv const MAX_PLAUSIBLE_REPS: f64 = 30.0
+priv const MAX_MULTI_SETS: u64 = 8
+
+priv fn is_space(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+priv fn is_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn is_alpha(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+priv fn is_word_byte(b: u8) -> bool {
+    is_alpha(b) || is_digit(b) || b == '_'
+}
+
+/// Normalize ASCII lowercase and replace Unicode multiplication sign `×` (`\u{00d7}`) with `x`.
+priv fn normalize_input(text: str) -> str {
+    std.text.ascii_lower_str(text.trim()).replace("\u{00d7}", "x")
+}
+
+/// Strip per-side suffixes: "/side", "/ side", "per side", "each side", "a side", "each".
+priv fn strip_per_side(s: str) -> str {
+    let out = s.clone()
+    let patterns: Vec<str> = ["/ side", "/side", "per side", "each side", "a side", "each"]
+    let changed = true
+    while changed {
+        changed = false
+        for pi in 0..patterns.len() {
+            let pat = patterns[pi]
+            let pos = try { out.find(pat)? } catch { _ => 999_999_999u64 }
+            if pos < out.len() {
+                let end = pos + pat.len()
+                let word_ok_after = end == out.len() || !is_word_byte(out.byte(end))
+                let word_ok_before = if pat.byte(0) == '/' {
+                    true
+                } else {
+                    pos == 0 || !is_word_byte(out.byte(pos - 1))
+                }
+                if word_ok_before && word_ok_after {
+                    let start = pos
+                    while start > 0 && is_space(out.byte(start - 1)) {
+                        start -= 1
+                    }
+                    let rebuilt = ""
+                    rebuilt.push(out[0..start])
+                    rebuilt.push(out[end..out.len()])
+                    out = rebuilt
+                    changed = true
+                    break
+                }
+            }
+        }
+    }
+    out.trim()
+}
+
+/// Strip explicit warmup prefix/suffix ("w ", "wu ", "warm ", "warmup ", "warm-up ", " warmup", " (w)", etc.).
+priv fn strip_warmup(clean: str) -> (str, bool) {
+    let prefixes: Vec<str> = ["warm-up", "warm up", "warmup", "warm", "wu", "w"]
+    for i in 0..prefixes.len() {
+        let p = prefixes[i]
+        if clean.starts_with(p) && clean.len() > p.len() && is_space(clean.byte(p.len())) {
+            return (clean[p.len()..clean.len()].trim(), true)
+        }
+    }
+    let suffixes: Vec<str> = ["(warm-up)", "(warm up)", "(warmup)", "(warm)", "(wu)", "(w)", "warm-up", "warm up", "warmup", "wu"]
+    for i in 0..suffixes.len() {
+        let sfx = suffixes[i]
+        if clean.ends_with(sfx) && clean.len() > sfx.len() && is_space(clean.byte(clean.len() - sfx.len() - 1)) {
+            return (clean[0..(clean.len() - sfx.len())].trim(), true)
+        }
+    }
+    (clean.clone(), false)
+}
+
+/// Split a multi-set shorthand message (`8x80, 8x80, 7x80`, `w 10x40; 8x80`, newline-separated) into
+/// individual trimmed set chunks without splitting European decimal commas (`8x72,5`).
+pub fn split_chunks(text: str) -> Vec<str> {
+    let trimmed = text.trim()
+    let out: Vec<str> = []
+    let start: u64 = 0
+    let i: u64 = 0
+    let n = trimmed.len()
+    while i < n {
+        let b = trimmed.byte(i)
+        let is_sep = b == ';' || b == '\n' || (b == ',' && i + 1 < n && is_space(trimmed.byte(i + 1)))
+        if is_sep {
+            let chunk = trimmed[start..i].trim()
+            if !chunk.is_empty() {
+                out.push(move chunk)
+            }
+            i += 1
+            if b == ',' {
+                while i < n && is_space(trimmed.byte(i)) {
+                    i += 1
+                }
+            }
+            start = i
+        } else {
+            i += 1
+        }
+    }
+    if start <= n {
+        let chunk = trimmed[start..n].trim()
+        if !chunk.is_empty() {
+            out.push(move chunk)
+        }
+    }
+    out
+}
+
+/// Parse a non-negative integer at `pos`, returning `(value, next_pos)`.
+priv fn scan_uint(s: str, pos: u64) -> Option<(i64, u64)> {
+    let i = pos
+    let n = s.len()
+    while i < n && is_digit(s.byte(i)) {
+        i += 1
+    }
+    if i == pos { return .None }
+    let v = try { std.num.parse_i64(s[pos..i])? } catch { _ => return .None }
+    .Some((v, i))
+}
+
+/// Parse a non-negative decimal number (`\d+(?:[.,]\d+)?`) at `pos`, returning `(value, next_pos)`.
+priv fn scan_number(s: str, pos: u64) -> Option<(f64, u64)> {
+    let i = pos
+    let n = s.len()
+    while i < n && is_digit(s.byte(i)) {
+        i += 1
+    }
+    if i == pos { return .None }
+    if i < n && (s.byte(i) == '.' || s.byte(i) == ',') {
+        let dot = i
+        i += 1
+        let frac_start = i
+        while i < n && is_digit(s.byte(i)) {
+            i += 1
+        }
+        if i == frac_start {
+            // Trailing dot/comma isn't part of the number.
+            i = dot
+        }
+    }
+    let raw = s[pos..i].clone().replace(",", ".")
+    let v = try { std.num.parse_f64(raw)? } catch { _ => return .None }
+    if !std.f64.is_finite(v) { return .None }
+    .Some((v, i))
+}
+
+priv fn skip_spaces(s: str, pos: u64) -> u64 {
+    let i = pos
+    while i < s.len() && is_space(s.byte(i)) {
+        i += 1
+    }
+    i
+}
+
+/// Match `^(\d+)\s*(?:reps?|[x*])?$`.
+priv fn parse_reps_only(s: str) -> Option<i64> {
+    let (reps, pos) = scan_uint(s, 0)?
+    let p = skip_spaces(s, pos)
+    let rest = s[p..s.len()]
+    if rest.is_empty() || rest == "rep" || rest == "reps" || rest == "x" || rest == "*" {
+        .Some(reps)
+    } else {
+        .None
+    }
+}
+
+/// Detect and strip explicit bodyweight markers ("bw", "bodyweight", "body weight", "no weight",
+/// "without weight", "unweighted"), optionally parenthesised or joined by x/* ("bwx12", "12xbw").
+priv fn strip_bodyweight_marker(clean: str) -> (str, bool) {
+    let phrases: Vec<str> = ["without weight", "body weight", "bodyweight", "no weight", "unweighted", "bw"]
+    let found = false
+    let cur = clean.clone()
+    let progress = true
+    while progress {
+        progress = false
+        for pi in 0..phrases.len() {
+            let ph = phrases[pi]
+            let idx: u64 = 0
+            while idx < cur.len() {
+                let pos = try { cur.find_from(ph, idx)? } catch { _ => 999_999_999u64 }
+                if pos >= cur.len() { break }
+                let end = pos + ph.len()
+                let before_ok = if pos == 0 {
+                    true
+                } else {
+                    let b = cur.byte(pos - 1)
+                    if ph == "bw" {
+                        !is_word_byte(b) || b == 'x' || b == '*'
+                    } else {
+                        !is_word_byte(b)
+                    }
+                }
+                let after_ok = if end == cur.len() {
+                    true
+                } else {
+                    let b = cur.byte(end)
+                    if ph == "bw" {
+                        !is_word_byte(b) || b == 'x' || b == '*'
+                    } else {
+                        !is_word_byte(b)
+                    }
+                }
+                if before_ok && after_ok {
+                    // Expand to include optional surrounding parens and spaces.
+                    let l = pos
+                    while l > 0 && is_space(cur.byte(l - 1)) { l -= 1 }
+                    let r = end
+                    while r < cur.len() && is_space(cur.byte(r)) { r += 1 }
+                    if l > 0 && cur.byte(l - 1) == '(' && r < cur.len() && cur.byte(r) == ')' {
+                        l -= 1
+                        r += 1
+                    }
+                    let rebuilt = ""
+                    rebuilt.push(cur[0..l])
+                    rebuilt.push(" ")
+                    rebuilt.push(cur[r..cur.len()])
+                    cur = rebuilt
+                    found = true
+                    progress = true
+                    break
+                }
+                idx = pos + 1
+            }
+            if progress { break }
+        }
+    }
+    (cur, found)
+}
+
+priv fn parse_bodyweight(clean: str) -> Option<i64> {
+    let (stripped, has_bw) = strip_bodyweight_marker(clean)
+    if !has_bw { return .None }
+    let t = stripped.trim()
+    let l: u64 = 0
+    let r = t.len()
+    while l < r && (t.byte(l) == 'x' || t.byte(l) == '*') { l += 1 }
+    while r > l && (t.byte(r - 1) == 'x' || t.byte(r - 1) == '*') { r -= 1 }
+    let rest = t[l..r].trim()
+    let reps = parse_reps_only(rest)?
+    if reps > 0 { .Some(reps) } else { .None }
+}
+
+/// A time with its unit in seconds: "25 min", "25m", "1.5h", "90s", "1:30".
+priv fn parse_duration(text: str) -> Option<i64> {
+    let clean = std.text.ascii_lower_str(text.trim())
+    // Check M:SS form first
+    if clean.contains(":") {
+        let colon = try { clean.find(":")? } catch { _ => return .None }
+        let (mins, p1) = scan_uint(clean, 0)?
+        if p1 != colon { return .None }
+        let sec_str = clean[(colon + 1)..clean.len()]
+        if sec_str.len() != 2 || !is_digit(sec_str.byte(0)) || !is_digit(sec_str.byte(1)) {
+            return .None
+        }
+        let secs = (sec_str.byte(0) - '0').to_i64() * 10 + (sec_str.byte(1) - '0').to_i64()
+        if secs > 59 { return .None }
+        let total = mins * 60 + secs
+        return if total > 0 { .Some(total) } else { .None }
+    }
+    let (val, p1) = scan_number(clean, 0)?
+    let p2 = skip_spaces(clean, p1)
+    let unit = clean[p2..clean.len()]
+    let mult = match unit {
+        "h" | "hr" | "hrs" | "hour" | "hours" => 3600.0
+        "m" | "min" | "mins" | "minute" | "minutes" => 60.0
+        "s" | "sec" | "secs" | "second" | "seconds" => 1.0
+        _ => return .None
+    }
+    let secs = std.f64.round(val * mult).to_i64()
+    if secs > 0 { .Some(secs) } else { .None }
+}
+
+/// A distance in meters: "2 km", "2.5km", "500 meters". Bare "m" is meters only when `m_is_meters`.
+priv fn parse_distance(text: str, m_is_meters: bool) -> Option<f64> {
+    let clean = std.text.ascii_lower_str(text.trim())
+    let (val, p1) = scan_number(clean, 0)?
+    let p2 = skip_spaces(clean, p1)
+    let unit = clean[p2..clean.len()]
+    let meters = match unit {
+        "km" | "kilometer" | "kilometers" | "kilometre" | "kilometres" => val * 1000.0
+        "meter" | "meters" | "metre" | "metres" => val
+        "m" => if m_is_meters { val } else { return .None }
+        _ => return .None
+    }
+    if std.f64.is_finite(meters) && meters > 0.0 { .Some(meters) } else { .None }
+}
+
+/// A time or distance block as a working set, for exercises done for time or distance.
+pub fn parse_block(text: str, measure: gymclaw.domain.templates.Measure) -> Option<SetInput> {
+    let m_is_meters = measure == gymclaw.domain.templates.Measure.Distance
+    if parse_distance(text, m_is_meters) is .Some(d) {
+        return .Some(SetInput.distance(d))
+    }
+    match parse_duration(text) {
+        .Some(sec) => .Some(SetInput.timed(sec))
+        .None => .None
+    }
+}
+
+/// Parse `^(\d+)\s*reps?\s*(?:at|@)\s*(NUMBER)\s*(kg|lbs?)?$`.
+priv fn parse_at(clean: str) -> Option<(i64, f64, Option<str>)> {
+    let (reps, p1) = scan_uint(clean, 0)?
+    let p2 = skip_spaces(clean, p1)
+    let rest1 = clean[p2..clean.len()]
+    let after_rep = if rest1.starts_with("reps") {
+        p2 + 4
+    } else if rest1.starts_with("rep") {
+        p2 + 3
+    } else {
+        return .None
+    }
+    let p3 = skip_spaces(clean, after_rep)
+    let rest2 = clean[p3..clean.len()]
+    let after_at = if rest2.starts_with("at") && (rest2.len() == 2 || !is_alpha(rest2.byte(2))) {
+        p3 + 2
+    } else if rest2.starts_with("@") {
+        p3 + 1
+    } else {
+        return .None
+    }
+    let p4 = skip_spaces(clean, after_at)
+    let (weight, p5) = scan_number(clean, p4)?
+    let p6 = skip_spaces(clean, p5)
+    let unit_str = clean[p6..clean.len()]
+    let unit: Option<str> = match unit_str {
+        "" => .None
+        "kg" => .Some("kg")
+        "lb" => .Some("lb")
+        "lbs" => .Some("lbs")
+        _ => return .None
+    }
+    .Some((reps, weight, unit))
+}
+
+priv fn scan_unit_token(s: str, pos: u64) -> (Option<str>, u64) {
+    let p = skip_spaces(s, pos)
+    let rest = s[p..s.len()]
+    let toks: Vec<str> = ["reps", "rep", "lbs", "lb", "kg"]
+    for i in 0..toks.len() {
+        let t = toks[i]
+        if rest.starts_with(t) {
+            let end = p + t.len()
+            // Make sure it's not followed by another letter (except 'x' separator right after unit like "80kgx9").
+            if end == s.len() || !is_alpha(s.byte(end)) || s.byte(end) == 'x' {
+                return (.Some(t.clone()), end)
+            }
+        }
+    }
+    (.None, p)
+}
+
+/// Parse `^(\+\s*)?(NUMBER)\s*(kg|lbs?|reps?)?\s*[x*]\s*(\+\s*)?(NUMBER)\s*(kg|lbs?|reps?)?$`.
+priv fn parse_pair(clean: str) -> Option<(bool, f64, Option<str>, bool, f64, Option<str>)> {
+    let p: u64 = 0
+    let left_plus = false
+    if p < clean.len() && clean.byte(p) == '+' {
+        left_plus = true
+        p = skip_spaces(clean, p + 1)
+    }
+    let (a, p1) = scan_number(clean, p)?
+    let (left_u, p2) = scan_unit_token(clean, p1)
+    let p3 = skip_spaces(clean, p2)
+    if p3 >= clean.len() || (clean.byte(p3) != 'x' && clean.byte(p3) != '*') {
+        return .None
+    }
+    let p4 = skip_spaces(clean, p3 + 1)
+    let right_plus = false
+    if p4 < clean.len() && clean.byte(p4) == '+' {
+        right_plus = true
+        p4 = skip_spaces(clean, p4 + 1)
+    }
+    let (b, p5) = scan_number(clean, p4)?
+    let (right_u, p6) = scan_unit_token(clean, p5)
+    let p7 = skip_spaces(clean, p6)
+    if p7 != clean.len() {
+        return .None
+    }
+    .Some((left_plus, a, left_u, right_plus, b, right_u))
+}
+
+priv fn looks_like_single_set(text: str) -> bool {
+    let lowered = strip_per_side(normalize_input(text))
+    let (clean, _) = strip_warmup(lowered)
+    if parse_bodyweight(clean) is .Some(_) { return true }
+    if parse_pair(clean) is .Some(_) { return true }
+    if parse_at(clean) is .Some(_) { return true }
+    if parse_reps_only(clean) is .Some(_) { return true }
+    parse_block(clean, gymclaw.domain.templates.Measure.Distance) is .Some(_)
+}
+
+/// Whether a whole message reads as one or more sets (up to 8 comma/semicolon/newline-separated sets).
+pub fn looks_like_set(text: str) -> bool {
+    let chunks = split_chunks(text)
+    if chunks.is_empty() || chunks.len() > MAX_MULTI_SETS {
+        return false
+    }
+    for i in 0..chunks.len() {
+        if !looks_like_single_set(chunks[i]) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn ambiguous_err() -> gymclaw.error.Error {
+    gymclaw.error.domain("AMBIGUOUS_SET", "How many reps and what weight? E.g. 9x80.")
+}
+
+priv fn explicit_unit(u: Option<str>) -> Option<gymclaw.db.models.WeightUnit> {
+    match u {
+        .Some("kg") => .Some(gymclaw.db.models.WeightUnit.Kg)
+        .Some("lb") => .Some(gymclaw.db.models.WeightUnit.Lb)
+        .Some("lbs") => .Some(gymclaw.db.models.WeightUnit.Lb)
+        _ => .None
+    }
+}
+
+priv fn is_weight_unit(u: Option<str>) -> bool {
+    match u {
+        .Some("kg") | .Some("lb") | .Some("lbs") | .Some("+") => true
+        _ => false
+    }
+}
+
+priv fn is_rep_unit(u: Option<str>) -> bool {
+    match u {
+        .Some(s) => s.starts_with("rep")
+        .None => false
+    }
+}
+
+priv fn is_integer_f64(v: f64) -> bool {
+    std.f64.fract(v) == 0.0
+}
+
+priv fn abs_f64(x: f64) -> f64 {
+    if x < 0.0 { 0.0 - x } else { x }
+}
+
+/// Parse a single set of reps and weight (returned in canonical kg).
+pub fn parse_set(
+    text: str,
+    expected_weight: Option<f64>,
+    bodyweight: bool,
+    default_unit: gymclaw.db.models.WeightUnit,
+) -> SetInput fails { gymclaw.error.Error } {
+    let lowered = strip_per_side(normalize_input(text))
+    let (clean, is_warmup) = strip_warmup(lowered)
+    let set_type = if is_warmup { gymclaw.db.models.SetType.Warmup } else { gymclaw.db.models.SetType.Working }
+
+    let (_, has_bw) = strip_bodyweight_marker(clean)
+    if has_bw {
+        match parse_bodyweight(clean) {
+            .Some(reps) => return SetInput.reps_set(0.0, reps, set_type)
+            .None => fail ambiguous_err()
+        }
+    }
+    if bodyweight {
+        if parse_reps_only(clean) is .Some(reps) {
+            if reps > 0 {
+                return SetInput.reps_set(0.0, reps, set_type)
+            }
+        }
+    }
+    if parse_at(clean) is .Some((reps, weight, u)) {
+        if reps <= 0 || !std.f64.is_finite(weight) {
+            fail ambiguous_err()
+        }
+        let unit = explicit_unit(u) ?? default_unit
+        return SetInput.reps_set(unit.to_kg(weight), reps, set_type)
+    }
+    let Some((l_plus, a, l_u, r_plus, b, r_u)) = parse_pair(clean) else {
+        fail ambiguous_err()
+    }
+    let left: Option<str> = match l_u {
+        .Some(u) => .Some(u)
+        .None => if l_plus { .Some("+") } else { .None }
+    }
+    let right: Option<str> = match r_u {
+        .Some(u) => .Some(u)
+        .None => if r_plus { .Some("+") } else { .None }
+    }
+    if (is_weight_unit(left) && is_weight_unit(right)) || (is_rep_unit(left) && is_rep_unit(right)) {
+        fail ambiguous_err()
+    }
+    let parsed_unit = match explicit_unit(left) {
+        .Some(u) => u
+        .None => explicit_unit(right) ?? default_unit
+    }
+    let expected_display: Option<f64> = match expected_weight {
+        .Some(kg) => .Some(parsed_unit.to_display(kg))
+        .None => .None
+    }
+    let (weight, reps) = if is_weight_unit(left) || is_rep_unit(right) {
+        (a, b)
+    } else if is_weight_unit(right) || is_rep_unit(left) {
+        (b, a)
+    } else if !is_integer_f64(a) || !is_integer_f64(b) {
+        if !is_integer_f64(a) { (a, b) } else { (b, a) }
+    } else if (a > MAX_PLAUSIBLE_REPS) != (b > MAX_PLAUSIBLE_REPS) {
+        if a > MAX_PLAUSIBLE_REPS { (a, b) } else { (b, a) }
+    } else {
+        match expected_display {
+            .Some(exp) => {
+                let da = abs_f64(a - exp)
+                let db = abs_f64(b - exp)
+                if da != db {
+                    if da < db { (a, b) } else { (b, a) }
+                } else {
+                    (b, a)
+                }
+            }
+            .None => (b, a)
+        }
+    }
+    if !is_integer_f64(reps) || reps <= 0.0 {
+        fail ambiguous_err()
+    }
+    SetInput.reps_set(parsed_unit.to_kg(weight), reps.to_i64(), set_type)
+}
+
+/// Parse one or more sets separated by `;`, newline, or `, ` (preserving decimal commas).
+pub fn parse_sets(
+    text: str,
+    expected_weight: Option<f64>,
+    bodyweight: bool,
+    default_unit: gymclaw.db.models.WeightUnit,
+) -> Vec<SetInput> fails { gymclaw.error.Error } {
+    let chunks = split_chunks(text)
+    if chunks.is_empty() || chunks.len() > MAX_MULTI_SETS {
+        fail ambiguous_err()
+    }
+    let out: Vec<SetInput> = []
+    for i in 0..chunks.len() {
+        out.push(parse_set(chunks[i], expected_weight, bodyweight, default_unit)?)
+    }
+    out
+}
+
+priv fn wset(weight: f64, reps: i64) -> SetInput {
+    SetInput.reps_set(weight, reps, gymclaw.db.models.SetType.Working)
+}
+
+test "parses warmup markers and multi-set shorthand without breaking decimal comma" {
+    let warmups: Vec<str> = ["w 10x45", "wu 10x45kg", "warmup 10x45", "warm-up 10x45", "10x45 warmup", "10x45 (w)"]
+    for i in 0..warmups.len() {
+        let raw = warmups[i]
+        assert looks_like_set(raw)
+        let got = parse_set(raw, .Some(80.0), false, gymclaw.db.models.WeightUnit.Kg)?
+        assert got == SetInput.reps_set(45.0, 10, gymclaw.db.models.SetType.Warmup)
+    }
+    assert looks_like_set("8x80, 8x80, 7x80")
+    assert looks_like_set("w 10x40; 8x80; 8x80")
+    assert looks_like_set("8x72,5, 8x72,5")
+    assert split_chunks("8x72,5") == ["8x72,5"]
+    assert split_chunks("8x72,5, 8x72,5") == ["8x72,5", "8x72,5"]
+    assert !looks_like_set("8x80, skipped the last one")
+
+    let multi = parse_sets("w 10x40; 8x80; 7x80", .Some(80.0), false, gymclaw.db.models.WeightUnit.Kg)?
+    assert multi.len() == 3
+    assert multi[0] == SetInput.reps_set(40.0, 10, gymclaw.db.models.SetType.Warmup)
+    assert multi[1] == wset(80.0, 8)
+    assert multi[2] == wset(80.0, 7)
+}
+
+test "weighted sets units and disambiguation" {
+    let kg = gymclaw.db.models.WeightUnit.Kg
+    let lb = gymclaw.db.models.WeightUnit.Lb
+    assert parse_set("80x9", .None, false, kg)? == wset(80.0, 9)
+    assert parse_set("9x80", .None, false, kg)? == wset(80.0, 9)
+    assert parse_set("80 KG \u{00d7} 9", .None, false, kg)? == wset(80.0, 9)
+    assert parse_set("9 reps at 80kg", .None, false, kg)? == wset(80.0, 9)
+    assert parse_set("80kgx9 reps", .None, false, kg)? == wset(80.0, 9)
+    assert parse_set("8x72,5", .None, false, kg)? == wset(72.5, 8)
+    assert parse_set("72,5x8", .None, false, kg)? == wset(72.5, 8)
+    assert parse_set("+10x8", .None, false, kg)? == wset(10.0, 8)
+    assert parse_set("8/side x 10kg", .None, false, kg)? == wset(10.0, 8)
+    assert parse_set("+10 x 8 per side", .None, false, kg)? == wset(10.0, 8)
+    assert parse_set("135lb x 8", .None, false, kg)? == wset(61.23, 8)
+    assert parse_set("8 reps at 135 lb", .None, false, kg)? == wset(61.23, 8)
+    assert parse_set("8x135", .None, false, lb)? == wset(61.23, 8)
+    assert parse_set("8x60kg", .None, false, lb)? == wset(60.0, 8)
+    assert parse_set("10x12", .Some(10.0), false, kg)? == wset(10.0, 12)
+    assert parse_set("10x12", .None, false, kg)? == wset(12.0, 10)
+    assert parse_set("49x10", .Some(10.0), false, kg)? == wset(49.0, 10)
+}
+
+test "bodyweight time and distance sets" {
+    let kg = gymclaw.db.models.WeightUnit.Kg
+    assert parse_set("13", .None, true, kg)? == wset(0.0, 13)
+    assert parse_set("13 reps", .None, true, kg)? == wset(0.0, 13)
+    assert parse_set("13x", .None, true, kg)? == wset(0.0, 13)
+    assert parse_set("8/side", .None, true, kg)? == wset(0.0, 8)
+    assert parse_set("8 per side", .None, true, kg)? == wset(0.0, 8)
+
+    let bw_phrases: Vec<str> = ["12 reps (no weight)", "12 bw", "12 bodyweight", "bw x12", "12xbw", "12 unweighted"]
+    for i in 0..bw_phrases.len() {
+        let ph = bw_phrases[i]
+        assert looks_like_set(ph)
+        assert parse_set(ph, .Some(40.0), false, kg)? == wset(0.0, 12)
+    }
+
+    let time_m = gymclaw.domain.templates.Measure.Time
+    let dist_m = gymclaw.domain.templates.Measure.Distance
+    assert parse_block("25 min", time_m) == .Some(SetInput.timed(1500))
+    assert parse_block("25m", time_m) == .Some(SetInput.timed(1500))
+    assert parse_block("1.5h", time_m) == .Some(SetInput.timed(5400))
+    assert parse_block("1:30", time_m) == .Some(SetInput.timed(90))
+    assert parse_block("40 m", time_m) == .Some(SetInput.timed(2400))
+    assert parse_block("40 m", dist_m) == .Some(SetInput.distance(40.0))
+    assert parse_block("2 km", time_m) == .Some(SetInput.distance(2000.0))
+    assert parse_block("2.5km", dist_m) == .Some(SetInput.distance(2500.0))
+    assert parse_block("500 meters", dist_m) == .Some(SetInput.distance(500.0))
+}
+
+test "rejects invalid ambiguous and chat inputs" {
+    let kg = gymclaw.db.models.WeightUnit.Kg
+    let bad: Vec<str> = [
+        "how long do I rest?",
+        "80x9 then 80x10",
+        "did 12 reps (no weight) today",
+        "12,5",
+        "80,5",
+        "12 kg bw",
+        "12x40 bw",
+        "no weight",
+        "-80x9",
+        "80x9?",
+        "80/9",
+    ]
+    for i in 0..bad.len() {
+        let s = bad[i]
+        assert !looks_like_set(s)
+        let ok = try { let _ = parse_set(s, .Some(40.0), true, kg)?; true } catch { _ => false }
+        assert !ok
+    }
+    let amb: Vec<str> = ["80", "9 reps", "80kg x 9kg", "80lb x 9kg", "+8x+10", "25 min"]
+    for i in 0..amb.len() {
+        let ok = try { let _ = parse_set(amb[i], .None, false, kg)?; true } catch { _ => false }
+        assert !ok
+    }
+    let bad_blocks: Vec<str> = ["40", "10x40", "0 min", "1:75", "25 min 30"]
+    for i in 0..bad_blocks.len() {
+        assert parse_block(bad_blocks[i], gymclaw.domain.templates.Measure.Distance) is .None
+    }
+}

@@ -1,0 +1,394 @@
+/// Travel/sickness/unavailable blocks: persistent owner overrides.
+namespace gymclaw.domain.availability
+
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct Interval {
+    pub start: gymclaw.time.Ts
+    pub end: gymclaw.time.Ts
+}
+
+/// Half-open intervals `[start, end)` overlap.
+pub fn overlaps(start: gymclaw.time.Ts, end: gymclaw.time.Ts, other: Interval) -> bool {
+    start < other.end && other.start < end
+}
+
+/// Active blocks overlapping `[start, end)`.
+pub fn blocks(db: gymclaw.db.sqlite.Connection, start: gymclaw.time.Ts, end: gymclaw.time.Ts) -> Vec<Interval> needs { gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+    let rows = db.query(
+        "SELECT start_at, end_at FROM availability_block WHERE status = 'ACTIVE' AND start_at < ?1 AND end_at > ?2",
+        [gymclaw.db.sqlite.val_ts(end), gymclaw.db.sqlite.val_ts(start)],
+    )?
+    let out: Vec<Interval> = []
+    for i in 0..rows.len() {
+        out.push(Interval { start: rows[i].get_ts(0)?, end: rows[i].get_ts(1)? })
+    }
+    out
+}
+
+/// Session window expanded to include prep, commute to gym, and commute home.
+pub fn expanded(session: gymclaw.db.models.PlannedSession, profile: gymclaw.domain.profile.Profile) -> (gymclaw.time.Ts, gymclaw.time.Ts) {
+    let prep = session.planned_start_at.mins(0 - (profile.prep_minutes + profile.commute_to_gym_minutes))
+    let home = session.planned_end_at.mins(profile.commute_home_minutes)
+    (prep, home)
+}
+
+/// A block covers the session including prep and travel.
+pub fn session_blocked(db: gymclaw.db.sqlite.Connection, session: gymclaw.db.models.PlannedSession) -> bool needs { std.sys.Env, std.sys.Clock, std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+    let prof = gymclaw.domain.profile.get_profile(db)?
+    let (prep, home) = expanded(session, prof)
+    !blocks(db, prep, home)?.is_empty()
+}
+
+/// This week, next week and every week with an upcoming open session (sorted, deduplicated).
+pub fn affected_weeks(db: gymclaw.db.sqlite.Connection, now: gymclaw.time.Ts) -> Vec<std.time.Date> needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+    let tz = gymclaw.domain.profile.get_profile(db)?.tz()
+    let weeks: Vec<std.time.Date> = [
+        gymclaw.domain.calendar.week_of(now, tz),
+        gymclaw.domain.calendar.week_of(now.days(7), tz),
+    ]
+    let rows = db.query(
+        "SELECT planned_start_at FROM planned_session WHERE status IN ('TENTATIVE', 'COMMITTED') AND planned_start_at > ?1",
+        [gymclaw.db.sqlite.val_ts(now)],
+    )?
+    for i in 0..rows.len() {
+        let w = gymclaw.domain.calendar.week_of(rows[i].get_ts(0)?, tz)
+        if !weeks.contains(w) {
+            weeks.push(w)
+        }
+    }
+    weeks.sort()
+    // Deduplicate in case now and now+7d or rows matched.
+    let dedup: Vec<std.time.Date> = []
+    for i in 0..weeks.len() {
+        if !dedup.contains(weeks[i]) {
+            dedup.push(weeks[i])
+        }
+    }
+    dedup
+}
+
+priv fn cancel_pending_session_jobs(db: gymclaw.db.sqlite.Connection, session_id: str, now: gymclaw.time.Ts) needs { gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
+    let _ = db.execute(
+        "UPDATE notification_job SET status = 'CANCELLED', handled_at = ?1 WHERE planned_session_id = ?2 AND status = 'PENDING'",
+        [gymclaw.db.sqlite.val_ts(now), gymclaw.db.sqlite.val_text(session_id)],
+    )?
+}
+
+/// Check for an existing idempotent mutation result; fails on `REQUEST_ID_REQUIRED` or `IDEMPOTENCY_CONFLICT`.
+priv fn check_idempotent(
+    db: gymclaw.db.sqlite.Connection,
+    operation: str,
+    request_id: str,
+    intent: std.json.Value,
+) -> Option<std.json.Value> needs { gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+    if request_id.is_empty() || request_id.len() > 200 {
+        fail gymclaw.error.domain("REQUEST_ID_REQUIRED", "Mutation requires request ID (1-200 characters)")
+    }
+    let request = gymclaw.json_util.obj_val([
+        ("operation", gymclaw.json_util.str_val(operation)),
+        ("intent", intent.clone()),
+    ])
+    let existing = db.query_opt(
+        "SELECT payload_json FROM agent_event WHERE correlation_id = ?1",
+        [gymclaw.db.sqlite.val_text(request_id)],
+    )?
+    if existing is .Some(row) {
+        let payload = row.get_json(0)?
+        let prev_req = payload.get_view("request")
+        let same = match prev_req {
+            .Some(pr) => pr.encode() == request.encode()
+            .None => false
+        }
+        if !same {
+            fail gymclaw.error.domain("IDEMPOTENCY_CONFLICT", "Request ID already used with different intent")
+        }
+        let res = match payload.get_view("result") {
+            .Some(r) => r.to_owned()
+            .None => gymclaw.json_util.empty_obj()
+        }
+        return .Some(res)
+    }
+    .None
+}
+
+/// Record a completed idempotent mutation as an `agent_event` and return `{"data": data}`.
+priv fn record_idempotent(
+    db: gymclaw.db.sqlite.Connection,
+    operation: str,
+    request_id: str,
+    intent: std.json.Value,
+    data: std.json.Value,
+    now: gymclaw.time.Ts,
+) -> std.json.Value needs { std.sys.Random, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
+    let request = gymclaw.json_util.obj_val([
+        ("operation", gymclaw.json_util.str_val(operation)),
+        ("intent", intent.clone()),
+    ])
+    let result = gymclaw.json_util.obj_val([("data", data.clone())])
+    let event_payload = gymclaw.json_util.obj_val([
+        ("request", request),
+        ("result", result.clone()),
+    ])
+    let _ = db.execute(
+        "INSERT INTO agent_event (id, type, created_at, payload_json, handled_at, correlation_id) VALUES (?1, ?2, ?3, ?4, NULL, ?5)",
+        [
+            gymclaw.db.sqlite.val_text(gymclaw.db.new_id()),
+            gymclaw.db.sqlite.val_text(operation),
+            gymclaw.db.sqlite.val_ts(now),
+            gymclaw.db.sqlite.val_text(event_payload.encode()),
+            gymclaw.db.sqlite.val_text(request_id),
+        ],
+    )?
+    result
+}
+
+/// Owner is away/sick/busy over `[start, end)`: reminders in that window stop, and when
+/// `cancel_sessions` is true any open unstarted sessions in that window are cancelled cleanly.
+pub fn add(
+    db: gymclaw.db.sqlite.Connection,
+    start: gymclaw.time.Ts,
+    end: gymclaw.time.Ts,
+    kind: gymclaw.db.models.BlockKind,
+    cancel_sessions: bool,
+    now: gymclaw.time.Ts,
+    request_id: str,
+) -> std.json.Value needs { std.sys.Env, std.sys.Clock, std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+    if start >= end {
+        fail gymclaw.error.domain("INVALID_INTERVAL", "Interval end must follow start")
+    }
+    let intent = gymclaw.json_util.obj_val([
+        ("start", gymclaw.json_util.str_val(start.iso())),
+        ("end", gymclaw.json_util.str_val(end.iso())),
+        ("kind", gymclaw.json_util.str_val(kind.as_str())),
+        ("cancel_sessions", gymclaw.json_util.bool_val(cancel_sessions)),
+    ])
+    if check_idempotent(db, "availability.added", request_id, intent)? is .Some(prev) {
+        return prev
+    }
+    let profile = gymclaw.domain.profile.get_profile(db)?
+    let block_id = gymclaw.db.new_id()
+    let _ = db.execute(
+        "INSERT INTO availability_block (id, start_at, end_at, kind, status, created_at, retracted_at) VALUES (?1, ?2, ?3, ?4, 'ACTIVE', ?5, NULL)",
+        [
+            gymclaw.db.sqlite.val_text(block_id),
+            gymclaw.db.sqlite.val_ts(start),
+            gymclaw.db.sqlite.val_ts(end),
+            gymclaw.db.sqlite.val_text(kind.as_str()),
+            gymclaw.db.sqlite.val_ts(now),
+        ],
+    )?
+    let cancelled: Vec<std.json.Value> = []
+    let warnings: Vec<std.json.Value> = []
+    let cols = gymclaw.domain.calendar.PLANNED_SESSION_COLS
+    let rows = db.query(
+        "SELECT $cols FROM planned_session WHERE status IN ('TENTATIVE', 'COMMITTED') AND planned_end_at >= ?1 ORDER BY rowid",
+        [gymclaw.db.sqlite.val_ts(now)],
+    )?
+    for i in 0..rows.len() {
+        let plan = gymclaw.domain.calendar.planned_session_from_row(rows[i])?
+        let (prep, home) = expanded(plan, profile)
+        if prep < end && home > start {
+            let trained = db.query_opt(
+                "SELECT id FROM workout_session WHERE planned_session_id = ?1 AND started_at IS NOT NULL",
+                [gymclaw.db.sqlite.val_text(plan.id)],
+            )? is .Some(_)
+            if cancel_sessions && !trained {
+                let _ = db.execute(
+                    "UPDATE planned_session SET status = 'CANCELLED', updated_at = ?1 WHERE id = ?2",
+                    [gymclaw.db.sqlite.val_ts(now), gymclaw.db.sqlite.val_text(plan.id)],
+                )?
+                cancel_pending_session_jobs(db, plan.id, now)?
+                cancelled.push(gymclaw.json_util.str_val(plan.id))
+            } else {
+                cancel_pending_session_jobs(db, plan.id, now)?
+                if !cancel_sessions {
+                    warnings.push(gymclaw.json_util.str_val("Session ${plan.id}: blocked by ${kind.as_str()} availability override"))
+                }
+            }
+        }
+    }
+    let data = gymclaw.json_util.obj_val([
+        ("block_id", gymclaw.json_util.str_val(block_id)),
+        ("kind", gymclaw.json_util.str_val(kind.as_str())),
+        ("start", gymclaw.json_util.str_val(start.iso())),
+        ("end", gymclaw.json_util.str_val(end.iso())),
+        ("cancelled_sessions", gymclaw.json_util.list_val(move cancelled)),
+        ("warnings", gymclaw.json_util.list_val(move warnings)),
+    ])
+    record_idempotent(db, "availability.added", request_id, intent, data, now)?
+}
+
+/// Auto-lift any active time-off block covering `now` when the owner chooses to start a workout.
+/// Rules are defaults, never lockouts.
+pub fn resume_if_blocked(db: gymclaw.db.sqlite.Connection, now: gymclaw.time.Ts) -> u64 needs { gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+    let rows = db.query(
+        "SELECT id FROM availability_block WHERE status = 'ACTIVE' AND start_at <= ?1 AND end_at > ?1 ORDER BY start_at",
+        [gymclaw.db.sqlite.val_ts(now)],
+    )?
+    for i in 0..rows.len() {
+        let id = rows[i].get_str(0)?
+        let _ = db.execute(
+            "UPDATE availability_block SET status = 'RETRACTED', retracted_at = ?1 WHERE id = ?2",
+            [gymclaw.db.sqlite.val_ts(now), gymclaw.db.sqlite.val_text(id)],
+        )?
+    }
+    rows.len()
+}
+
+/// After an active time-off block ends, if the owner hasn't trained since it began and has no
+/// upcoming sessions in the next 7 days, emit one gentle check-in wake (deduplicated).
+pub fn check_ended_pauses(db: gymclaw.db.sqlite.Connection, now: gymclaw.time.Ts) -> Vec<str> needs { std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+    let window = now.hours(-48)
+    let next_week = now.days(7)
+    let rows = db.query(
+        "SELECT id, start_at, kind FROM availability_block WHERE status = 'ACTIVE' AND end_at <= ?1 AND end_at >= ?2 ORDER BY end_at",
+        [gymclaw.db.sqlite.val_ts(now), gymclaw.db.sqlite.val_ts(window)],
+    )?
+    let nudged: Vec<str> = []
+    for i in 0..rows.len() {
+        let block_id = rows[i].get_str(0)?
+        let start_at = rows[i].get_ts(1)?
+        let kind = rows[i].get_str(2)?
+        let trained = db.query_opt(
+            "SELECT id FROM workout_session WHERE started_at >= ?1",
+            [gymclaw.db.sqlite.val_ts(start_at)],
+        )? is .Some(_)
+        let has_upcoming = db.query_opt(
+            "SELECT id FROM planned_session WHERE status IN ('TENTATIVE', 'COMMITTED') AND planned_start_at >= ?1 AND planned_start_at < ?2",
+            [gymclaw.db.sqlite.val_ts(now), gymclaw.db.sqlite.val_ts(next_week)],
+        )? is .Some(_)
+        if trained || has_upcoming {
+            continue
+        }
+        let corr = "agent:planning.attention:pause_ended:$block_id"
+        let already = db.query_opt(
+            "SELECT id FROM agent_event WHERE correlation_id = ?1",
+            [gymclaw.db.sqlite.val_text(corr)],
+        )? is .Some(_)
+        if !already {
+            let payload = gymclaw.json_util.obj_val([
+                ("reason", gymclaw.json_util.str_val("pause_ended")),
+                ("block_id", gymclaw.json_util.str_val(block_id)),
+                ("kind", gymclaw.json_util.str_val(kind)),
+                ("instruction", gymclaw.json_util.str_val("The owner's time-off pause just ended and nothing is planned for the next 7 days. Send one short, low-pressure line asking if they're ready to ease back in or want a few more days.")),
+            ])
+            let _ = db.execute(
+                "INSERT INTO agent_event (id, type, created_at, payload_json, handled_at, correlation_id) VALUES (?1, 'planning.attention', ?2, ?3, NULL, ?4)",
+                [
+                    gymclaw.db.sqlite.val_text(gymclaw.db.new_id()),
+                    gymclaw.db.sqlite.val_ts(now),
+                    gymclaw.db.sqlite.val_text(payload.encode()),
+                    gymclaw.db.sqlite.val_text(corr),
+                ],
+            )?
+        }
+        nudged.push(move block_id)
+    }
+    nudged
+}
+
+/// Remove a block; planning around it resumes.
+pub fn retract(
+    db: gymclaw.db.sqlite.Connection,
+    block_id: str,
+    now: gymclaw.time.Ts,
+    request_id: str,
+) -> std.json.Value needs { std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+    let intent = gymclaw.json_util.obj_val([("block_id", gymclaw.json_util.str_val(block_id))])
+    if check_idempotent(db, "availability.retracted", request_id, intent)? is .Some(prev) {
+        return prev
+    }
+    let Some(row) = db.query_opt(
+        "SELECT created_at FROM availability_block WHERE id = ?1",
+        [gymclaw.db.sqlite.val_text(block_id)],
+    )? else {
+        fail gymclaw.error.domain("AVAILABILITY_NOT_FOUND", "Unknown availability block")
+    }
+    let created_at = row.get_ts(0)?
+    if now < created_at {
+        fail gymclaw.error.domain("TIME_REVERSED", "Retraction precedes availability creation")
+    }
+    let _ = db.execute(
+        "UPDATE availability_block SET status = 'RETRACTED', retracted_at = ?1 WHERE id = ?2",
+        [gymclaw.db.sqlite.val_ts(now), gymclaw.db.sqlite.val_text(block_id)],
+    )?
+    let data = gymclaw.json_util.obj_val([
+        ("block_id", gymclaw.json_util.str_val(block_id)),
+        ("status", gymclaw.json_util.str_val(gymclaw.db.models.BlockStatus.Retracted.as_str())),
+        ("warnings", gymclaw.json_util.list_val([])),
+        ("instruction", gymclaw.json_util.str_val("Availability override removed. Valid future planning resumed.")),
+    ])
+    record_idempotent(db, "availability.retracted", request_id, intent, data, now)?
+}
+
+test "availability add, cancel sessions, check_ended_pauses dedup, resume_if_blocked, and retract" {
+    provide { std.sys.Host, gymclaw.db.sqlite.Sqlite3, std.Unsafe } {
+        let db = gymclaw.db.test_db()?
+        defer db.close()
+        let sun = gymclaw.time.Ts.parse("2026-10-11T17:00:00+00:00", .None)?
+        let mon = sun.hours(24)
+
+        // Insert a planned session and a pending notification job for it.
+        let _ = db.execute(
+            "INSERT INTO planned_session (id, week_id, workout_template_id, workout_plan_json, status, planned_start_at, planned_end_at, prep_start_at, leave_home_at, user_locked, source_revision, created_at, updated_at) VALUES ('s1', '2026-10-12', 'upper-a', '{}', 'COMMITTED', ?1, ?2, ?3, ?4, 0, 1, ?5, ?5)",
+            [
+                gymclaw.db.sqlite.val_ts(mon),
+                gymclaw.db.sqlite.val_ts(mon.mins(60)),
+                gymclaw.db.sqlite.val_ts(mon.mins(-35)),
+                gymclaw.db.sqlite.val_ts(mon.mins(-20)),
+                gymclaw.db.sqlite.val_ts(sun),
+            ],
+        )?
+        let _ = db.execute(
+            "INSERT INTO notification_job (id, kind, planned_session_id, due_at, status, payload_json) VALUES ('j1', 'LEAVE', 's1', ?1, 'PENDING', '{}')",
+            [gymclaw.db.sqlite.val_ts(mon.mins(-20))],
+        )?
+
+        // Add sick block with cancel_sessions = true
+        let end = sun.days(6)
+        let res = add(db, sun, end, gymclaw.db.models.BlockKind.Sick, true, sun, "req-pause-1")?
+        let Some(data) = res.get_view("data") else {
+            assert false
+            return
+        }
+        match data.get_view("cancelled_sessions") {
+            .Some(.List { items }) => assert items.len() == 1
+            _ => assert false
+        }
+        assert db.query_i64("SELECT count(*) FROM planned_session WHERE status = 'CANCELLED'", [])? == 1
+        assert db.query_i64("SELECT count(*) FROM notification_job WHERE status = 'PENDING'", [])? == 0
+
+        // Idempotent retry returns the same result
+        let retry_res = add(db, sun, end, gymclaw.db.models.BlockKind.Sick, true, sun, "req-pause-1")?
+        assert retry_res.encode() == res.encode()
+
+        // Ended pause emits one deduplicated planning.attention event
+        let n1 = check_ended_pauses(db, end.mins(60))?
+        assert n1.len() == 1
+        let n2 = check_ended_pauses(db, end.mins(120))?
+        assert n2.len() == 1
+        assert db.query_i64("SELECT count(*) FROM agent_event WHERE type = 'planning.attention'", [])? == 1
+
+        // Active block auto-lifts via resume_if_blocked
+        let b2 = add(db, end.mins(180), end.hours(48), gymclaw.db.models.BlockKind.Travel, false, end.mins(180), "req-pause-2")?
+        let b2_id = match b2.get_view("data") {
+            .Some(d) => gymclaw.json_util.get_str(d, "block_id") ?? ""
+            .None => ""
+        }
+        assert blocks(db, end.mins(200), end.mins(300))?.len() == 1
+        assert resume_if_blocked(db, end.mins(240))? == 1
+        assert blocks(db, end.mins(200), end.mins(300))?.is_empty()
+
+        // Retract checks TIME_REVERSED and succeeds at valid timestamp
+        let b3 = add(db, end.hours(72), end.hours(96), gymclaw.db.models.BlockKind.Unavailable, false, end.hours(70), "req-pause-3")?
+        let b3_id = match b3.get_view("data") {
+            .Some(d) => gymclaw.json_util.get_str(d, "block_id") ?? ""
+            .None => ""
+        }
+        let rev = try { let _ = retract(db, b3_id, end.hours(60), "req-retract-bad")?; "OK" } catch { e => e.code() }
+        assert rev == "TIME_REVERSED"
+        let _ = retract(db, b3_id, end.hours(71), "req-retract-ok")?
+        assert db.query_str("SELECT status FROM availability_block WHERE id = ?1", [gymclaw.db.sqlite.val_text(b3_id)])? == "RETRACTED"
+        assert !b2_id.is_empty()
+    }
+}

@@ -1,0 +1,177 @@
+/// Time-of-day habits learned from what the owner actually does.
+///
+/// Evidence: when the owner arrives at the gym (workouts started with the reminder's ▶️ button; chat
+/// starts may be logged late, so they don't count), where the owner moves sessions to, and the planned
+/// times they move sessions away from. Each point is a Gaussian bump on the clock, decayed by age. The
+/// result is a 0–1 affinity per time of day (0.5 = no opinion), fed to the planner as
+/// `SlotSignal.preferred_time`. Its weight sits below crowd, so a habitual but busy time still loses to
+/// a quiet one; habits break ties and steer away from times the owner keeps moving off.
+namespace gymclaw.domain.habits
+
+priv const HISTORY_DAYS: i64 = 120
+priv const HALF_LIFE_DAYS: f64 = 42.0
+priv const BANDWIDTH_MINUTES: f64 = 45.0
+/// Pseudo-evidence pulling sparse habits toward "no opinion": one data point can't dominate.
+priv const PRIOR_WEIGHT: f64 = 3.0
+
+/// (minute of day, weight); negative weight = moved away from.
+@derive(Copy, Eq, Show)
+pub struct Point {
+    pub minute: f64
+    pub weight: f64
+}
+
+priv fn make_point(at: gymclaw.time.Ts, sign: f64, now: gymclaw.time.Ts, tz: time.TimeZone) -> Point {
+    let dt = gymclaw.time.local_datetime(at, tz)
+    let age_days = (now.ns - at.ns).to_f64() / 86_400_000_000_000.0
+    let minute = (dt.time.hour.to_i64() * 60 + dt.time.minute.to_i64()).to_f64()
+    let weight = sign * std.f64.pow(0.5, age_days / HALF_LIFE_DAYS)
+    Point { minute, weight }
+}
+
+pub fn evidence(
+    conn: gymclaw.db.sqlite.Connection,
+    now: gymclaw.time.Ts,
+    tz: time.TimeZone,
+) -> Vec<Point> needs { gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+    let since = now.hours(-24 * HISTORY_DAYS)
+    let points: Vec<Point> = []
+
+    let w_rows = conn.query(
+        "SELECT started_at FROM workout_session WHERE started_by_button != 0 AND started_at >= ?1 ORDER BY rowid",
+        [gymclaw.db.sqlite.val_ts(since)],
+    )?
+    for i in 0..w_rows.len() {
+        if w_rows[i].get_opt_ts(0)? is .Some(at) {
+            points.push(make_point(at, 1.0, now, tz))
+        }
+    }
+
+    // One owner decision per session: the slot it was planned at first is disliked, the last pick is
+    // liked. A chain of moves (10:30 -> 14:30 -> 11:45) only counts its ends; edits that keep the time don't count.
+    let order: Vec<str> = []
+    let moves_from: Map<str, Option<str>> = Map.new()
+    let moves_to: Map<str, Option<str>> = Map.new()
+
+    let ev_rows = conn.query(
+        "SELECT payload_json FROM agent_event WHERE type = 'planning.session_edited' AND created_at >= ?1 ORDER BY created_at",
+        [gymclaw.db.sqlite.val_ts(since)],
+    )?
+    for i in 0..ev_rows.len() {
+        let payload = ev_rows[i].get_json(0)?
+        // Check payload["request"]["intent"]["patch"]["start"] is not null.
+        let has_start = match payload.get_view("request") {
+            .Some(req) => match req.get_view("intent") {
+                .Some(intent) => match intent.get_view("patch") {
+                    .Some(patch) => match patch.get_view("start") {
+                        .Some(st) => !st.is_null()
+                        .None => false
+                    }
+                    .None => false
+                }
+                .None => false
+            }
+            .None => false
+        }
+        if !has_start {
+            continue
+        }
+        let .Some(res) = payload.get_view("result") else { continue }
+        let .Some(data) = res.get_view("data") else { continue }
+        let .Some(sess) = data.get_view("session") else { continue }
+        let .Some(session_id) = gymclaw.json_util.get_str(sess.clone(), "id") else { continue }
+        if !moves_from.contains(session_id) {
+            order.push(session_id.clone())
+            let from_opt = gymclaw.json_util.get_str(data.clone(), "from")
+            moves_from.insert(session_id.clone(), move from_opt)
+        }
+        let to_opt = gymclaw.json_util.get_str(sess.clone(), "start")
+        moves_to.insert(session_id, move to_opt)
+    }
+
+    for i in 0..order.len() {
+        let id = order[i].clone()
+        if moves_from.lookup(id) is .Some(from_opt) {
+            if from_opt is .Some(s) {
+                let parsed = try { Option<gymclaw.time.Ts>.Some(gymclaw.time.Ts.parse(s, .None)?) } catch { _ => .None }
+                if parsed is .Some(at) {
+                    points.push(make_point(at, -1.0, now, tz))
+                }
+            }
+        }
+        if moves_to.lookup(id) is .Some(to_opt) {
+            if to_opt is .Some(s) {
+                let parsed = try { Option<gymclaw.time.Ts>.Some(gymclaw.time.Ts.parse(s, .None)?) } catch { _ => .None }
+                if parsed is .Some(at) {
+                    points.push(make_point(at, 1.0, now, tz))
+                }
+            }
+        }
+    }
+    points
+}
+
+/// 0–1 liking of a time of day; 0.5 without evidence.
+pub fn affinity(points: [Point], minute: f64) -> f64 {
+    let num: f64 = 0.0
+    let den: f64 = PRIOR_WEIGHT
+    for i in 0..points.len() {
+        let p = points[i]
+        let diff = std.f64.abs(minute - p.minute)
+        let dist = std.f64.min(diff, 1440.0 - diff)
+        let ratio = dist / BANDWIDTH_MINUTES
+        let bump = std.f64.exp(-0.5 * ratio * ratio)
+        num += p.weight * bump
+        den += std.f64.abs(p.weight)
+    }
+    0.5 + 0.5 * (num / den)
+}
+
+test "a chain of moves counts its ends" {
+    provide { std.sys.Host, gymclaw.db.sqlite.Sqlite3, std.Unsafe } {
+        let conn = gymclaw.db.test_db()?
+        defer conn.close()
+        let now = gymclaw.time.Ts.parse("2026-10-11T12:00:00+00:00", .None)?
+        let first = gymclaw.time.Ts.parse("2026-10-12T08:00:00+00:00", .None)?
+        let second = first.hours(2)
+        let third = first.hours(5)
+        let ev1 = """
+            {"request":{"operation":"planning.session_edited","intent":{"patch":{"start":"${second.iso()}"}}},"result":{"data":{"from":"${first.iso()}","session":{"id":"s1","start":"${second.iso()}"}}}}
+            """
+        let ev2 = """
+            {"request":{"operation":"planning.session_edited","intent":{"patch":{"start":"${third.iso()}"}}},"result":{"data":{"from":"${second.iso()}","session":{"id":"s1","start":"${third.iso()}"}}}}
+            """
+        // An edit that does NOT change `start` should be ignored.
+        let ev3 = """
+            {"request":{"operation":"planning.session_edited","intent":{"patch":{"start":null,"template_id":"upper"}}},"result":{"data":{"from":"${third.iso()}","session":{"id":"s1","start":"${third.iso()}"}}}}
+            """
+        let _ = conn.execute(
+            "INSERT INTO agent_event (id, type, created_at, payload_json) VALUES ('e1', 'planning.session_edited', ?1, ?2)",
+            [gymclaw.db.sqlite.val_ts(now.secs(1)), gymclaw.db.sqlite.val_text(ev1)],
+        )?
+        let _ = conn.execute(
+            "INSERT INTO agent_event (id, type, created_at, payload_json) VALUES ('e2', 'planning.session_edited', ?1, ?2)",
+            [gymclaw.db.sqlite.val_ts(now.secs(2)), gymclaw.db.sqlite.val_text(ev2)],
+        )?
+        let _ = conn.execute(
+            "INSERT INTO agent_event (id, type, created_at, payload_json) VALUES ('e3', 'planning.session_edited', ?1, ?2)",
+            [gymclaw.db.sqlite.val_ts(now.secs(3)), gymclaw.db.sqlite.val_text(ev3)],
+        )?
+        let tz = gymclaw.time.zone("Europe/Berlin")?
+        let pts = evidence(conn, now, tz)?
+        assert pts.len() == 2
+        let dt_first = gymclaw.time.local_datetime(first, tz)
+        let dt_third = gymclaw.time.local_datetime(third, tz)
+        let m_first = (dt_first.time.hour.to_i64() * 60 + dt_first.time.minute.to_i64()).to_f64()
+        let m_third = (dt_third.time.hour.to_i64() * 60 + dt_third.time.minute.to_i64()).to_f64()
+        assert pts[0].minute == m_first
+        assert pts[0].weight < 0.0
+        assert pts[1].minute == m_third
+        assert pts[1].weight > 0.0
+
+        // Affinity: empty is 0.5; liked time > 0.5; disliked time < 0.5.
+        assert affinity([], 600.0) == 0.5
+        assert affinity(pts.view_of(), m_third) > 0.5
+        assert affinity(pts.view_of(), m_first) < 0.5
+    }
+}

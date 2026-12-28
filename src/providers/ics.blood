@@ -1,0 +1,1164 @@
+/// Read-only ICS feed (iCloud "Public Calendar" link, Google Calendar secret iCal address).
+///
+/// GET only, nothing is ever written back. Yields busy intervals; titles/notes are discarded.
+namespace gymclaw.providers.ics
+
+pub const MAX_BYTES: u64 = 5_000_000
+pub const MAX_REDIRECTS: u64 = 5
+
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct Interval {
+    pub start: gymclaw.time.Ts
+    pub end: gymclaw.time.Ts
+}
+
+pub struct FetchRequest {
+    pub url: str
+    pub timeout_secs: u64
+    pub accept: str
+    pub max_bytes: u64
+    pub follow_redirects: bool
+}
+
+pub struct FetchResponse {
+    pub status: u16
+    pub body: Vec<u8>
+    pub location: Option<str>
+}
+
+priv fn url_invalid() -> gymclaw.error.Error {
+    gymclaw.error.domain(
+        "PERSONAL_CALENDAR_URL_INVALID",
+        "Personal calendar feed must be an https:// or webcal:// ICS link",
+    )
+}
+
+priv fn url_not_public() -> gymclaw.error.Error {
+    gymclaw.error.domain(
+        "PERSONAL_CALENDAR_URL_INVALID",
+        "Personal calendar feed must be a public https:// or webcal:// ICS link",
+    )
+}
+
+priv fn eq_ignore_ascii_case(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    std.text.ascii_upper_str(a) == std.text.ascii_upper_str(b)
+}
+
+priv fn hex_val(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' { .Some(b - '0') }
+    else if b >= 'a' && b <= 'f' { .Some(b - 'a' + 10) }
+    else if b >= 'A' && b <= 'F' { .Some(b - 'A' + 10) }
+    else { .None }
+}
+
+priv fn percent_decode(s: str) -> Option<str> {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == '%' {
+            if i + 2 >= s.len() { return .None }
+            let hi = hex_val(s.byte(i + 1))?
+            let lo = hex_val(s.byte(i + 2))?
+            out.push_byte((hi << 4) | lo)
+            i += 3
+        } else {
+            out.push_byte(b)
+            i += 1
+        }
+    }
+    try {
+        Option<str>.Some(out.to_str()?)
+    } catch {
+        _ => Option<str>.None
+    }
+}
+
+priv fn parse_whatwg_ipv4_part(s: str) -> Option<u64> {
+    if s.is_empty() { return .None }
+    let base: u64 = 10
+    let start: u64 = 0
+    if s.len() >= 2 && s.byte(0) == '0' && (s.byte(1) == 'x' || s.byte(1) == 'X') {
+        base = 16
+        start = 2
+        if start == s.len() { return .Some(0) }
+    } else if s.len() >= 2 && s.byte(0) == '0' {
+        base = 8
+        start = 1
+    }
+    let acc: u64 = 0
+    let i = start
+    while i < s.len() {
+        let b = s.byte(i)
+        let d: u64 = if base == 16 {
+            let Some(v) = hex_val(b) else { return .None }
+            v.to_u64()
+        } else if base == 8 {
+            if b < '0' || b > '7' { return .None }
+            (b - '0').to_u64()
+        } else {
+            if b < '0' || b > '9' { return .None }
+            (b - '0').to_u64()
+        }
+        if acc > 0xFFFF_FFFF { return .None }
+        acc = acc * base + d
+        i += 1
+    }
+    .Some(acc)
+}
+
+/// WHATWG IPv4 parser: supports 1-4 dot-separated decimal, octal, or hex parts.
+priv fn parse_whatwg_ipv4(host: str) -> Option<u32> {
+    if host.is_empty() { return .None }
+    let parts = host.split(".")
+    let n = parts.len()
+    // Strip a single trailing empty part (trailing dot).
+    if n > 1 && parts[n - 1].is_empty() {
+        n -= 1
+    }
+    if n == 0 || n > 4 { return .None }
+    let nums: Vec<u64> = []
+    for i in 0..n {
+        let v = parse_whatwg_ipv4_part(parts[i])?
+        nums.push(v)
+    }
+    // All parts except the last must be <= 255.
+    let i: u64 = 0
+    while i + 1 < n {
+        if nums[i] > 255 { return .None }
+        i += 1
+    }
+    let last = nums[n - 1]
+    let limit: u64 = match n {
+        1 => 0xFFFF_FFFF
+        2 => 0x00FF_FFFF
+        3 => 0x0000_FFFF
+        _ => 0x0000_00FF
+    }
+    if last > limit { return .None }
+    let addr = last
+    let j: u64 = 0
+    while j + 1 < n {
+        let shift = (3 - j) * 8
+        addr = addr | (nums[j] << shift)
+        j += 1
+    }
+    .Some(addr.to_u32())
+}
+
+priv fn parse_ipv6_group(s: str) -> Option<u16> {
+    if s.is_empty() || s.len() > 4 { return .None }
+    let acc: u16 = 0
+    for i in 0..s.len() {
+        let d = hex_val(s.byte(i))?
+        acc = (acc << 4) | d.to_u16()
+    }
+    .Some(acc)
+}
+
+/// Parse IPv6 literal (without brackets), supporting `::` and trailing IPv4 (`::ffff:127.0.0.1`).
+priv fn parse_ipv6(s: str) -> Option<(u64, u64)> {
+    if s.is_empty() { return .None }
+    let left_groups: Vec<u16> = []
+    let right_groups: Vec<u16> = []
+    let seen_double = false
+    let parts = s.split("::")
+    if parts.len() > 2 { return .None }
+    let left_str = parts[0]
+    let right_str = if parts.len() == 2 {
+        seen_double = true
+        parts[1]
+    } else {
+        ""
+    }
+    if !left_str.is_empty() {
+        let segs = left_str.split(":")
+        for i in 0..segs.len() {
+            let seg = segs[i]
+            if i + 1 == segs.len() && !seen_double && seg.contains(".") {
+                let v4 = parse_whatwg_ipv4(seg)?
+                left_groups.push(((v4 >> 16) & 0xFFFF).to_u16())
+                left_groups.push((v4 & 0xFFFF).to_u16())
+            } else {
+                left_groups.push(parse_ipv6_group(seg)?)
+            }
+        }
+    }
+    if !right_str.is_empty() {
+        let segs = right_str.split(":")
+        for i in 0..segs.len() {
+            let seg = segs[i]
+            if i + 1 == segs.len() && seg.contains(".") {
+                let v4 = parse_whatwg_ipv4(seg)?
+                right_groups.push(((v4 >> 16) & 0xFFFF).to_u16())
+                right_groups.push((v4 & 0xFFFF).to_u16())
+            } else {
+                right_groups.push(parse_ipv6_group(seg)?)
+            }
+        }
+    }
+    let total = left_groups.len() + right_groups.len()
+    if seen_double {
+        if total > 7 { return .None }
+    } else {
+        if total != 8 { return .None }
+    }
+    let groups: Vec<u16> = []
+    for g in left_groups { groups.push(g) }
+    let zeros = 8 - total
+    for _ in 0..zeros { groups.push(0u16) }
+    for g in right_groups { groups.push(g) }
+    let hi: u64 = (groups[0].to_u64() << 48)
+        | (groups[1].to_u64() << 32)
+        | (groups[2].to_u64() << 16)
+        | groups[3].to_u64()
+    let lo: u64 = (groups[4].to_u64() << 48)
+        | (groups[5].to_u64() << 32)
+        | (groups[6].to_u64() << 16)
+        | groups[7].to_u64()
+    .Some((hi, lo))
+}
+
+priv fn is_private_v4(addr: u32) -> bool {
+    let a = (addr >> 24) & 0xFF
+    let b = (addr >> 16) & 0xFF
+    a == 127                                      // loopback
+        || a == 10                                // private 10/8
+        || (a == 172 && b >= 16 && b <= 31)       // private 172.16/12
+        || (a == 192 && b == 168)                 // private 192.168/16
+        || (a == 169 && b == 254)                 // link-local
+        || addr == 0xFFFF_FFFFu32                 // broadcast
+        || (a >= 224 && a <= 239)                 // multicast
+        || a == 0                                 // unspecified / 0.0.0.0/8
+        || (a == 100 && b >= 64 && b <= 127)      // CGNAT 100.64/10
+}
+
+priv fn is_private_host(host: str) -> bool {
+    let unbracketed = if host.starts_with("[") && host.ends_with("]") && host.len() >= 2 {
+        host[1..host.len() - 1].clone()
+    } else {
+        host.clone()
+    }
+    let end = unbracketed.len()
+    while end > 0 && unbracketed.byte(end - 1) == '.' {
+        end -= 1
+    }
+    let lower = std.text.ascii_lower_str(unbracketed[0..end].clone())
+    if lower == "localhost" || lower.ends_with(".localhost") {
+        return true
+    }
+    if host.starts_with("[") || lower.contains(":") {
+        if parse_ipv6(lower) is .Some((hi, lo)) {
+            let is_loopback = hi == 0 && lo == 1
+            let is_unspecified = hi == 0 && lo == 0
+            let is_multicast = (hi >> 56) == 0xFF
+            let seg0 = (hi >> 48) & 0xFFFF
+            let is_ula = (seg0 & 0xFE00) == 0xFC00
+            let is_link_local = (seg0 & 0xFFC0) == 0xFE80
+            let is_v4_mapped = hi == 0 && (lo >> 32) == 0xFFFF && is_private_v4((lo & 0xFFFF_FFFF).to_u32())
+            let is_v4_compat = hi == 0 && (lo >> 32) == 0 && is_private_v4((lo & 0xFFFF_FFFF).to_u32())
+            return is_loopback || is_unspecified || is_multicast || is_ula || is_link_local || is_v4_mapped || is_v4_compat
+        }
+        return true
+    }
+    if parse_whatwg_ipv4(lower) is .Some(v4) {
+        return is_private_v4(v4)
+    }
+    false
+}
+
+/// Apple shares feeds as webcal://; fetch them over https. Rejects private, loopback, link-local,
+/// and CGNAT literal hosts including obfuscated IPv4/IPv6 and percent-encoded forms.
+pub fn normalize_url(url: str) -> str fails { gymclaw.error.Error } {
+    let raw = url.trim()
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if b <= 0x20 || b == 0x7F {
+            fail url_invalid()
+        }
+    }
+    let rest = if raw.len() >= 9 && eq_ignore_ascii_case(raw[0..9], "webcal://") {
+        raw[9..raw.len()].clone()
+    } else if raw.len() >= 8 && eq_ignore_ascii_case(raw[0..8], "https://") {
+        raw[8..raw.len()].clone()
+    } else {
+        fail url_invalid()
+    }
+    // Authority ends at first '/', '\', '?', or '#'.
+    let auth_end: u64 = rest.len()
+    for i in 0..rest.len() {
+        let b = rest.byte(i)
+        if b == '/' || b == '\\' || b == '?' || b == '#' {
+            auth_end = i
+            break
+        }
+    }
+    let authority = rest[0..auth_end]
+    let tail = rest[auth_end..rest.len()].clone()
+    if authority.is_empty() {
+        fail url_invalid()
+    }
+    // Split userinfo if '@' is present (last '@').
+    let at_pos: Option<u64> = .None
+    for i in 0..authority.len() {
+        if authority.byte(i) == '@' {
+            at_pos = .Some(i)
+        }
+    }
+    let userinfo_prefix = ""
+    let hostport = authority
+    if at_pos is .Some(idx) {
+        userinfo_prefix = authority[0..idx + 1].clone()
+        hostport = authority[idx + 1..authority.len()]
+    }
+    if hostport.is_empty() {
+        fail url_invalid()
+    }
+    let host_raw = ""
+    let port_str = ""
+    if hostport.starts_with("[") {
+        let close: Option<u64> = .None
+        for i in 0..hostport.len() {
+            if hostport.byte(i) == ']' {
+                close = .Some(i)
+                break
+            }
+        }
+        let Some(cidx) = close else { fail url_invalid() }
+        host_raw = hostport[0..cidx + 1].clone()
+        if cidx + 1 < hostport.len() {
+            if hostport.byte(cidx + 1) != ':' { fail url_invalid() }
+            port_str = hostport[cidx + 2..hostport.len()].clone()
+        }
+        // Validate IPv6 syntax.
+        if parse_ipv6(host_raw[1..host_raw.len() - 1]) is .None {
+            fail url_invalid()
+        }
+    } else {
+        let colon: Option<u64> = .None
+        for i in 0..hostport.len() {
+            if hostport.byte(i) == ':' {
+                colon = .Some(i)
+                break
+            }
+        }
+        if colon is .Some(cidx) {
+            host_raw = hostport[0..cidx].clone()
+            port_str = hostport[cidx + 1..hostport.len()].clone()
+        } else {
+            host_raw = hostport.clone()
+        }
+    }
+    if !port_str.is_empty() {
+        let p: u64 = 0
+        for i in 0..port_str.len() {
+            let b = port_str.byte(i)
+            if b < '0' || b > '9' { fail url_invalid() }
+            p = p * 10 + (b - '0').to_u64()
+            if p > 65535 { fail url_invalid() }
+        }
+    }
+    let Some(decoded_host) = percent_decode(host_raw) else { fail url_invalid() }
+    let host = std.text.ascii_lower_str(decoded_host)
+    if host.is_empty() {
+        fail url_invalid()
+    }
+    if is_private_host(host) {
+        fail url_not_public()
+    }
+    let port_part = if port_str.is_empty() || port_str == "443" { "" } else { ":$port_str" }
+    let norm_tail = tail.replace("\\", "/")
+    let path_part = if norm_tail.is_empty() { "/" } else { norm_tail }
+    "https://$userinfo_prefix$host$port_part$path_part"
+}
+
+/// Resolve a redirect `Location` against `base` (must be a normalized `https://...` URL).
+priv fn resolve_redirect(base: str, location: str) -> str fails { gymclaw.error.Error } {
+    let loc = location.trim()
+    if loc.is_empty() {
+        fail gymclaw.error.domain("PERSONAL_CALENDAR_URL_INVALID", "Personal calendar feed redirect target is invalid")
+    }
+    // Absolute URL with scheme (contains "://")
+    let has_scheme = false
+    if loc.contains("://") {
+        has_scheme = true
+    }
+    if has_scheme {
+        return loc.clone()
+    }
+    if loc.starts_with("//") {
+        return "https:$loc"
+    }
+    // Extract origin `https://host[:port]` from base.
+    let rest = base[8..base.len()]
+    let slash: u64 = rest.len()
+    for i in 0..rest.len() {
+        if rest.byte(i) == '/' {
+            slash = i
+            break
+        }
+    }
+    let origin = base[0..8 + slash]
+    if loc.starts_with("/") {
+        return "$origin$loc"
+    }
+    // Relative path against base directory.
+    let last_slash: u64 = 8 + slash
+    let i: u64 = 8 + slash
+    while i < base.len() {
+        if base.byte(i) == '/' {
+            last_slash = i
+        }
+        i += 1
+    }
+    let prefix = base[0..last_slash + 1]
+    "$prefix$loc"
+}
+
+/// GET the feed body, validating every redirect target through `normalize_url` so a public feed
+/// cannot redirect to `http://` or a private/loopback/CGNAT host. The URL is a capability secret
+/// and never appears in errors.
+pub fn fetch(
+    url: str,
+    send: (FetchRequest) -> Result<FetchResponse, gymclaw.error.Error>,
+) -> Vec<u8> fails { gymclaw.error.Error } {
+    let current = normalize_url(url)?
+    let attempt: u64 = 0
+    while attempt <= MAX_REDIRECTS {
+        attempt += 1
+        let req = FetchRequest {
+            url: current.clone(),
+            timeout_secs: 30,
+            accept: "text/calendar",
+            max_bytes: MAX_BYTES,
+            follow_redirects: false,
+        }
+        let response = match send(req) {
+            .Ok(r) => r
+            .Err(e) => {
+                if e.code() == "RESPONSE_TOO_LARGE" {
+                    fail gymclaw.error.domain("PERSONAL_CALENDAR_TOO_LARGE", "Personal calendar feed exceeds size limit")
+                } else {
+                    fail gymclaw.error.domain("PERSONAL_CALENDAR_UNAVAILABLE", "Personal calendar feed request failed")
+                }
+            }
+        }
+        if response.status == 301 || response.status == 302 || response.status == 303 || response.status == 307 || response.status == 308 {
+            let Some(loc) = response.location else {
+                fail gymclaw.error.domain("PERSONAL_CALENDAR_UNAVAILABLE", "Personal calendar feed redirect missing Location")
+            }
+            let resolved = resolve_redirect(current, loc)?
+            current = normalize_url(resolved)?
+            continue
+        }
+        if response.status >= 400 {
+            fail gymclaw.error.domain(
+                "PERSONAL_CALENDAR_UNAVAILABLE",
+                "Personal calendar feed failed (HTTP ${response.status})",
+            )
+        }
+        if response.body.len() > MAX_BYTES {
+            fail gymclaw.error.domain("PERSONAL_CALENDAR_TOO_LARGE", "Personal calendar feed exceeds size limit")
+        }
+        return response.body
+    }
+    fail gymclaw.error.domain("PERSONAL_CALENDAR_UNAVAILABLE", "Personal calendar feed exceeded redirect limit")
+}
+
+/// Busy intervals overlapping [start, end), sorted and deduplicated. Recurrences, EXDATE and
+/// RECURRENCE-ID overrides are expanded; free (TRANSP:TRANSPARENT) and cancelled events don't block.
+/// Floating times and all-day dates are read in `zone` (the owner's).
+pub fn busy_intervals(
+    data: [u8],
+    start: gymclaw.time.Ts,
+    end: gymclaw.time.Ts,
+    zone: time.TimeZone,
+) -> Vec<Interval> needs { std.sys.Fs } fails { gymclaw.error.Error } {
+    try {
+        expand(data, start, end, zone)?
+    } catch {
+        _ => fail gymclaw.error.domain("PERSONAL_CALENDAR_INVALID", "Personal calendar feed could not be parsed")
+    }
+}
+
+/// One VEVENT, reduced to what busy time needs.
+priv struct Event {
+    uid: Option<str>
+    start: gymclaw.providers.recurrence.When
+    end: gymclaw.providers.recurrence.When
+    rrules: Vec<str>
+    rdates: Vec<gymclaw.providers.recurrence.RDate>
+    exdates: Vec<gymclaw.providers.recurrence.When>
+    recurrence_id: Option<gymclaw.providers.recurrence.When>
+    this_and_future: bool
+    sequence: i64
+    blocks: bool
+}
+
+priv fn Event.duration(e: Event) -> i64 fails { gymclaw.error.Error } {
+    gymclaw.providers.recurrence.difference(e.end, e.start)?
+}
+
+priv fn Event.has_rules(e: Event) -> bool {
+    !e.rrules.is_empty() || !e.rdates.is_empty() || !e.exdates.is_empty()
+}
+
+priv fn Event.ids(e: Event) -> Vec<std.time.DateTime> {
+    match e.recurrence_id {
+        .Some(r) => r.ids()
+        .None => []
+    }
+}
+
+/// How far THISANDFUTURE overrides shift later instances (in seconds).
+priv fn Event.moved_by(e: Event) -> i64 fails { gymclaw.error.Error } {
+    if e.this_and_future {
+        if e.recurrence_id is .Some(rid) {
+            return gymclaw.providers.recurrence.difference(e.start, rid)?
+        }
+    }
+    0
+}
+
+/// Decode bytes as UTF-8, replacing any invalid byte sequences with '?' if needed.
+priv fn decode_utf8_lossy(data: [u8]) -> str {
+    let valid = try {
+        Option<str>.Some(std.text.from_utf8_slice(data)?)
+    } catch {
+        _ => Option<str>.None
+    }
+    if valid is .Some(s) {
+        return s
+    }
+    let out = std.bytes.Bytes.with_capacity(data.len())
+    for i in 0..data.len() {
+        let b = data[i]
+        if b < 0x80 {
+            out.push_byte(b)
+        } else {
+            out.push_byte('?')
+        }
+    }
+    out.to_str() catch { _ => "" }
+}
+
+priv fn unfold(data: [u8]) -> Vec<str> {
+    let text = decode_utf8_lossy(data)
+    let lines: Vec<str> = []
+    for raw_line in text.split("\n") {
+        let raw = if raw_line.ends_with("\r") {
+            raw_line[0..raw_line.len() - 1]
+        } else {
+            raw_line
+        }
+        if !raw.is_empty() && (raw.byte(0) == ' ' || raw.byte(0) == '\t') && !lines.is_empty() {
+            let idx = lines.len() - 1
+            let prev = lines[idx].clone()
+            prev.push(raw[1..raw.len()])
+            lines[idx] = prev
+        } else if !raw.is_empty() {
+            lines.push(raw.clone())
+        }
+    }
+    lines
+}
+
+/// Top-level VEVENTs of the VCALENDAR (nested VALARMs etc. are skipped).
+priv fn parse_events(data: [u8]) -> Vec<Event> needs { std.sys.Fs } fails { gymclaw.error.Error } {
+    let lines = unfold(data)
+    let depth: u64 = 0
+    let in_event = false
+    let current: Vec<gymclaw.providers.recurrence.ContentLine> = []
+    let out: Vec<Event> = []
+    for line in lines {
+        let Some(parsed) = gymclaw.providers.recurrence.ContentLine.parse(line) else {
+            fail gymclaw.error.domain("ICS", "bad line")
+        }
+        if parsed.name == "BEGIN" {
+            depth += 1
+            if depth == 2 && eq_ignore_ascii_case(parsed.value.trim(), "VEVENT") {
+                in_event = true
+                current.clear()
+            }
+        } else if parsed.name == "END" {
+            if depth == 2 && in_event {
+                out.push(build_event(current)?)
+                in_event = false
+                current.clear()
+            }
+            if depth > 0 {
+                depth -= 1
+            }
+        } else if depth == 2 && in_event {
+            current.push(move parsed)
+        }
+    }
+    out
+}
+
+priv fn find_prop(props: Vec<gymclaw.providers.recurrence.ContentLine>, name: str) -> Option<gymclaw.providers.recurrence.ContentLine> {
+    for i in 0..props.len() {
+        if props[i].name == name {
+            return .Some(props[i].clone())
+        }
+    }
+    .None
+}
+
+priv fn parse_one_time(p: gymclaw.providers.recurrence.ContentLine) -> gymclaw.providers.recurrence.When needs { std.sys.Fs } fails { gymclaw.error.Error } {
+    let ts = p.times()?
+    if ts.is_empty() {
+        fail gymclaw.error.domain("ICS", "empty time")
+    }
+    ts[0].clone()
+}
+
+priv fn parse_i64_opt(s: str) -> Option<i64> {
+    try {
+        Option<i64>.Some(std.num.parse_i64(s.trim())?)
+    } catch {
+        _ => Option<i64>.None
+    }
+}
+
+priv fn rem_euclid_i64(a: i64, b: i64) -> i64 {
+    let r = a % b
+    if r < 0 { r + b } else { r }
+}
+
+priv fn div_euclid_i64(a: i64, b: i64) -> i64 {
+    let q = a / b
+    let r = a % b
+    if r < 0 { q - 1 } else { q }
+}
+
+priv fn build_event(props: Vec<gymclaw.providers.recurrence.ContentLine>) -> Event needs { std.sys.Fs } fails { gymclaw.error.Error } {
+    let Some(dtstart_prop) = find_prop(props, "DTSTART") else {
+        fail gymclaw.error.domain("ICS", "DTSTART missing")
+    }
+    let start_raw = parse_one_time(dtstart_prop)?
+    let raw_end = match (find_prop(props, "DTEND"), find_prop(props, "DURATION")) {
+        (.Some(end_p), _) => parse_one_time(end_p)?
+        (.None, .Some(dur_p)) => {
+            let dur = gymclaw.providers.recurrence.parse_duration(dur_p.value)?
+            match start_raw {
+                .Date { date } => {
+                    if rem_euclid_i64(dur, 86_400) != 0 {
+                        let midnight = start_raw.civil()
+                        let Some(dt2) = gymclaw.providers.recurrence.add_secs_dt(midnight, dur) else {
+                            fail gymclaw.error.domain("ICS", "duration overflow")
+                        }
+                        gymclaw.providers.recurrence.When.Floating { dt: dt2 }
+                    } else {
+                        let Some(d2) = std.time.add_days_checked(date, div_euclid_i64(dur, 86_400)) else {
+                            fail gymclaw.error.domain("ICS", "duration overflow")
+                        }
+                        gymclaw.providers.recurrence.When.Date { date: d2 }
+                    }
+                }
+                .Floating { dt } => {
+                    let Some(dt2) = gymclaw.providers.recurrence.add_secs_dt(dt, dur) else {
+                        fail gymclaw.error.domain("ICS", "duration overflow")
+                    }
+                    gymclaw.providers.recurrence.When.Floating { dt: dt2 }
+                }
+                .Zoned { dt, tz, tz_name } => {
+                    let Some(dt2) = gymclaw.providers.recurrence.add_secs_dt(dt, dur) else {
+                        fail gymclaw.error.domain("ICS", "duration overflow")
+                    }
+                    gymclaw.providers.recurrence.When.Zoned { dt: dt2, tz: tz.clone(), tz_name: tz_name.clone() }
+                }
+            }
+        }
+        (.None, .None) => {
+            match start_raw {
+                .Date { date } => {
+                    let Some(d2) = std.time.add_days_checked(date, 1) else {
+                        fail gymclaw.error.domain("ICS", "date overflow")
+                    }
+                    gymclaw.providers.recurrence.When.Date { date: d2 }
+                }
+                other => other.clone()
+            }
+        }
+    }
+    // An end before the start is read as the reversed span.
+    let (start, end) = if gymclaw.providers.recurrence.compare(start_raw, raw_end)? == Ordering.Greater {
+        (raw_end, start_raw)
+    } else {
+        (start_raw, raw_end)
+    }
+    let rrules: Vec<str> = []
+    let rdates: Vec<gymclaw.providers.recurrence.RDate> = []
+    let exdates: Vec<gymclaw.providers.recurrence.When> = []
+    for i in 0..props.len() {
+        let p = props[i]
+        if p.name == "RRULE" {
+            rrules.push(p.value.clone())
+        } else if p.name == "RDATE" {
+            for r in gymclaw.providers.recurrence.rdate_values(p)? {
+                rdates.push(r.clone())
+            }
+        } else if p.name == "EXDATE" {
+            for t in p.times()? {
+                exdates.push(t.clone())
+            }
+        }
+    }
+    let rec_prop = find_prop(props, "RECURRENCE-ID")
+    let recurrence_id: Option<gymclaw.providers.recurrence.When> = match rec_prop {
+        .Some(rp) => .Some(parse_one_time(rp)?)
+        .None => .None
+    }
+    let this_and_future = match rec_prop {
+        .Some(rp) => {
+            match rp.param("RANGE") {
+                .Some(r) => r == "THISANDFUTURE"
+                .None => false
+            }
+        }
+        .None => false
+    }
+    let uid: Option<str> = match find_prop(props, "UID") {
+        .Some(p) => .Some(p.value.clone())
+        .None => .None
+    }
+    let sequence = match find_prop(props, "SEQUENCE") {
+        .Some(p) => parse_i64_opt(p.value) ?? -1
+        .None => -1
+    }
+    let transp = match find_prop(props, "TRANSP") {
+        .Some(p) => std.text.ascii_upper_str(p.value.trim())
+        .None => ""
+    }
+    let status = match find_prop(props, "STATUS") {
+        .Some(p) => std.text.ascii_upper_str(p.value.trim())
+        .None => ""
+    }
+    let blocks = transp != "TRANSPARENT" && status != "CANCELLED"
+    Event {
+        uid,
+        start,
+        end,
+        rrules,
+        rdates,
+        exdates,
+        recurrence_id,
+        this_and_future,
+        sequence,
+        blocks,
+    }
+}
+
+priv struct Occurrence {
+    start: gymclaw.providers.recurrence.When
+    end: gymclaw.providers.recurrence.When
+    blocks: bool
+}
+
+priv fn abs_i64(n: i64) -> i64 {
+    if n < 0 { 0 - n } else { n }
+}
+
+priv fn shift_utc(w: gymclaw.providers.recurrence.When, secs: i64) -> gymclaw.providers.recurrence.When fails { gymclaw.error.Error } {
+    let utc = time.TimeZone.utc()
+    let ts = w.to_ts(utc)?
+    let shifted = ts.secs(secs)
+    let dt = std.time.utc(shifted.to_timestamp())
+    gymclaw.providers.recurrence.When.Zoned { dt, tz: utc, tz_name: "UTC" }
+}
+
+/// An older override that carries its own rules only counts when the master still produces its
+/// RECURRENCE-ID.
+priv fn skip_stale_modification(
+    m: Event,
+    core: Event,
+    series: gymclaw.providers.recurrence.Series,
+) -> bool fails { gymclaw.error.Error } {
+    if !m.has_rules() || m.sequence >= core.sequence {
+        return false
+    }
+    let Some(rid) = m.recurrence_id else {
+        return false
+    }
+    let ids = m.ids()
+    let base_day = rid.civil().date
+    let Some(next_day) = std.time.add_days_checked(base_day, 1) else {
+        fail gymclaw.error.domain("ICS", "date overflow")
+    }
+    let d0_dt = gymclaw.providers.recurrence.When.Date { date: base_day }.civil()
+    let d1_dt = gymclaw.providers.recurrence.When.Date { date: next_day }.civil()
+    let lo = match rid {
+        .Zoned { tz, tz_name, .. } => gymclaw.providers.recurrence.When.Zoned { dt: d0_dt, tz: tz.clone(), tz_name: tz_name.clone() }
+        _ => gymclaw.providers.recurrence.When.Floating { dt: d0_dt }
+    }
+    let hi = match rid {
+        .Zoned { tz, tz_name, .. } => gymclaw.providers.recurrence.When.Zoned { dt: d1_dt, tz: tz.clone(), tz_name: tz_name.clone() }
+        _ => gymclaw.providers.recurrence.When.Floating { dt: d1_dt }
+    }
+    let found = series.between(lo, hi, std.u64.MAX)?
+    for inst in found {
+        for iid in inst.ids() {
+            if ids.contains(iid) {
+                return false
+            }
+        }
+    }
+    true
+}
+
+/// Occurrences of one UID's master + overrides that may touch [lower, upper) (a superset; the caller filters).
+priv fn series_occurrences(
+    group: Vec<Event>,
+    lower: gymclaw.providers.recurrence.When,
+    upper: gymclaw.providers.recurrence.When,
+) -> Vec<Occurrence> fails { gymclaw.error.Error } {
+    let core_idx: Option<u64> = .None
+    let modifications: Map<std.time.DateTime, u64> = Map.new()
+
+    for idx in 0..group.len() {
+        let ev = group[idx]
+        let ids = ev.ids()
+        if ids.is_empty() {
+            match core_idx {
+                .Some(ci) => {
+                    if ev.sequence > group[ci].sequence {
+                        core_idx = .Some(idx)
+                    }
+                }
+                .None => core_idx = .Some(idx)
+            }
+        }
+        for id in ids {
+            let winner = match modifications.lookup(id) {
+                .Some(existing_idx) => {
+                    if group[existing_idx].sequence >= ev.sequence { existing_idx } else { idx }
+                }
+                .None => idx
+            }
+            modifications.insert(id, winner)
+        }
+    }
+
+    let unique_indices: Vec<u64> = []
+    let keys = modifications.keys_view()
+    for i in 0..keys.len() {
+        if modifications.lookup(keys[i]) is .Some(m_idx) {
+            if !unique_indices.contains(m_idx) {
+                unique_indices.push(m_idx)
+            }
+        }
+    }
+
+    let this_and_future: Vec<(std.time.DateTime, u64)> = []
+    for m_idx in unique_indices {
+        if group[m_idx].this_and_future {
+            let ids = group[m_idx].ids()
+            if !ids.is_empty() {
+                this_and_future.push((ids[0], m_idx))
+            }
+        }
+    }
+    this_and_future.sort_by { a, b =>
+        let (da, _) = a
+        let (db, _) = b
+        if da < db { Ordering.Less } else if da > db { Ordering.Greater } else { Ordering.Equal }
+    }
+
+    let out: Vec<Occurrence> = []
+    let returned: Vec<u64> = []
+
+    let Some(ci) = core_idx else {
+        for m_idx in unique_indices {
+            let m = group[m_idx]
+            out.push(Occurrence { start: m.start.clone(), end: m.end.clone(), blocks: m.blocks })
+        }
+        return out
+    }
+
+    let core = group[ci]
+    let series = gymclaw.providers.recurrence.Series.new(
+        core.start,
+        .Some(core.end.clone()),
+        core.rrules,
+        core.rdates,
+        core.exdates,
+        true,
+    )?
+
+    // Generous query span: long events and moved overrides must still be found.
+    let reach: i64 = 24 * 3600
+    reach += abs_i64(core.duration()?)
+    if core.recurrence_id is .Some(rid) {
+        reach += abs_i64(gymclaw.providers.recurrence.difference(core.start, rid)?)
+    }
+    for m_idx in unique_indices {
+        let m = group[m_idx]
+        reach += abs_i64(m.duration()?)
+        if m.recurrence_id is .Some(rid) {
+            reach += abs_i64(gymclaw.providers.recurrence.difference(m.start, rid)?)
+        }
+    }
+
+    let insts = series.between(shift_utc(lower, 0 - reach)?, shift_utc(upper, reach)?, std.u64.MAX)?
+    for instance in move insts {
+        let ids = instance.ids()
+        // Find modification matching ids in reverse order (local wall time before UTC).
+        let mod_idx: Option<u64> = .None
+        let ri = ids.len()
+        while ri > 0 {
+            ri -= 1
+            if modifications.lookup(ids[ri]) is .Some(found_idx) {
+                mod_idx = .Some(found_idx)
+                break
+            }
+        }
+        if mod_idx is .Some(m_idx) {
+            if !returned.contains(m_idx) {
+                returned.push(m_idx)
+                let m = group[m_idx]
+                out.push(Occurrence { start: m.start.clone(), end: m.end.clone(), blocks: m.blocks })
+            }
+            continue
+        }
+        let comp_idx = ci
+        for (taf_id, taf_idx) in this_and_future {
+            if taf_id < ids[0] {
+                comp_idx = taf_idx
+            } else {
+                break
+            }
+        }
+        let component = group[comp_idx]
+        let moved = component.moved_by()?
+        let start = gymclaw.providers.recurrence.Series.end_of(
+            gymclaw.providers.recurrence.Instance { start: instance.start.clone(), length: .None },
+            moved,
+        )?
+        let end = gymclaw.providers.recurrence.Series.end_of(
+            gymclaw.providers.recurrence.Instance { start: start.clone(), length: instance.length },
+            component.duration()?,
+        )?
+        out.push(Occurrence { start, end, blocks: component.blocks })
+    }
+
+    for m_idx in unique_indices {
+        let m = group[m_idx]
+        if returned.contains(m_idx)
+            || series.excludes(m.ids())
+            || skip_stale_modification(m, core, series)?
+        {
+            continue
+        }
+        out.push(Occurrence { start: m.start.clone(), end: m.end.clone(), blocks: m.blocks })
+    }
+    out
+}
+
+priv fn expand(
+    data: [u8],
+    window_start: gymclaw.time.Ts,
+    window_end: gymclaw.time.Ts,
+    zone: time.TimeZone,
+) -> Vec<Interval> needs { std.sys.Fs } fails { gymclaw.error.Error } {
+    let evs = parse_events(data)?
+    // Series by UID, in feed order; events without UID stand alone.
+    let order: Vec<Vec<Event>> = []
+    let by_uid: Map<str, u64> = Map.new()
+    for ev in move evs {
+        let existing: Option<u64> = match ev.uid {
+            .Some(u) => by_uid.lookup(u)
+            .None => .None
+        }
+        match existing {
+            .Some(i) => {
+                let g = order[i].clone()
+                g.push(move ev)
+                order[i] = g
+            }
+            .None => {
+                if ev.uid is .Some(u) {
+                    by_uid.insert(u.clone(), order.len())
+                }
+                order.push([move ev])
+            }
+        }
+    }
+    let lower = gymclaw.providers.recurrence.When.Zoned {
+        dt: zone.date_time_at(window_start.to_timestamp()),
+        tz: zone.clone(),
+        tz_name: "",
+    }
+    let upper = gymclaw.providers.recurrence.When.Zoned {
+        dt: zone.date_time_at(window_end.to_timestamp()),
+        tz: zone.clone(),
+        tz_name: "",
+    }
+    let busy: Vec<Interval> = []
+    for group in move order {
+        let occs = series_occurrences(group, lower, upper)?
+        for occ in move occs {
+            if !occ.blocks {
+                continue
+            }
+            let begin = occ.start.to_ts(zone)?
+            let finish = occ.end.to_ts(zone)?
+            if finish > begin && begin < window_end && finish > window_start {
+                busy.push(Interval { start: begin, end: finish })
+            }
+        }
+    }
+    busy.sort()
+    let deduped: Vec<Interval> = []
+    for iv in busy {
+        if deduped.is_empty() || deduped[deduped.len() - 1] != iv {
+            deduped.push(iv)
+        }
+    }
+    deduped
+}
+
+// ============================================================================
+// Tests
+// ============================================================================
+
+test "feeds expand to expected busy times" {
+    provide { std.sys.Host } {
+        let raw = std.sys.Fs.read_text("src/providers/testdata/ics/expected.json")?
+        let root = std.json.Value.parse(raw)?
+        match root {
+            .List { items } => {
+                assert items.len() > 0
+                let failures: Vec<str> = []
+                for idx in 0..items.len() {
+                    let case = items[idx]
+                    let feed_name = gymclaw.json_util.get_str(case, "feed") ?? ""
+                    let start_s = gymclaw.json_util.get_str(case, "start") ?? ""
+                    let end_s = gymclaw.json_util.get_str(case, "end") ?? ""
+                    let zone_s = gymclaw.json_util.get_str(case, "zone") ?? ""
+                    let feed_bytes = std.sys.Fs.read("src/providers/testdata/ics/$feed_name")?
+                    let start = gymclaw.time.Ts.parse(start_s, .None)?
+                    let end = gymclaw.time.Ts.parse(end_s, .None)?
+                    let tz = gymclaw.time.zone(zone_s)?
+                    let actual: std.json.Value = try {
+                        let busy = busy_intervals(feed_bytes.view_of(), start, end, tz)?
+                        let pairs: Vec<std.json.Value> = []
+                        for iv in busy {
+                            pairs.push(gymclaw.json_util.list_val([
+                                gymclaw.json_util.str_val(iv.start.iso()),
+                                gymclaw.json_util.str_val(iv.end.iso()),
+                            ]))
+                        }
+                        gymclaw.json_util.list_val(move pairs)
+                    } catch {
+                        e => gymclaw.json_util.obj_val([("error", gymclaw.json_util.str_val(e.code()))])
+                    }
+                    let Some(expected) = case.get_view("expected") else {
+                        assert false
+                        return
+                    }
+                    if actual.encode() != expected.encode() {
+                        failures.push(
+                            "$feed_name $zone_s $start_s..$end_s\n  expected: ${expected.encode()}\n  actual:   ${actual.encode()}",
+                        )
+                    }
+                }
+                if !failures.is_empty() {
+                    dbg(std.text.join(failures, "\n"))
+                    assert false
+                }
+            }
+            _ => assert false
+        }
+    }
+}
+
+test "webcal link normalized and plain http rejected" {
+    assert normalize_url("webcal://p42-caldav.icloud.com/published/2/abc")? == "https://p42-caldav.icloud.com/published/2/abc"
+    let http_err = try {
+        let _ = normalize_url("http://example.com/cal.ics")?
+        ""
+    } catch {
+        e => e.code()
+    }
+    assert http_err == "PERSONAL_CALENDAR_URL_INVALID"
+    assert normalize_url("WEBCAL://p42-caldav.icloud.com/published/2/abc")? == "https://p42-caldav.icloud.com/published/2/abc"
+    assert normalize_url("HTTPS://Example.COM/cal.ics")? == "https://example.com/cal.ics"
+
+    let bad_urls: Vec<str> = [
+        "https://localhost/cal.ics",
+        "https://127.0.0.1/cal.ics",
+        "https://2130706433/cal.ics",
+        "https://127.1/cal.ics",
+        "https://0x7f.0.0.1/cal.ics",
+        "https://%31%32%37.0.0.1/cal.ics",
+        r"https://127.0.0.1\@evil.com/cal.ics",
+        "https://169.254.169.254/latest/meta-data",
+        "https://10.0.0.1/cal.ics",
+        "https://100.100.100.100/cal.ics",
+        "https://[::1]/cal.ics",
+        "https://[::7f00:1]/cal.ics",
+        "https://[::ffff:127.0.0.1]/cal.ics",
+    ]
+    for bad in bad_urls {
+        let code = try {
+            let _ = normalize_url(bad)?
+            ""
+        } catch {
+            e => e.code()
+        }
+        if code != "PERSONAL_CALENDAR_URL_INVALID" {
+            dbg("expected invalid for: $bad, got: $code")
+            assert false
+        }
+    }
+}
+
+test "fetch follows public https redirects and blocks private or downgrade redirects" {
+    let body = fetch("https://p42-caldav.icloud.com/published/2/start") { req =>
+        assert !req.follow_redirects
+        if req.url.contains("p42-caldav") {
+            .Ok(FetchResponse {
+                status: 302u16,
+                body: [],
+                location: .Some("https://p123-caldav.icloud.com/published/2/ok"),
+            })
+        } else {
+            .Ok(FetchResponse {
+                status: 200u16,
+                body: std.bytes.of_str("BEGIN:VCALENDAR\r\nEND:VCALENDAR"),
+                location: .None,
+            })
+        }
+    }?
+    let text = std.text.from_utf8(body)?
+    assert text.starts_with("BEGIN:VCALENDAR")
+
+    let bad_targets: Vec<str> = [
+        "http://example.com/downgrade.ics",
+        "https://127.0.0.1/secret",
+        "https://169.254.169.254/",
+    ]
+    for target in bad_targets {
+        let code = try {
+            let _ = fetch("https://example.com/start.ics") { _ =>
+                .Ok(FetchResponse { status: 302u16, body: [], location: .Some(target.clone()) })
+            }?
+            ""
+        } catch {
+            e => e.code()
+        }
+        assert code == "PERSONAL_CALENDAR_URL_INVALID"
+    }
+
+    let loop_code = try {
+        let _ = fetch("https://example.com/loop.ics") { _ =>
+            .Ok(FetchResponse { status: 302u16, body: [], location: .Some("https://example.com/loop.ics") })
+        }?
+        ""
+    } catch {
+        e => e.code()
+    }
+    assert loop_code == "PERSONAL_CALENDAR_UNAVAILABLE"
+}

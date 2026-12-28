@@ -1,0 +1,952 @@
+/// Body weight log.
+///
+/// Weigh-ins read from scale photos (or typed), a weekly trend and a quiet nudge. The agent reads the
+/// number with its own vision; for old photos it passes the file, and the capture date comes from the
+/// photo's EXIF data. Telegram strips EXIF from compressed photos, so backfills must be sent as files.
+namespace gymclaw.domain.body
+
+/// Backfilled entries with only a date get a typical morning weigh-in time.
+priv const DATE_ONLY_HOUR: u8 = 8u8
+/// No weigh-in for this long: the Sunday briefing asks for one. Never a separate message.
+priv const NUDGE_AFTER_DAYS: i64 = 7
+
+@derive(Eq, Show)
+pub struct WeighIn {
+    /// The weight on the scale, 20-400 kg.
+    pub kg: f64
+    /// When: a date ("2026-03-02", logged at 08:00 local) or a time ("2026-03-02T07:10"; owner's local
+    /// time unless it has an offset). Neither this nor a photo: now.
+    pub at: Option<str>
+    /// Local path of a scale photo sent as a file; its capture date becomes the time.
+    pub photo: Option<str>
+}
+
+priv fn invalid(message: str) -> gymclaw.error.Error {
+    gymclaw.error.domain("INVALID_INPUT", message)
+}
+
+priv fn profile_tz(conn: gymclaw.db.sqlite.Connection) -> time.TimeZone needs { std.sys.Fs, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+    let tz_name = match conn.query_opt("SELECT timezone FROM user_profile WHERE id = 1", [])? {
+        .Some(row) => row.get_str(0)?
+        .None => "Europe/Berlin"
+    }
+    gymclaw.time.zone(tz_name)?
+}
+
+// ---------------------------------------------------------------------------
+// Pure-Blood EXIF DateTimeOriginal / DateTime / OffsetTimeOriginal parser
+// Supports JPEG (APP1 Exif) and HEIC/ISOBMFF (meta -> iinf/iloc Exif item),
+// with ASCII EXIF-stamp scan fallback for stripped/synthetic containers.
+// ---------------------------------------------------------------------------
+
+priv struct ExifDates {
+    priv date_time_original: Option<str>
+    priv date_time: Option<str>
+    priv offset_time_original: Option<str>
+}
+
+priv fn read_u16_be(b: [u8], pos: u64) -> u16 {
+    (b[pos].to_u16() << 8u16) | b[pos + 1].to_u16()
+}
+
+priv fn read_u16_le(b: [u8], pos: u64) -> u16 {
+    b[pos].to_u16() | (b[pos + 1].to_u16() << 8u16)
+}
+
+priv fn read_u32_be(b: [u8], pos: u64) -> u32 {
+    (b[pos].to_u32() << 24u32)
+        | (b[pos + 1].to_u32() << 16u32)
+        | (b[pos + 2].to_u32() << 8u32)
+        | b[pos + 3].to_u32()
+}
+
+priv fn read_u32_le(b: [u8], pos: u64) -> u32 {
+    b[pos].to_u32()
+        | (b[pos + 1].to_u32() << 8u32)
+        | (b[pos + 2].to_u32() << 16u32)
+        | (b[pos + 3].to_u32() << 24u32)
+}
+
+priv fn read_u16(b: [u8], pos: u64, little_endian: bool) -> u16 {
+    if little_endian { read_u16_le(b, pos) } else { read_u16_be(b, pos) }
+}
+
+priv fn read_u32(b: [u8], pos: u64, little_endian: bool) -> u32 {
+    if little_endian { read_u32_le(b, pos) } else { read_u32_be(b, pos) }
+}
+
+priv fn read_uint_be(b: [u8], pos: u64, size: u64) -> Option<u64> {
+    if pos + size > b.len() { return .None }
+    let acc: u64 = 0
+    for i in 0..size {
+        acc = (acc << 8u64) | b[pos + i].to_u64()
+    }
+    .Some(acc)
+}
+
+priv fn read_ascii_value(tiff: [u8], val_field_pos: u64, count: u64, little_endian: bool) -> Option<str> {
+    if count == 0 { return .None }
+    let start: u64 = if count <= 4 {
+        val_field_pos
+    } else {
+        read_u32(tiff, val_field_pos, little_endian).to_u64()
+    }
+    if start + count > tiff.len() { return .None }
+    let end = start + count
+    while end > start && (tiff[end - 1] == 0u8 || tiff[end - 1] == ' ') {
+        end -= 1
+    }
+    let s = start
+    while s < end && (tiff[s] == 0u8 || tiff[s] == ' ') {
+        s += 1
+    }
+    if s >= end { return .None }
+    let slice: Vec<u8> = Vec.with_capacity(end - s)
+    for i in s..end {
+        slice.push(tiff[i])
+    }
+    try {
+        let text = std.text.from_utf8(slice)?
+        if text.is_empty() { Option<str>.None } else { Option<str>.Some(text) }
+    } catch {
+        _ => Option<str>.None
+    }
+}
+
+priv fn parse_tiff(tiff: [u8]) -> Option<ExifDates> {
+    if tiff.len() < 8 { return .None }
+    let le = if tiff[0] == 'I' && tiff[1] == 'I' {
+        true
+    } else if tiff[0] == 'M' && tiff[1] == 'M' {
+        false
+    } else {
+        return .None
+    }
+    if read_u16(tiff, 2, le) != 42u16 {
+        return .None
+    }
+    let ifd0_off = read_u32(tiff, 4, le).to_u64()
+    if ifd0_off + 2 > tiff.len() { return .None }
+
+    let date_time: Option<str> = .None
+    let date_time_original: Option<str> = .None
+    let offset_time_original: Option<str> = .None
+    let exif_ifd_off: Option<u64> = .None
+
+    let count0 = read_u16(tiff, ifd0_off, le).to_u64()
+    let pos = ifd0_off + 2
+    for _ in 0..count0 {
+        if pos + 12 > tiff.len() { break }
+        let tag = read_u16(tiff, pos, le)
+        let typ = read_u16(tiff, pos + 2, le)
+        let cnt = read_u32(tiff, pos + 4, le).to_u64()
+        if tag == 0x0132u16 && typ == 2u16 {
+            date_time = read_ascii_value(tiff, pos + 8, cnt, le)
+        } else if tag == 0x8769u16 && (typ == 4u16 || typ == 3u16) {
+            let off = if typ == 3u16 {
+                read_u16(tiff, pos + 8, le).to_u64()
+            } else {
+                read_u32(tiff, pos + 8, le).to_u64()
+            }
+            exif_ifd_off = .Some(off)
+        }
+        pos += 12
+    }
+
+    if exif_ifd_off is .Some(eoff) {
+        if eoff + 2 <= tiff.len() {
+            let ecount = read_u16(tiff, eoff, le).to_u64()
+            let epos = eoff + 2
+            for _ in 0..ecount {
+                if epos + 12 > tiff.len() { break }
+                let tag = read_u16(tiff, epos, le)
+                let typ = read_u16(tiff, epos + 2, le)
+                let cnt = read_u32(tiff, epos + 4, le).to_u64()
+                if tag == 0x9003u16 && typ == 2u16 {
+                    date_time_original = read_ascii_value(tiff, epos + 8, cnt, le)
+                } else if tag == 0x9011u16 && typ == 2u16 {
+                    offset_time_original = read_ascii_value(tiff, epos + 8, cnt, le)
+                }
+                epos += 12
+            }
+        }
+    }
+
+    .Some(ExifDates { date_time_original, date_time, offset_time_original })
+}
+
+priv fn slice_bytes(data: [u8], start: u64, end: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(end - start)
+    for i in start..end {
+        out.push(data[i])
+    }
+    out
+}
+
+/// Extract TIFF EXIF block from a JPEG (APP1 `Exif\0\0`).
+priv fn extract_jpeg_exif(data: [u8]) -> Option<ExifDates> {
+    if data.len() < 4 || data[0] != 0xFFu8 || data[1] != 0xD8u8 {
+        return .None
+    }
+    let pos: u64 = 2
+    while pos + 4 <= data.len() {
+        if data[pos] != 0xFFu8 { break }
+        // Skip fill 0xFF bytes.
+        while pos < data.len() && data[pos] == 0xFFu8 {
+            pos += 1
+        }
+        if pos >= data.len() { break }
+        let marker = data[pos]
+        pos += 1
+        // SOS (0xDA) or EOI (0xD9): stop scanning headers.
+        if marker == 0xDAu8 || marker == 0xD9u8 { break }
+        // Standalone markers without length (RST0..RST7, TEM).
+        if (marker >= 0xD0u8 && marker <= 0xD7u8) || marker == 0x01u8 {
+            continue
+        }
+        if pos + 2 > data.len() { break }
+        let seg_len = read_u16_be(data, pos).to_u64()
+        if seg_len < 2 || pos + seg_len > data.len() { break }
+        let payload_start = pos + 2
+        let payload_end = pos + seg_len
+        if marker == 0xE1u8 && payload_end - payload_start >= 14 {
+            if data[payload_start] == 'E'
+                && data[payload_start + 1] == 'x'
+                && data[payload_start + 2] == 'i'
+                && data[payload_start + 3] == 'f'
+                && data[payload_start + 4] == 0u8
+                && data[payload_start + 5] == 0u8
+            {
+                let tiff = slice_bytes(data, payload_start + 6, payload_end)
+                if parse_tiff(tiff.view_of()) is .Some(parsed) {
+                    return .Some(parsed)
+                }
+            }
+        }
+        pos = payload_end
+    }
+    .None
+}
+
+priv fn match_fourcc(data: [u8], pos: u64, a: u8, b: u8, c: u8, d: u8) -> bool {
+    pos + 4 <= data.len()
+        && data[pos] == a
+        && data[pos + 1] == b
+        && data[pos + 2] == c
+        && data[pos + 3] == d
+}
+
+/// Parse an ISOBMFF box header at `pos` within `limit`, returning `(box_end, content_start, type_pos)`.
+priv fn next_box(data: [u8], pos: u64, limit: u64) -> Option<(u64, u64, u64)> {
+    if pos + 8 > limit { return .None }
+    let size32 = read_u32_be(data, pos).to_u64()
+    let type_pos = pos + 4
+    let (box_end, content_start) = if size32 == 0 {
+        (limit, pos + 8)
+    } else if size32 == 1 {
+        if pos + 16 > limit { return .None }
+        let hi = read_u32_be(data, pos + 8).to_u64()
+        let lo = read_u32_be(data, pos + 12).to_u64()
+        let size64 = (hi << 32u64) | lo
+        if size64 < 16 || pos + size64 > limit { return .None }
+        (pos + size64, pos + 16)
+    } else {
+        if size32 < 8 || pos + size32 > limit { return .None }
+        (pos + size32, pos + 8)
+    }
+    .Some((box_end, content_start, type_pos))
+}
+
+/// Find the item_id whose `infe` box has item_type == "Exif" inside an `iinf` box.
+priv fn find_exif_item_id(data: [u8], content_start: u64, box_end: u64) -> Option<u32> {
+    if content_start + 6 > box_end { return .None }
+    let version = data[content_start]
+    let pos = if version == 0u8 { content_start + 6 } else { content_start + 8 }
+    while pos + 8 <= box_end {
+        let .Some((child_end, child_content, child_type)) = next_box(data, pos, box_end) else { break }
+        if match_fourcc(data, child_type, 'i', 'n', 'f', 'e') && child_content + 4 <= child_end {
+            let infe_ver = data[child_content]
+            if infe_ver == 2u8 && child_content + 12 <= child_end {
+                let item_id = read_u16_be(data, child_content + 4).to_u32()
+                if match_fourcc(data, child_content + 8, 'E', 'x', 'i', 'f') {
+                    return .Some(item_id)
+                }
+            } else if infe_ver >= 3u8 && child_content + 14 <= child_end {
+                let item_id = read_u32_be(data, child_content + 4)
+                if match_fourcc(data, child_content + 10, 'E', 'x', 'i', 'f') {
+                    return .Some(item_id)
+                }
+            }
+        }
+        pos = child_end
+    }
+    .None
+}
+
+/// Find the first extent `(offset, length)` for `target_id` inside an `iloc` box.
+priv fn find_iloc_extent(data: [u8], content_start: u64, box_end: u64, target_id: u32) -> Option<(u64, u64)> {
+    if content_start + 8 > box_end { return .None }
+    let version = data[content_start]
+    let sizes1 = data[content_start + 4]
+    let sizes2 = data[content_start + 5]
+    let offset_size = (sizes1 >> 4u8).to_u64()
+    let length_size = (sizes1 & 0x0Fu8).to_u64()
+    let base_offset_size = (sizes2 >> 4u8).to_u64()
+    let index_size: u64 = if version == 1u8 || version == 2u8 { (sizes2 & 0x0Fu8).to_u64() } else { 0u64 }
+    let pos = content_start + 6
+    let item_count: u64 = if version < 2u8 {
+        let c = read_u16_be(data, pos).to_u64()
+        pos += 2
+        c
+    } else {
+        if pos + 4 > box_end { return .None }
+        let c = read_u32_be(data, pos).to_u64()
+        pos += 4
+        c
+    }
+    for _ in 0..item_count {
+        let item_id: u32 = if version < 2u8 {
+            if pos + 2 > box_end { return .None }
+            let id = read_u16_be(data, pos).to_u32()
+            pos += 2
+            id
+        } else {
+            if pos + 4 > box_end { return .None }
+            let id = read_u32_be(data, pos)
+            pos += 4
+            id
+        }
+        let construction_method: u8 = 0u8
+        if version == 1u8 || version == 2u8 {
+            if pos + 2 > box_end { return .None }
+            construction_method = data[pos + 1] & 0x0Fu8
+            pos += 2
+        }
+        // data_reference_index (2 bytes)
+        if pos + 2 > box_end { return .None }
+        pos += 2
+        let base_offset = read_uint_be(data, pos, base_offset_size)?
+        pos += base_offset_size
+        if pos + 2 > box_end { return .None }
+        let extent_count = read_u16_be(data, pos).to_u64()
+        pos += 2
+        for e in 0..extent_count {
+            if index_size > 0 {
+                if pos + index_size > box_end { return .None }
+                pos += index_size
+            }
+            let ext_offset = read_uint_be(data, pos, offset_size)?
+            pos += offset_size
+            let ext_len = read_uint_be(data, pos, length_size)?
+            pos += length_size
+            if item_id == target_id && construction_method == 0u8 && e == 0 {
+                return .Some((base_offset + ext_offset, ext_len))
+            }
+        }
+    }
+    .None
+}
+
+/// Extract TIFF EXIF block from a HEIC/ISOBMFF container (`ftyp` + `meta` -> `iinf`/`iloc`).
+priv fn extract_heic_exif(data: [u8]) -> Option<ExifDates> {
+    if data.len() < 12 || !match_fourcc(data, 4, 'f', 't', 'y', 'p') {
+        return .None
+    }
+    let pos: u64 = 0
+    while pos + 8 <= data.len() {
+        let .Some((box_end, content_start, type_pos)) = next_box(data, pos, data.len()) else { break }
+        if match_fourcc(data, type_pos, 'm', 'e', 't', 'a') && content_start + 4 <= box_end {
+            // `meta` is a FullBox (4 bytes version+flags).
+            let mpos = content_start + 4
+            let exif_id: Option<u32> = .None
+            let iloc_bounds: Option<(u64, u64)> = .None
+            while mpos + 8 <= box_end {
+                let .Some((cend, ccontent, ctype)) = next_box(data, mpos, box_end) else { break }
+                if match_fourcc(data, ctype, 'i', 'i', 'n', 'f') {
+                    exif_id = find_exif_item_id(data, ccontent, cend)
+                } else if match_fourcc(data, ctype, 'i', 'l', 'o', 'c') {
+                    iloc_bounds = .Some((ccontent, cend))
+                }
+                mpos = cend
+            }
+            if exif_id is .Some(id) && iloc_bounds is .Some((ic, ie)) {
+                if find_iloc_extent(data, ic, ie, id) is .Some((ext_off, ext_len)) {
+                    if ext_off + 4 <= data.len() && ext_off + ext_len <= data.len() && ext_len >= 12 {
+                        let tiff_rel = read_u32_be(data, ext_off).to_u64()
+                        let tiff_start = ext_off + 4 + tiff_rel
+                        let ext_end = ext_off + ext_len
+                        if tiff_start + 8 <= ext_end {
+                            let tiff = slice_bytes(data, tiff_start, ext_end)
+                            if parse_tiff(tiff.view_of()) is .Some(parsed) {
+                                return .Some(parsed)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        pos = box_end
+    }
+    .None
+}
+
+priv fn is_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+/// Fallback: scan the first 256 KiB for an ASCII `YYYY:MM:DD HH:MM:SS` stamp.
+priv fn scan_exif_stamp(data: [u8]) -> Option<str> {
+    let limit = if data.len() > 262144 { 262144 } else { data.len() }
+    if limit < 19 { return .None }
+    let i: u64 = 0
+    while i + 19 <= limit {
+        if is_digit(data[i])
+            && is_digit(data[i + 1])
+            && is_digit(data[i + 2])
+            && is_digit(data[i + 3])
+            && data[i + 4] == ':'
+            && is_digit(data[i + 5])
+            && is_digit(data[i + 6])
+            && data[i + 7] == ':'
+            && is_digit(data[i + 8])
+            && is_digit(data[i + 9])
+            && data[i + 10] == ' '
+            && is_digit(data[i + 11])
+            && is_digit(data[i + 12])
+            && data[i + 13] == ':'
+            && is_digit(data[i + 14])
+            && is_digit(data[i + 15])
+            && data[i + 16] == ':'
+            && is_digit(data[i + 17])
+            && is_digit(data[i + 18])
+        {
+            let raw = slice_bytes(data, i, i + 19)
+            let s = try { std.text.from_utf8(raw)? } catch { _ => "" }
+            if s.len() == 19 {
+                return .Some(s)
+            }
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn parse_digits(s: str) -> Option<i64> {
+    if s.is_empty() { return .None }
+    let acc: i64 = 0
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < '0' || b > '9' { return .None }
+        acc = acc * 10 + (b - '0').to_i64()
+    }
+    .Some(acc)
+}
+
+/// "+02:00" / "-0530" -> offset in seconds.
+priv fn parse_offset_secs(text: str) -> Option<i32> {
+    let t = text.trim()
+    if t.len() < 5 { return .None }
+    let sign: i64 = if t.byte(0) == '+' {
+        1
+    } else if t.byte(0) == '-' {
+        -1
+    } else {
+        return .None
+    }
+    let digits = ""
+    for i in 1..t.len() {
+        let b = t.byte(i)
+        if b != ':' {
+            if b < '0' || b > '9' { return .None }
+            digits.push(t[i..i + 1])
+        }
+    }
+    if digits.len() != 4 { return .None }
+    let hours = parse_digits(digits[0..2])?
+    let minutes = parse_digits(digits[2..4])?
+    if hours > 23 || minutes > 59 { return .None }
+    let total = sign * (hours * 3600 + minutes * 60)
+    .Some(total.to_i32())
+}
+
+/// Parse EXIF stamp `"YYYY:MM:DD HH:MM:SS"` into `(y, mo, d, h, mi, s)`.
+priv fn parse_exif_stamp(stamp: str) -> Option<(i32, u8, u8, u8, u8, u8)> {
+    if stamp.len() != 19 { return .None }
+    if stamp.byte(4) != ':' || stamp.byte(7) != ':' || stamp.byte(10) != ' ' || stamp.byte(13) != ':' || stamp.byte(16) != ':' {
+        return .None
+    }
+    let y = parse_digits(stamp[0..4])?
+    let mo = parse_digits(stamp[5..7])?
+    let d = parse_digits(stamp[8..10])?
+    let h = parse_digits(stamp[11..13])?
+    let mi = parse_digits(stamp[14..16])?
+    let s = parse_digits(stamp[17..19])?
+    if mo < 1 || mo > 12 || d < 1 || d > 31 || h < 0 || h > 23 || mi < 0 || mi > 59 || s < 0 || s > 59 {
+        return .None
+    }
+    .Some((y.to_i32(), mo.to_u8(), d.to_u8(), h.to_u8(), mi.to_u8(), s.to_u8()))
+}
+
+/// Capture time from EXIF. Supports JPEG APP1 and HEIC ISOBMFF containers; falls back to scanning
+/// the first 256 KiB for an EXIF-style timestamp when no structured container is present.
+pub fn photo_taken_at(path: str, tz: time.TimeZone) -> gymclaw.time.Ts needs { std.sys.Fs } fails { gymclaw.error.Error } {
+    let data = try {
+        std.sys.Fs.read(path)?
+    } catch {
+        e => fail gymclaw.error.io_err("read photo $path: $e")
+    }
+    let structured = match extract_jpeg_exif(data.view_of()) {
+        .Some(d) => Option<ExifDates>.Some(d)
+        .None => extract_heic_exif(data.view_of())
+    }
+    let (stamp_opt, offset_opt) = match structured {
+        .Some(d) => {
+            let st = match d.date_time_original {
+                .Some(s) => Option<str>.Some(s)
+                .None => d.date_time
+            }
+            (st, d.offset_time_original)
+        }
+        .None => (scan_exif_stamp(data.view_of()), Option<str>.None)
+    }
+    let .Some(stamp) = stamp_opt else {
+        fail gymclaw.error.domain(
+            "PHOTO_DATE_UNKNOWN",
+            "Photo has no capture date (Telegram strips it from compressed photos). Ask for the original sent as a file, or pass the date as `at`.",
+        )
+    }
+    let .Some((y, mo, d, h, mi, s)) = parse_exif_stamp(stamp) else {
+        fail invalid("Unreadable photo date: $stamp")
+    }
+    let effective_tz = match offset_opt {
+        .Some(o) => match parse_offset_secs(o) {
+            .Some(secs) => time.TimeZone.fixed(secs, "")
+            .None => tz.clone()
+        }
+        .None => tz.clone()
+    }
+    match gymclaw.time.resolve_local(y, mo, d, h, mi, s, 0, effective_tz) {
+        .Some(ts) => ts
+        .None => fail invalid("Unreadable photo date: $stamp")
+    }
+}
+
+priv fn div_euclid(a: i64, b: i64) -> i64 {
+    let q = a / b
+    let r = a % b
+    if r < 0 { q - 1 } else { q }
+}
+
+priv fn measured_at(entry: WeighIn, now: gymclaw.time.Ts, tz: time.TimeZone) -> gymclaw.time.Ts needs { std.sys.Fs } fails { gymclaw.error.Error } {
+    if !std.f64.is_finite(entry.kg) || entry.kg < 20.0 || entry.kg > 400.0 {
+        fail invalid("kg must be 20–400")
+    }
+    let at = match (entry.photo, entry.at) {
+        (.Some(_), .Some(_)) => fail invalid("Give a photo or a time, not both")
+        (.Some(photo), .None) => photo_taken_at(photo, tz)?
+        (.None, .Some(at_str)) => {
+            if at_str.len() == 10 {
+                // Date-only: log at 08:00 local.
+                if at_str.byte(4) != '-' || at_str.byte(7) != '-' {
+                    fail invalid("Not a date: $at_str")
+                }
+                let .Some(y) = parse_digits(at_str[0..4]) else { fail invalid("Not a date: $at_str") }
+                let .Some(mo) = parse_digits(at_str[5..7]) else { fail invalid("Not a date: $at_str") }
+                let .Some(d) = parse_digits(at_str[8..10]) else { fail invalid("Not a date: $at_str") }
+                if mo < 1 || mo > 12 || d < 1 || d > 31 {
+                    fail invalid("Not a date: $at_str")
+                }
+                match gymclaw.time.resolve_local(y.to_i32(), mo.to_u8(), d.to_u8(), DATE_ONLY_HOUR, 0u8, 0u8, 0, tz) {
+                    .Some(ts) => ts
+                    .None => fail invalid("Not a date: $at_str")
+                }
+            } else {
+                gymclaw.time.Ts.parse(at_str, .Some(tz.clone()))?
+            }
+        }
+        (.None, .None) => now
+    }
+    let local_dt = gymclaw.time.local_datetime(at, tz)
+    if at > now.mins(5) || local_dt.date.year < 2000 {
+        let ds = gymclaw.time.local_date_str(at, tz)
+        fail gymclaw.error.domain("WEIGH_IN_DATE_INVALID", "Weigh-in date $ds is in the future or implausible")
+    }
+    let floored_secs = div_euclid(at.unix_secs(), 60) * 60
+    gymclaw.time.Ts.from_secs(floored_secs)
+}
+
+priv fn round1(value: f64) -> f64 {
+    std.f64.round(value * 10.0) / 10.0
+}
+
+/// Format a number cleanly without trailing fractional zeroes (matches Rust's `workout::g` for normal weights).
+pub fn fmt_num(value: f64) -> str {
+    if value == 0.0 {
+        return "0"
+    }
+    let neg = value < 0.0
+    let abs_v = std.f64.abs(value)
+    let scaled = std.f64.round(abs_v * 10000.0).to_i64()
+    let int_part = scaled / 10000
+    let frac_part = scaled % 10000
+    let sign = if neg { "-" } else { "" }
+    if frac_part == 0 {
+        return "$sign$int_part"
+    }
+    let f = frac_part
+    let digits: i64 = 4
+    while digits > 0 && f % 10 == 0 {
+        f = f / 10
+        digits -= 1
+    }
+    let fstr = "$f"
+    let padded = ""
+    let i: u64 = fstr.len()
+    while i < digits.to_u64() {
+        padded.push("0")
+        i += 1
+    }
+    padded.push(fstr)
+    "$sign$int_part.$padded"
+}
+
+priv fn signed(value: f64) -> str {
+    if value < 0.0 { fmt_num(value) } else { "+${fmt_num(value)}" }
+}
+
+priv fn entry_data(row: gymclaw.db.models.BodyWeight, tz: time.TimeZone) -> std.json.Value {
+    gymclaw.json_util.obj_val([
+        ("id", gymclaw.json_util.str_val(row.id)),
+        ("kg", gymclaw.json_util.f64_val(row.kg)),
+        ("measured_at", gymclaw.json_util.str_val(row.measured_at.iso())),
+        ("local_date", gymclaw.json_util.str_val(gymclaw.time.local_date_str(row.measured_at, tz))),
+    ])
+}
+
+priv fn weigh_in_json(w: WeighIn) -> std.json.Value {
+    gymclaw.json_util.obj_val([
+        ("kg", gymclaw.json_util.f64_val(w.kg)),
+        ("at", gymclaw.json_util.opt_str_val(w.at)),
+        ("photo", gymclaw.json_util.opt_str_val(w.photo)),
+    ])
+}
+
+/// Idempotent mutation recorded in `agent_event` (matches `domain::core::mutate`).
+priv fn mutate(
+    conn: gymclaw.db.sqlite.Connection,
+    operation: str,
+    request_id: str,
+    intent: std.json.Value,
+    now: gymclaw.time.Ts,
+    action: () -> std.json.Value from { action } fails E,
+) -> std.json.Value needs { std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error, E } {
+    if request_id.is_empty() || request_id.len() > 200 {
+        fail gymclaw.error.domain("REQUEST_ID_REQUIRED", "Mutation requires request ID (1–200 characters)")
+    }
+    let request = gymclaw.json_util.obj_val([
+        ("operation", gymclaw.json_util.str_val(operation)),
+        ("intent", intent.clone()),
+    ])
+    let prev = conn.query_opt(
+        "SELECT payload_json FROM agent_event WHERE correlation_id = ?1 LIMIT 1",
+        [gymclaw.db.sqlite.val_text(request_id)],
+    )?
+    if prev is .Some(row) {
+        let payload = row.get_json(0)?
+        let prev_req = match payload.get_view("request") {
+            .Some(v) => v.encode()
+            .None => ""
+        }
+        if prev_req != request.encode() {
+            fail gymclaw.error.domain("IDEMPOTENCY_CONFLICT", "Request ID already used with different intent")
+        }
+        if payload.get_view("result") is .Some(v) {
+            return v.to_owned()
+        }
+        return gymclaw.json_util.null_val()
+    }
+    let data = action()?
+    let result = gymclaw.json_util.obj_val([("data", data)])
+    let payload = gymclaw.json_util.obj_val([
+        ("request", request),
+        ("result", result.clone()),
+    ])
+    let _ = conn.execute(
+        "INSERT INTO agent_event (id, type, created_at, payload_json, handled_at, correlation_id) VALUES (?1, ?2, ?3, ?4, NULL, ?5)",
+        [
+            gymclaw.db.sqlite.val_text(gymclaw.db.new_id()),
+            gymclaw.db.sqlite.val_text(operation),
+            gymclaw.db.sqlite.val_ts(now),
+            gymclaw.db.sqlite.val_text(payload.encode()),
+            gymclaw.db.sqlite.val_text(request_id),
+        ],
+    )?
+    result
+}
+
+/// All weigh-ins, oldest first.
+pub fn entries(conn: gymclaw.db.sqlite.Connection) -> Vec<gymclaw.db.models.BodyWeight> needs { gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+    let rows = conn.query("SELECT id, measured_at, kg, created_at FROM body_weight ORDER BY measured_at", [])?
+    let out: Vec<gymclaw.db.models.BodyWeight> = []
+    for i in 0..rows.len() {
+        out.push(gymclaw.db.models.BodyWeight {
+            id: rows[i].get_str(0)?,
+            measured_at: rows[i].get_ts(1)?,
+            kg: rows[i].get_f64(2)?,
+            created_at: rows[i].get_ts(3)?,
+        })
+    }
+    out
+}
+
+/// Latest weigh-in, and the 7-day average versus the 7 days before it. Daily weight swings by 1–2 kg,
+/// so weeks are compared, not single readings. With weekly logging it's simply last vs previous.
+pub fn trend(conn: gymclaw.db.sqlite.Connection, now: gymclaw.time.Ts) -> std.json.Value needs { std.sys.Fs, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+    let all = entries(conn)?
+    let rows: Vec<gymclaw.db.models.BodyWeight> = []
+    for i in 0..all.len() {
+        if all[i].measured_at <= now {
+            rows.push(all[i].clone())
+        }
+    }
+    if rows.is_empty() {
+        return gymclaw.json_util.obj_val([
+            ("latest", gymclaw.json_util.null_val()),
+            ("change_kg", gymclaw.json_util.null_val()),
+            ("days_since", gymclaw.json_util.null_val()),
+        ])
+    }
+    let latest = rows[rows.len() - 1].clone()
+    let week_ago = latest.measured_at.hours(-24 * 7)
+    let two_weeks_ago = latest.measured_at.hours(-24 * 14)
+    let week_sum: f64 = 0.0
+    let week_cnt: u64 = 0
+    let before_sum: f64 = 0.0
+    let before_cnt: u64 = 0
+    for i in 0..rows.len() {
+        let r = rows[i]
+        if r.measured_at > week_ago {
+            week_sum += r.kg
+            week_cnt += 1
+        } else if r.measured_at > two_weeks_ago && r.measured_at <= week_ago {
+            before_sum += r.kg
+            before_cnt += 1
+        }
+    }
+    let change: Option<f64> = if before_cnt > 0 && week_cnt > 0 {
+        .Some(round1(week_sum / week_cnt.to_f64() - before_sum / before_cnt.to_f64()))
+    } else {
+        .None
+    }
+    let days_since = div_euclid(now.diff_secs(latest.measured_at), 86400)
+    let tz = profile_tz(conn)?
+    gymclaw.json_util.obj_val([
+        ("latest", entry_data(latest, tz)),
+        ("change_kg", gymclaw.json_util.opt_f64_val(change)),
+        ("days_since", gymclaw.json_util.i64_val(days_since)),
+    ])
+}
+
+/// Save one or more weigh-ins (a whole backfill in one call). Same time as a saved entry: skipped as a duplicate.
+pub fn log(
+    conn: gymclaw.db.sqlite.Connection,
+    items: [WeighIn],
+    now: gymclaw.time.Ts,
+    request_id: str,
+) -> std.json.Value needs { std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+    if items.is_empty() {
+        fail invalid("No weigh-ins given")
+    }
+    let intent_items: Vec<std.json.Value> = []
+    for i in 0..items.len() {
+        intent_items.push(weigh_in_json(items[i]))
+    }
+    let intent = gymclaw.json_util.obj_val([("entries", gymclaw.json_util.list_val(move intent_items))])
+    mutate(conn, "body.weight_logged", request_id, intent, now) {
+        let tz = profile_tz(conn)?
+        let logged: Vec<std.json.Value> = []
+        let duplicates: Vec<std.json.Value> = []
+        for i in 0..items.len() {
+            let entry = items[i]
+            let at = measured_at(entry, now, tz)?
+            let exists = conn.query_opt(
+                "SELECT id FROM body_weight WHERE measured_at = ?1 LIMIT 1",
+                [gymclaw.db.sqlite.val_ts(at)],
+            )?
+            if exists is .Some(_) {
+                duplicates.push(gymclaw.json_util.obj_val([
+                    ("kg", gymclaw.json_util.f64_val(entry.kg)),
+                    ("measured_at", gymclaw.json_util.str_val(at.iso())),
+                ]))
+                continue
+            }
+            let row = gymclaw.db.models.BodyWeight {
+                id: gymclaw.db.new_id(),
+                measured_at: at,
+                kg: round1(entry.kg),
+                created_at: now,
+            }
+            let _ = conn.execute(
+                "INSERT INTO body_weight (id, measured_at, kg, created_at) VALUES (?1, ?2, ?3, ?4)",
+                [
+                    gymclaw.db.sqlite.val_text(row.id),
+                    gymclaw.db.sqlite.val_ts(row.measured_at),
+                    gymclaw.db.sqlite.val_real(row.kg),
+                    gymclaw.db.sqlite.val_ts(row.created_at),
+                ],
+            )?
+            logged.push(entry_data(row, tz))
+        }
+        let summary = trend(conn, now)?
+        let hint = if logged.is_empty() {
+            "Already logged."
+        } else if logged.len() == 1 {
+            let kg = gymclaw.json_util.get_f64(logged[0], "kg") ?? 0.0
+            "${fmt_num(kg)} kg logged"
+        } else {
+            "${logged.len()} weigh-ins logged"
+        }
+        if !logged.is_empty() {
+            if gymclaw.json_util.get_f64(summary, "change_kg") is .Some(change) {
+                hint.push(" · ${signed(change)} kg vs the week before")
+            }
+        }
+        gymclaw.json_util.obj_val([
+            ("logged", gymclaw.json_util.list_val(move logged)),
+            ("duplicates", gymclaw.json_util.list_val(move duplicates)),
+            ("trend", summary),
+            ("instruction", gymclaw.json_util.str_val(hint)),
+        ])
+    }?
+}
+
+/// Remove a misread or mistyped weigh-in.
+pub fn delete(
+    conn: gymclaw.db.sqlite.Connection,
+    entry_id: str,
+    now: gymclaw.time.Ts,
+    request_id: str,
+) -> std.json.Value needs { std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+    let intent = gymclaw.json_util.obj_val([("entry_id", gymclaw.json_util.str_val(entry_id))])
+    mutate(conn, "body.weight_deleted", request_id, intent, now) {
+        let .Some(r) = conn.query_opt(
+            "SELECT id, measured_at, kg, created_at FROM body_weight WHERE id = ?1",
+            [gymclaw.db.sqlite.val_text(entry_id)],
+        )? else {
+            fail gymclaw.error.domain("WEIGH_IN_NOT_FOUND", "Unknown weigh-in")
+        }
+        let row = gymclaw.db.models.BodyWeight {
+            id: r.get_str(0)?,
+            measured_at: r.get_ts(1)?,
+            kg: r.get_f64(2)?,
+            created_at: r.get_ts(3)?,
+        }
+        let tz = profile_tz(conn)?
+        let data = entry_data(row, tz)
+        let _ = conn.execute("DELETE FROM body_weight WHERE id = ?1", [gymclaw.db.sqlite.val_text(entry_id)])?
+        gymclaw.json_util.obj_val([("deleted", data)])
+    }?
+}
+
+/// Weekly briefing line: the weight trend, a nudge when the last weigh-in is a week old, or an
+/// invitation when there is none yet. Always Some.
+pub fn briefing_line(conn: gymclaw.db.sqlite.Connection, now: gymclaw.time.Ts) -> Option<str> needs { std.sys.Fs, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+    let summary = trend(conn, now)?
+    let kg_opt: Option<f64> = match summary.get_view("latest") {
+        .Some(latest) => gymclaw.json_util.get_f64(latest.to_owned(), "kg")
+        .None => Option<f64>.None
+    }
+    let .Some(kg) = kg_opt else {
+        return .Some("⚖️ Snap a photo of your scale anytime and I'll track your weight.")
+    }
+    let days = gymclaw.json_util.get_i64(summary, "days_since") ?? 0
+    if days >= NUDGE_AFTER_DAYS {
+        return .Some("⚖️ Last weigh-in $days days ago. Send a scale photo when you get a chance.")
+    }
+    let change_str = match gymclaw.json_util.get_f64(summary, "change_kg") {
+        .Some(c) => " · ${signed(c)} kg vs the week before"
+        .None => ""
+    }
+    .Some("⚖️ ${fmt_num(kg)} kg$change_str")
+}
+
+test "capture time from exif for jpeg, heic, and plain png" {
+    provide { std.sys.Host } {
+        let berlin = gymclaw.time.zone("Europe/Berlin")?
+        assert photo_taken_at("src/providers/testdata/photo/offset.jpg", berlin)?.iso() == "2026-10-12T05:41:05+00:00"
+        assert photo_taken_at("src/providers/testdata/photo/local.jpg", berlin)?.iso() == "2026-03-29T04:15:00+00:00"
+        assert photo_taken_at("src/providers/testdata/photo/offset.heic", berlin)?.iso() == "2026-10-12T05:41:05+00:00"
+        let err_code = try {
+            let _ = photo_taken_at("src/providers/testdata/photo/plain.png", berlin)?
+            ""
+        } catch {
+            e => e.code()
+        }
+        assert err_code == "PHOTO_DATE_UNKNOWN"
+    }
+}
+
+test "backfill uses photo dates and reimport is a noop" {
+    provide { std.sys.Host, gymclaw.db.sqlite.Sqlite3, std.Unsafe } {
+        let conn = gymclaw.db.test_db()?
+        defer conn.close()
+        let tmp = std.r#test.TempDir.with_prefix("gymclaw-body-")?
+        defer { try { tmp.close()? } catch { _ => {} } }
+        let heic_path = std.path.join(tmp.path(), "scale.heic")
+        // Synthetic HEIC without structured TIFF: fallback scanner finds the EXIF stamp in header.
+        let fake_heic: Vec<u8> = [0u8, 0u8, 0u8, 0x18u8]
+        let tail = std.bytes.of_str("ftypheic....Exif\x00\x002026:10:05 07:40:12\x00")
+        for i in 0..tail.len() {
+            fake_heic.push(tail[i])
+        }
+        std.sys.Fs.write(heic_path, fake_heic)?
+
+        let now = gymclaw.time.Ts.parse("2026-10-11T17:00:00+00:00", .None)?
+        let items: Vec<WeighIn> = [
+            WeighIn { kg: 83.0, at: .Some("2026-09-28T07:05:00+02:00"), photo: .None },
+            WeighIn { kg: 82.4, at: .None, photo: .Some(heic_path) },
+            WeighIn { kg: 83.4, at: .Some("2026-09-27"), photo: .None },
+        ]
+        let out = log(conn, items.view_of(), now, "tg-1")?
+        let .Some(data) = out.get_view("data") else { assert false; return }
+        let .Some(logged_v) = data.get_view("logged") else { assert false; return }
+        match logged_v {
+            .List { items: arr } => {
+                assert arr.len() == 3
+                assert gymclaw.json_util.get_str(arr[0], "measured_at") == .Some("2026-09-28T05:05:00+00:00")
+                assert gymclaw.json_util.get_str(arr[1], "measured_at") == .Some("2026-10-05T05:40:00+00:00")
+                assert gymclaw.json_util.get_str(arr[2], "measured_at") == .Some("2026-09-27T06:00:00+00:00")
+            }
+            _ => assert false
+        }
+        assert gymclaw.json_util.get_str(data.clone(), "instruction") == .Some("3 weigh-ins logged · -0.8 kg vs the week before")
+
+        let again = log(conn, items.view_of(), now, "tg-2")?
+        let .Some(data2) = again.get_view("data") else { assert false; return }
+        let .Some(l2) = data2.get_view("logged") else { assert false; return }
+        let .Some(d2) = data2.get_view("duplicates") else { assert false; return }
+        match (l2, d2) {
+            (.List { items: la }, .List { items: da }) => {
+                assert la.len() == 0
+                assert da.len() == 3
+            }
+            _ => assert false
+        }
+    }
+}
+
+test "briefing line shows trend then nudges when stale" {
+    provide { std.sys.Host, gymclaw.db.sqlite.Sqlite3, std.Unsafe } {
+        let conn = gymclaw.db.test_db()?
+        defer conn.close()
+        let now = gymclaw.time.Ts.parse("2026-10-11T17:00:00+00:00", .None)?
+        let items: Vec<WeighIn> = [
+            WeighIn { kg: 83.1, at: .Some("2026-10-03T17:00:00+00:00"), photo: .None },
+            WeighIn { kg: 82.5, at: .None, photo: .None },
+        ]
+        let _ = log(conn, items.view_of(), now, "r")?
+        assert briefing_line(conn, now)? == .Some("⚖️ 82.5 kg · -0.6 kg vs the week before")
+        let later = now.hours(24 * 9)
+        assert briefing_line(conn, later)? == .Some("⚖️ Last weigh-in 9 days ago. Send a scale photo when you get a chance.")
+    }
+}

@@ -1,0 +1,185 @@
+/// The Markdown subset coach cards and replies use, as Telegram HTML: `**bold**`, `*italic*`,
+/// `~~strike~~`, `` `code` ``, `> quote` lines and `>> collapsed quote` lines (tap to expand).
+/// Everything else is escaped text, so stray `<` or `_` never break a send.
+namespace gymclaw.telegram.markdown
+
+priv fn compile_re(pattern: str) -> regex.Matcher {
+    regex.Matcher.compile(pattern, regex.CompileOptions {}) catch {
+        _ => {
+            // Patterns below are static and validated by tests.
+            regex.Matcher.compile("^$", regex.CompileOptions {}) catch {
+                _ => {
+                    assert false
+                    // Unreachable
+                    regex.Matcher.compile("a", regex.CompileOptions {}) catch { _ => panic_unreachable() }
+                }
+            }
+        }
+    }
+}
+
+priv fn panic_unreachable() -> regex.Matcher {
+    assert false
+    regex.Matcher.compile("a", regex.CompileOptions {}) catch { _ => panic_unreachable() }
+}
+
+priv fn escape(text: str) -> str {
+    text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+}
+
+/// Replace every match of `m` in `text` using `fmt`, which receives the `Captures` and `text`.
+priv fn replace_all_1(m: regex.Matcher, text: str, prefix: str, suffix: str) -> str {
+    let caps = m.captures_all(text)
+    if caps.is_empty() {
+        return text.clone()
+    }
+    let out = ""
+    let last: u64 = 0
+    for c in caps {
+        let Some(whole) = c.get(0) else { continue }
+        let Some(g1) = c.text(text, 1) else { continue }
+        out.push(text[last..whole.lo])
+        out.push(prefix)
+        out.push(g1)
+        out.push(suffix)
+        last = whole.hi
+    }
+    out.push(text[last..text.len()])
+    out
+}
+
+priv fn replace_italic(m: regex.Matcher, text: str, open: str, close: str) -> str {
+    let caps = m.captures_all(text)
+    if caps.is_empty() {
+        return text.clone()
+    }
+    let out = ""
+    let last: u64 = 0
+    for c in caps {
+        let Some(whole) = c.get(0) else { continue }
+        let g1 = c.text(text, 1) ?? ""
+        let Some(g2) = c.text(text, 2) else { continue }
+        let g3 = c.text(text, 3) ?? ""
+        out.push(text[last..whole.lo])
+        out.push(g1)
+        out.push(open)
+        out.push(g2)
+        out.push(close)
+        out.push(g3)
+        last = whole.hi
+    }
+    out.push(text[last..text.len()])
+    out
+}
+
+priv fn code_re() -> regex.Matcher {
+    compile_re(r"`([^`\n]+)`")
+}
+
+priv fn bold_re() -> regex.Matcher {
+    compile_re(r"\*\*([^*\n]+?)\*\*")
+}
+
+priv fn strike_re() -> regex.Matcher {
+    compile_re(r"~~([^~\n]+?)~~")
+}
+
+// Single-star italic only around non-space text, so "* item" bullets and "3 * 4" stay literal.
+priv fn italic_re() -> regex.Matcher {
+    compile_re(r"(^|[^\w*])\*([^*\s][^*\n]*?[^*\s]|[^*\s])\*([^\w*]|$)")
+}
+
+priv fn inline(text: str) -> str {
+    let escaped = escape(text)
+    let bold = replace_all_1(bold_re(), escaped, "<b>", "</b>")
+    let strike = replace_all_1(strike_re(), bold, "<s>", "</s>")
+    replace_italic(italic_re(), strike, "<i>", "</i>")
+}
+
+priv fn line(text: str) -> str {
+    let m = code_re()
+    let caps = m.captures_all(text)
+    let out = ""
+    let last: u64 = 0
+    for c in caps {
+        let Some(whole) = c.get(0) else { continue }
+        let Some(inner) = c.text(text, 1) else { continue }
+        out.push(inline(text[last..whole.lo].clone()))
+        out.push("<code>")
+        out.push(escape(inner))
+        out.push("</code>")
+        last = whole.hi
+    }
+    out.push(inline(text[last..text.len()].clone()))
+    out
+}
+
+/// The quote tag a line opens and its text: `>> ` collapsed, `> ` plain, else none.
+priv fn quoted(text: str) -> (Option<str>, str) {
+    if text.starts_with(">> ") {
+        (.Some("<blockquote expandable>"), text[3..text.len()].clone())
+    } else if text.starts_with("> ") {
+        (.Some("<blockquote>"), text[2..text.len()].clone())
+    } else {
+        (.None, text.clone())
+    }
+}
+
+pub fn to_html(text: str) -> str {
+    let out: Vec<str> = []
+    let open: Option<str> = .None
+    let raw_lines = text.split("\n")
+    for raw in raw_lines {
+        let (tag, body) = quoted(raw)
+        if open is .Some(_) && open != tag {
+            let idx = out.len() - 1
+            let prev = out[idx].clone()
+            prev.push("</blockquote>")
+            out[idx] = prev
+            open = .None
+        }
+        let html = line(body)
+        if open is .None {
+            if tag is .Some(t) {
+                html = "$t$html"
+                open = .Some(t.clone())
+            }
+        }
+        out.push(move html)
+    }
+    if open is .Some(_) {
+        let idx = out.len() - 1
+        let prev = out[idx].clone()
+        prev.push("</blockquote>")
+        out[idx] = prev
+    }
+    std.text.join(out, "\n")
+}
+
+/// Fallback when Telegram rejects the HTML: the text with markers stripped.
+pub fn plain(text: str) -> str {
+    let lines: Vec<str> = []
+    for raw in text.split("\n") {
+        let (_, body) = quoted(raw)
+        lines.push(move body)
+    }
+    let joined = std.text.join(lines, "\n")
+    let t1 = replace_all_1(code_re(), joined, "", "")
+    let t2 = replace_all_1(strike_re(), t1, "", "")
+    let t3 = replace_all_1(bold_re(), t2, "", "")
+    replace_italic(italic_re(), t3, "", "")
+}
+
+test "card markdown" {
+    assert to_html("⏱ 1:25 until **Bench** set 2/2") == "⏱ 1:25 until <b>Bench</b> set 2/2"
+    assert to_html("✍️ **Reply reps × weight:** `10x40`") == "✍️ <b>Reply reps × weight:</b> <code>10x40</code>"
+    assert to_html("* a <b> & 3 * 4 *ok*") == "* a &lt;b&gt; &amp; 3 * 4 <i>ok</i>"
+    assert to_html("`**x**`") == "<code>**x**</code>"
+}
+
+test "quotes and strike" {
+    let text = "**Done**\n>> Bench 8 × 85 kg\n>> ~~Dips~~ skipped\n> a 3 > 2 note\n*after*"
+    assert to_html(text) == "<b>Done</b>\n<blockquote expandable>Bench 8 × 85 kg\n<s>Dips</s> skipped</blockquote>\n<blockquote>a 3 &gt; 2 note</blockquote>\n<i>after</i>"
+    assert plain(text) == "Done\nBench 8 × 85 kg\nDips skipped\na 3 > 2 note\nafter"
+    assert to_html(">no space") == "&gt;no space"
+}

@@ -1,0 +1,1414 @@
+/// RFC 5545 recurrence sets (RRULE, RDATE, EXDATE), expanded on the wall clock for the ICS feed
+/// (`gymclaw.providers.ics`).
+///
+/// Semantics worth knowing:
+/// - Rules step in local wall-clock time, so a 19:00 Europe/Berlin series stays at 19:00 across DST.
+/// - A wall time that doesn't exist or happens twice resolves to the earlier offset (compatible
+///   disambiguation).
+/// - UNTIL without `Z` on a zoned series is read as UTC, and a date UNTIL as UTC midnight
+///   (the usual repair of rules that are invalid as written). EXDATE matches by UTC or local time;
+///   a date-valued EXDATE removes every instance on that date.
+namespace gymclaw.providers.recurrence
+
+priv fn invalid(detail: str) -> gymclaw.error.Error {
+    gymclaw.error.domain(
+        "CALENDAR_RECURRENCE_INVALID",
+        "Calendar recurrence could not be expanded; plan unchanged ($detail)",
+    )
+}
+
+priv fn div_euclid(a: i64, b: i64) -> i64 {
+    let q = a / b
+    let r = a % b
+    if r < 0 { q - 1 } else { q }
+}
+
+priv fn rem_euclid(a: i64, b: i64) -> i64 {
+    let r = a % b
+    if r < 0 { r + b } else { r }
+}
+
+priv fn trim_quotes(s: str) -> str {
+    let t = s.trim()
+    let lo: u64 = 0
+    let hi: u64 = t.len()
+    while lo < hi && t.byte(lo) == '"' {
+        lo += 1
+    }
+    while hi > lo && t.byte(hi - 1) == '"' {
+        hi -= 1
+    }
+    t[lo..hi].clone()
+}
+
+priv fn split_once(s: str, sep: u8) -> Option<(str, str)> {
+    for i in 0..s.len() {
+        if s.byte(i) == sep {
+            return .Some((s[0..i].clone(), s[i + 1..s.len()].clone()))
+        }
+    }
+    .None
+}
+
+priv fn eq_ignore_ascii_case(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    std.text.ascii_upper_str(a) == std.text.ascii_upper_str(b)
+}
+
+priv fn make_date(year: i32, month: u8, day: u8) -> Option<std.time.Date> {
+    if year < -9999 || year > 9999 { return .None }
+    let m = std.time.Month.check(month)?
+    let d = std.time.Day.check(day)?
+    try {
+        Option<std.time.Date>.Some(std.time.date(year, m, d)?)
+    } catch {
+        _ => Option<std.time.Date>.None
+    }
+}
+
+priv fn make_time(hour: u8, minute: u8, second: u8) -> Option<std.time.TimeOfDay> {
+    let h = std.time.Hour.check(hour)?
+    let mi = std.time.Minute.check(minute)?
+    let s = std.time.Second.check(second)?
+    let n = std.time.Nano.check(0u32)?
+    .Some(std.time.TimeOfDay { hour: h, minute: mi, second: s, nano: n })
+}
+
+priv fn midnight_of(d: std.time.Date) -> std.time.DateTime {
+    let Some(t) = make_time(0u8, 0u8, 0u8) else {
+        assert false
+        return std.time.DateTime { date: d, time: std.time.utc(std.time.Timestamp { ns: 0 }).time }
+    }
+    std.time.DateTime { date: d, time: t }
+}
+
+pub fn dt_to_secs(dt: std.time.DateTime) -> i64 {
+    std.time.days_from_civil(dt.date) * 86400
+        + dt.time.hour.to_i64() * 3600
+        + dt.time.minute.to_i64() * 60
+        + dt.time.second.to_i64()
+}
+
+pub fn secs_to_dt(secs: i64) -> Option<std.time.DateTime> {
+    let days = div_euclid(secs, 86400)
+    let sod = rem_euclid(secs, 86400)
+    if days < std.time.CIVIL_MIN_DAY || days > std.time.CIVIL_MAX_DAY {
+        return .None
+    }
+    let d = std.time.civil_from_days(days)
+    if d.year < -9999 || d.year > 9999 {
+        return .None
+    }
+    let h = (sod / 3600).to_u8()
+    let mi = ((sod % 3600) / 60).to_u8()
+    let s = (sod % 60).to_u8()
+    let t = make_time(h, mi, s)?
+    .Some(std.time.DateTime { date: d, time: t })
+}
+
+pub fn add_secs_dt(dt: std.time.DateTime, delta: i64) -> Option<std.time.DateTime> {
+    secs_to_dt(dt_to_secs(dt) + delta)
+}
+
+pub fn diff_secs_dt(end: std.time.DateTime, start: std.time.DateTime) -> i64 {
+    dt_to_secs(end) - dt_to_secs(start)
+}
+
+priv fn add_days_checked(d: std.time.Date, delta: i64) -> Option<std.time.Date> {
+    let out = std.time.add_days_checked(d, delta)?
+    if out.year < -9999 || out.year > 9999 { return .None }
+    .Some(out)
+}
+
+priv fn day_of_year(d: std.time.Date) -> i16 {
+    let Some(jan1) = make_date(d.year, 1u8, 1u8) else { return 1i16 }
+    (std.time.days_from_civil(d) - std.time.days_from_civil(jan1) + 1).to_i16()
+}
+
+priv fn days_in_year(year: i32) -> i16 {
+    if std.time.is_leap(year) { 366i16 } else { 365i16 }
+}
+
+priv fn weekday_monday_zero(w: std.time.Weekday) -> i64 {
+    match w {
+        .Mon => 0
+        .Tue => 1
+        .Wed => 2
+        .Thu => 3
+        .Fri => 4
+        .Sat => 5
+        .Sun => 6
+    }
+}
+
+priv fn parse_ascii_digits(s: str) -> Option<i64> {
+    if s.is_empty() { return .None }
+    let acc: i64 = 0
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < '0' || b > '9' { return .None }
+        acc = acc * 10 + (b - '0').to_i64()
+    }
+    .Some(acc)
+}
+
+priv fn parse_signed_i64(s: str) -> Option<i64> {
+    let t = s.trim()
+    if t.is_empty() { return .None }
+    let neg = false
+    let start: u64 = 0
+    if t.byte(0) == '-' {
+        neg = true
+        start = 1
+    } else if t.byte(0) == '+' {
+        start = 1
+    }
+    if start >= t.len() { return .None }
+    let val = parse_ascii_digits(t[start..t.len()])?
+    .Some(if neg { 0 - val } else { val })
+}
+
+/// `TZID` -> `(TimeZone, canonical IANA name)`. Vendor prefixes (`/mozilla.org/20050126_1/Europe/Berlin`) are stripped.
+pub fn zone_for_tzid(tzid: str) -> Option<(time.TimeZone, str)> needs { std.sys.Fs } {
+    let cleaned = trim_quotes(tzid)
+    if cleaned.is_empty() { return .None }
+    let parts = cleaned.split("/")
+    let n = parts.len()
+    for i in 0..n {
+        let sub: Vec<str> = []
+        for j in i..n {
+            sub.push(parts[j].clone())
+        }
+        let cand = std.text.join(sub, "/")
+        if cand == "UTC" || cand == "Etc/UTC" || cand == "Z" {
+            return .Some((time.TimeZone.utc(), "UTC"))
+        }
+        let loaded = try {
+            Option<time.TimeZone>.Some(time.load_system(cand)?)
+        } catch {
+            _ => Option<time.TimeZone>.None
+        }
+        if loaded is .Some(tz) {
+            return .Some((tz, cand))
+        }
+    }
+    .None
+}
+
+/// Wall time -> instant; gaps and folds resolve to the earlier offset (compatible disambiguation).
+pub fn instant(dt: std.time.DateTime, tz: time.TimeZone) -> gymclaw.time.Ts fails { gymclaw.error.Error } {
+    match gymclaw.time.resolve_local(
+        dt.date.year,
+        dt.date.month,
+        dt.date.day,
+        dt.time.hour,
+        dt.time.minute,
+        dt.time.second,
+        dt.time.nano.to_i64(),
+        tz,
+    ) {
+        .Some(ts) => ts
+        .None => fail invalid("cannot resolve local time")
+    }
+}
+
+/// An iCalendar time value: a date, a floating (zone-less) wall time, or a zoned time.
+pub enum When {
+    Date { date: std.time.Date }
+    Floating { dt: std.time.DateTime }
+    /// Wall time in a zone. Kept as wall time, so a time that doesn't exist on a DST day still adds
+    /// up on the wall clock.
+    Zoned { dt: std.time.DateTime, tz: time.TimeZone, tz_name: str }
+}
+
+priv fn parse_when_parts(value: str, date: bool) -> (When, bool) fails { gymclaw.error.Error } {
+    let v = value.trim()
+    if v.len() < 8 {
+        fail invalid("bad date/time \"$v\"")
+    }
+    let Some(y) = parse_ascii_digits(v[0..4]) else { fail invalid("bad date/time \"$v\"") }
+    let Some(mo) = parse_ascii_digits(v[4..6]) else { fail invalid("bad date/time \"$v\"") }
+    let Some(d) = parse_ascii_digits(v[6..8]) else { fail invalid("bad date/time \"$v\"") }
+    let Some(day) = make_date(y.to_i32(), mo.to_u8(), d.to_u8()) else {
+        fail invalid("bad date/time \"$v\"")
+    }
+    if v.len() == 8 {
+        return (When.Date { date: day }, false)
+    }
+    let is_utc = v.len() == 16 && (v.byte(15) == 'Z' || v.byte(15) == 'z')
+    if date || v.byte(8) != 'T' || !(v.len() == 15 || is_utc) {
+        fail invalid("bad date/time \"$v\"")
+    }
+    let Some(h) = parse_ascii_digits(v[9..11]) else { fail invalid("bad date/time \"$v\"") }
+    let Some(mi) = parse_ascii_digits(v[11..13]) else { fail invalid("bad date/time \"$v\"") }
+    let Some(s_raw) = parse_ascii_digits(v[13..15]) else { fail invalid("bad date/time \"$v\"") }
+    let s = if s_raw > 59 { 59 } else { s_raw }
+    let Some(tod) = make_time(h.to_u8(), mi.to_u8(), s.to_u8()) else {
+        fail invalid("bad date/time \"$v\"")
+    }
+    let local = std.time.DateTime { date: day, time: tod }
+    if is_utc {
+        return (When.Zoned { dt: local, tz: time.TimeZone.utc(), tz_name: "UTC" }, false)
+    }
+    (When.Floating { dt: local }, true)
+}
+
+/// Parse `20261019`, `20261019T190000`, `20261019T170000Z`; `tzid` applies to local date-times.
+/// Unknown TZIDs fall back to floating.
+pub fn When.parse(value: str, tzid: Option<str>, date: bool) -> When needs { std.sys.Fs } fails { gymclaw.error.Error } {
+    let (w, needs_tzid) = parse_when_parts(value, date)?
+    if needs_tzid {
+        if tzid is .Some(tid) {
+            if zone_for_tzid(tid) is .Some((tz, name)) {
+                return When.Zoned { dt: w.civil(), tz, tz_name: name }
+            }
+        }
+    }
+    w
+}
+
+/// Wall-clock time (dates at midnight).
+pub fn When.civil(w: When) -> std.time.DateTime {
+    match w {
+        .Date { date } => midnight_of(date)
+        .Floating { dt } => dt
+        .Zoned { dt, .. } => dt
+    }
+}
+
+pub fn When.tz(w: When) -> Option<(time.TimeZone, str)> {
+    match w {
+        .Zoned { tz, tz_name, .. } => .Some((tz.clone(), tz_name.clone()))
+        _ => .None
+    }
+}
+
+/// The instant: dates and floating times are read in `zone`.
+pub fn When.to_ts(w: When, zone: time.TimeZone) -> gymclaw.time.Ts fails { gymclaw.error.Error } {
+    match w {
+        .Zoned { dt, tz, .. } => instant(dt, tz)?
+        other => instant(other.civil(), zone)?
+    }
+}
+
+/// As a datetime: dates become midnight, naive times get `tz`,
+/// zoned times lose their zone when `tz` is None.
+pub fn When.with_tz(w: When, tz: Option<(time.TimeZone, str)>) -> When {
+    match w {
+        .Zoned { dt, tz: own_tz, tz_name } => {
+            if tz is .Some(_) {
+                When.Zoned { dt, tz: own_tz.clone(), tz_name: tz_name.clone() }
+            } else {
+                When.Floating { dt }
+            }
+        }
+        other => {
+            match tz {
+                .Some((t, name)) => When.Zoned { dt: other.civil(), tz: t.clone(), tz_name: name.clone() }
+                .None => When.Floating { dt: other.civil() }
+            }
+        }
+    }
+}
+
+/// Recurrence ids: UTC and local wall time for zoned values, the wall time otherwise.
+pub fn When.ids(w: When) -> Vec<std.time.DateTime> {
+    match w {
+        .Zoned { dt, tz, .. } => {
+            let res = try {
+                let ts = instant(dt, tz)?
+                let utc_dt = std.time.utc(ts.to_timestamp())
+                Option<std.time.DateTime>.Some(utc_dt)
+            } catch {
+                _ => Option<std.time.DateTime>.None
+            }
+            match res {
+                .Some(utc_dt) => [utc_dt, dt]
+                .None => [dt]
+            }
+        }
+        other => [other.civil()]
+    }
+}
+
+pub fn When.add(w: When, secs: i64) -> When fails { gymclaw.error.Error } {
+    match w {
+        .Date { date } => {
+            let Some(d2) = add_days_checked(date, div_euclid(secs, 86400)) else {
+                fail invalid("date overflow")
+            }
+            When.Date { date: d2 }
+        }
+        .Floating { dt } => {
+            let Some(dt2) = add_secs_dt(dt, secs) else {
+                fail invalid("datetime overflow")
+            }
+            When.Floating { dt: dt2 }
+        }
+        // Add on the wall clock, keep the zone.
+        .Zoned { dt, tz, tz_name } => {
+            let Some(dt2) = add_secs_dt(dt, secs) else {
+                fail invalid("datetime overflow")
+            }
+            When.Zoned { dt: dt2, tz: tz.clone(), tz_name: tz_name.clone() }
+        }
+    }
+}
+
+/// Ordering: dates compare as dates; otherwise both become datetimes in the
+/// first zone either one has, and compare as instants (or wall times when neither has a zone).
+pub fn compare(a: When, b: When) -> Ordering fails { gymclaw.error.Error } {
+    match a {
+        .Date { date: x } => {
+            if b is .Date { date: y } {
+                return if x < y { Ordering.Less } else if x > y { Ordering.Greater } else { Ordering.Equal }
+            }
+        }
+        _ => {}
+    }
+    let tz: Option<(time.TimeZone, str)> = match a.tz() {
+        .Some(t) => .Some(t)
+        .None => b.tz()
+    }
+    let aw = a.with_tz(tz)
+    let bw = b.with_tz(tz)
+    match aw {
+        .Zoned { dt: x, tz: xz, .. } => {
+            if bw is .Zoned { dt: y, tz: yz, .. } {
+                let ix = instant(x, xz)?
+                let iy = instant(y, yz)?
+                return if ix.ns < iy.ns { Ordering.Less } else if ix.ns > iy.ns { Ordering.Greater } else { Ordering.Equal }
+            }
+        }
+        _ => {}
+    }
+    let ac = aw.civil()
+    let bc = bw.civil()
+    if ac < bc { Ordering.Less } else if ac > bc { Ordering.Greater } else { Ordering.Equal }
+}
+
+/// `end - start` in seconds: wall-clock difference within one zone, absolute across zones.
+pub fn difference(end: When, start: When) -> i64 fails { gymclaw.error.Error } {
+    let tz: Option<(time.TimeZone, str)> = match start.tz() {
+        .Some(t) => .Some(t)
+        .None => end.tz()
+    }
+    let ew = end.with_tz(tz)
+    let sw = start.with_tz(tz)
+    match ew {
+        .Zoned { dt: e, tz: ez, tz_name: en } => {
+            if sw is .Zoned { dt: s, tz: sz, tz_name: sn } {
+                if en != sn || en.is_empty() {
+                    let ie = instant(e, ez)?
+                    let is_ = instant(s, sz)?
+                    return ie.diff_secs(is_)
+                }
+            }
+        }
+        _ => {}
+    }
+    diff_secs_dt(ew.civil(), sw.civil())
+}
+
+/// One iCalendar content line: `NAME;PARAM=V;...:value`, name and param keys upper-cased.
+pub struct ContentLine {
+    pub name: str
+    pub params: Vec<(str, str)>
+    pub value: str
+}
+
+pub fn ContentLine.parse(line: str) -> Option<ContentLine> {
+    let quoted = false
+    let colon: Option<u64> = .None
+    for i in 0..line.len() {
+        let b = line.byte(i)
+        if b == '"' {
+            quoted = !quoted
+        } else if b == ':' && !quoted {
+            colon = .Some(i)
+            break
+        }
+    }
+    let Some(cidx) = colon else { return .None }
+    let head = line[0..cidx].clone()
+    let parts = head.split(";")
+    if parts.is_empty() { return .None }
+    let name = std.text.ascii_upper_str(parts[0].trim())
+    let params: Vec<(str, str)> = []
+    let i: u64 = 1
+    while i < parts.len() {
+        if split_once(parts[i], '=') is .Some((k, v)) {
+            params.push((std.text.ascii_upper_str(k.trim()), trim_quotes(v)))
+        }
+        i += 1
+    }
+    .Some(ContentLine { name, params, value: line[cidx + 1..line.len()].clone() })
+}
+
+pub fn ContentLine.param(cl: ContentLine, key: str) -> Option<str> {
+    for i in 0..cl.params.len() {
+        let (k, v) = cl.params[i]
+        if k == key {
+            return .Some(v.clone())
+        }
+    }
+    .None
+}
+
+/// Comma-separated date/date-time values (DTSTART, EXDATE, RDATE, RECURRENCE-ID).
+pub fn ContentLine.times(cl: ContentLine) -> Vec<When> needs { std.sys.Fs } fails { gymclaw.error.Error } {
+    let is_date = match cl.param("VALUE") {
+        .Some(v) => eq_ignore_ascii_case(v, "DATE")
+        .None => false
+    }
+    let tzid = cl.param("TZID")
+    let out: Vec<When> = []
+    for part in cl.value.split(",") {
+        if !part.trim().is_empty() {
+            out.push(When.parse(part, tzid, is_date)?)
+        }
+    }
+    out
+}
+
+/// RDATE value: an instant, or a PERIOD with its own length in seconds.
+pub enum RDate {
+    At { when: When }
+    Period { start: When, length: i64 }
+}
+
+/// RFC 5545 DURATION (`PT1H`, `-P1D`, `P2W`) as seconds.
+pub fn parse_duration(text: str) -> i64 fails { gymclaw.error.Error } {
+    let upper = std.text.ascii_upper_str(text.trim())
+    let sign: i64 = 1
+    let idx: u64 = 0
+    if upper.is_empty() {
+        fail invalid("bad duration \"$upper\"")
+    }
+    if upper.byte(0) == '-' {
+        sign = -1
+        idx = 1
+    } else if upper.byte(0) == '+' {
+        idx = 1
+    }
+    if idx >= upper.len() || upper.byte(idx) != 'P' {
+        fail invalid("bad duration \"$upper\"")
+    }
+    idx += 1
+    let secs: i64 = 0
+    let number = ""
+    let in_time = false
+    let any = false
+    while idx < upper.len() {
+        let c = upper.byte(idx)
+        idx += 1
+        if c >= '0' && c <= '9' {
+            number.push(upper[idx - 1..idx])
+        } else if c == 'T' && number.is_empty() {
+            in_time = true
+        } else if c == 'W' || c == 'D' || c == 'H' || c == 'M' || c == 'S' {
+            let Some(n) = parse_ascii_digits(number) else {
+                fail invalid("bad duration \"$upper\"")
+            }
+            number = ""
+            any = true
+            let mult: i64 = if c == 'W' && !in_time { 604_800 }
+                else if c == 'D' && !in_time { 86_400 }
+                else if c == 'H' && in_time { 3_600 }
+                else if c == 'M' && in_time { 60 }
+                else if c == 'S' && in_time { 1 }
+                else { fail invalid("bad duration \"$upper\"") }
+            secs += n * mult
+        } else {
+            fail invalid("bad duration \"$upper\"")
+        }
+    }
+    if !any || !number.is_empty() {
+        fail invalid("bad duration \"$upper\"")
+    }
+    sign * secs
+}
+
+/// RDATE values, including `VALUE=PERIOD` (`start/end` or `start/duration`).
+pub fn rdate_values(line: ContentLine) -> Vec<RDate> needs { std.sys.Fs } fails { gymclaw.error.Error } {
+    let is_period = match line.param("VALUE") {
+        .Some(v) => eq_ignore_ascii_case(v, "PERIOD")
+        .None => false
+    }
+    if !is_period {
+        let times = line.times()?
+        let out: Vec<RDate> = []
+        for w in move times {
+            out.push(RDate.At { when: move w })
+        }
+        return out
+    }
+    let tzid = line.param("TZID")
+    let out: Vec<RDate> = []
+    for period in line.value.split(",") {
+        let Some((a, b)) = split_once(period, '/') else {
+            fail invalid("bad period")
+        }
+        let start = When.parse(a, tzid, false)?
+        let bt = b.trim()
+        let is_dur = !bt.is_empty()
+            && (bt.byte(0) == 'P' || bt.byte(0) == 'p' || bt.byte(0) == '-' || bt.byte(0) == '+')
+        let length = if is_dur {
+            parse_duration(b)?
+        } else {
+            let end_w = When.parse(b, tzid, false)?
+            difference(end_w, start)?
+        }
+        out.push(RDate.Period { start: move start, length })
+    }
+    out
+}
+
+@derive(Copy, Eq, Ord, Show)
+priv enum Freq {
+    Yearly
+    Monthly
+    Weekly
+    Daily
+    Hourly
+    Minutely
+    Secondly
+}
+
+priv struct Rule {
+    freq: Freq
+    interval: i64
+    count: Option<u64>
+    until: Option<When>
+    by_month: Vec<i64>
+    by_week_no: Vec<i64>
+    by_year_day: Vec<i64>
+    by_month_day: Vec<i64>
+    by_weekday: Vec<std.time.Weekday>
+    by_nth_weekday: Vec<(i64, std.time.Weekday)>
+    by_hour: Vec<i64>
+    by_minute: Vec<i64>
+    by_second: Vec<i64>
+    by_set_pos: Vec<i64>
+    week_start: std.time.Weekday
+}
+
+priv fn parse_weekday(code: str) -> Option<std.time.Weekday> {
+    if code == "MO" { .Some(std.time.Weekday.Mon) }
+    else if code == "TU" { .Some(std.time.Weekday.Tue) }
+    else if code == "WE" { .Some(std.time.Weekday.Wed) }
+    else if code == "TH" { .Some(std.time.Weekday.Thu) }
+    else if code == "FR" { .Some(std.time.Weekday.Fri) }
+    else if code == "SA" { .Some(std.time.Weekday.Sat) }
+    else if code == "SU" { .Some(std.time.Weekday.Sun) }
+    else { .None }
+}
+
+priv fn parse_int_list(value: str, lo: i64, hi: i64, nonzero: bool) -> Vec<i64> fails { gymclaw.error.Error } {
+    let out: Vec<i64> = []
+    for v in value.split(",") {
+        let Some(n) = parse_signed_i64(v) else {
+            fail invalid("bad number \"$v\"")
+        }
+        if n < lo || n > hi || (nonzero && n == 0) {
+            fail invalid("out of range \"$v\"")
+        }
+        out.push(n)
+    }
+    out
+}
+
+priv fn sort_dedup_i64(mut xs: Vec<i64>) -> Vec<i64> {
+    xs.sort()
+    let out: Vec<i64> = []
+    for x in xs {
+        if out.is_empty() || out[out.len() - 1] != x {
+            out.push(x)
+        }
+    }
+    out
+}
+
+priv fn Rule.parse(text: str, start: std.time.DateTime) -> Rule fails { gymclaw.error.Error } {
+    let trimmed = text.trim()
+    let body = if trimmed.len() >= 6 && eq_ignore_ascii_case(trimmed[0..6], "RRULE:") {
+        trimmed[6..trimmed.len()].clone()
+    } else {
+        trimmed.clone()
+    }
+    let freq: Option<Freq> = .None
+    let interval: i64 = 1
+    let count: Option<u64> = .None
+    let until: Option<When> = .None
+    let by_month: Vec<i64> = []
+    let by_week_no: Vec<i64> = []
+    let by_year_day: Vec<i64> = []
+    let by_month_day: Vec<i64> = []
+    let by_weekday: Vec<std.time.Weekday> = []
+    let by_nth_weekday: Vec<(i64, std.time.Weekday)> = []
+    let by_hour: Vec<i64> = []
+    let by_minute: Vec<i64> = []
+    let by_second: Vec<i64> = []
+    let by_set_pos: Vec<i64> = []
+    let week_start = std.time.Weekday.Mon
+
+    for part in body.split(";") {
+        if part.trim().is_empty() { continue }
+        let Some((k_raw, v_raw)) = split_once(part, '=') else {
+            fail invalid("bad rule part \"$part\"")
+        }
+        let key = std.text.ascii_upper_str(k_raw.trim())
+        let value = std.text.ascii_upper_str(v_raw.trim())
+        if key == "FREQ" {
+            freq = if value == "YEARLY" { .Some(Freq.Yearly) }
+                else if value == "MONTHLY" { .Some(Freq.Monthly) }
+                else if value == "WEEKLY" { .Some(Freq.Weekly) }
+                else if value == "DAILY" { .Some(Freq.Daily) }
+                else if value == "HOURLY" { .Some(Freq.Hourly) }
+                else if value == "MINUTELY" { .Some(Freq.Minutely) }
+                else if value == "SECONDLY" { .Some(Freq.Secondly) }
+                else { fail invalid("bad FREQ $value") }
+        } else if key == "INTERVAL" {
+            let xs = parse_int_list(value, 1, 65535, true)?
+            interval = xs[0]
+        } else if key == "COUNT" {
+            // A negative COUNT is dropped: the rule runs unbounded.
+            if value.starts_with("-") {
+                count = .None
+            } else {
+                let xs = parse_int_list(value, 0, 4_294_967_295, false)?
+                count = .Some(xs[0].to_u64())
+            }
+        } else if key == "UNTIL" {
+            let (u, _) = parse_when_parts(value, false)?
+            until = .Some(u)
+        } else if key == "BYMONTH" {
+            by_month = parse_int_list(value, 1, 12, true)?
+        } else if key == "BYWEEKNO" {
+            by_week_no = parse_int_list(value, -53, 53, true)?
+        } else if key == "BYYEARDAY" {
+            by_year_day = parse_int_list(value, -366, 366, true)?
+        } else if key == "BYMONTHDAY" {
+            by_month_day = parse_int_list(value, -31, 31, true)?
+        } else if key == "BYHOUR" {
+            by_hour = parse_int_list(value, 0, 23, false)?
+        } else if key == "BYMINUTE" {
+            by_minute = parse_int_list(value, 0, 59, false)?
+        } else if key == "BYSECOND" {
+            by_second = parse_int_list(value, 0, 59, false)?
+        } else if key == "BYSETPOS" {
+            by_set_pos = parse_int_list(value, -366, 366, true)?
+        } else if key == "WKST" {
+            let Some(ws) = parse_weekday(value) else { fail invalid("bad WKST $value") }
+            week_start = ws
+        } else if key == "BYDAY" || key == "BYWEEKDAY" {
+            for day_raw in value.split(",") {
+                let day = day_raw.trim()
+                if day.len() < 2 {
+                    fail invalid("bad BYDAY $day")
+                }
+                let split = day.len() - 2
+                let Some(wd) = parse_weekday(day[split..day.len()]) else {
+                    fail invalid("bad BYDAY $day")
+                }
+                if split == 0 {
+                    by_weekday.push(wd)
+                } else {
+                    let ns = parse_int_list(day[0..split], -53, 53, true)?
+                    by_nth_weekday.push((ns[0], wd))
+                }
+            }
+        } else {
+            fail invalid("unknown rule part $key")
+        }
+    }
+
+    let Some(f) = freq else { fail invalid("FREQ missing") }
+    // Nth weekdays only mean something for MONTHLY/YEARLY.
+    if f > Freq.Monthly {
+        for (_, wd) in by_nth_weekday {
+            by_weekday.push(wd)
+        }
+        by_nth_weekday.clear()
+    }
+    let no_day_rules = by_week_no.is_empty()
+        && by_year_day.is_empty()
+        && by_month_day.is_empty()
+        && by_weekday.is_empty()
+        && by_nth_weekday.is_empty()
+    if no_day_rules {
+        match f {
+            .Yearly => {
+                if by_month.is_empty() {
+                    by_month.push(start.date.month.to_i64())
+                }
+                by_month_day.push(start.date.day.to_i64())
+            }
+            .Monthly => by_month_day.push(start.date.day.to_i64())
+            .Weekly => by_weekday.push(std.time.weekday(start.date))
+            _ => {}
+        }
+    }
+    if by_hour.is_empty() && f < Freq.Hourly {
+        by_hour.push(start.time.hour.to_i64())
+    }
+    if by_minute.is_empty() && f < Freq.Minutely {
+        by_minute.push(start.time.minute.to_i64())
+    }
+    if by_second.is_empty() && f < Freq.Secondly {
+        by_second.push(start.time.second.to_i64())
+    }
+    by_hour = sort_dedup_i64(mut by_hour)
+    by_minute = sort_dedup_i64(mut by_minute)
+    by_second = sort_dedup_i64(mut by_second)
+
+    Rule {
+        freq: f,
+        interval,
+        count,
+        until,
+        by_month,
+        by_week_no,
+        by_year_day,
+        by_month_day,
+        by_weekday,
+        by_nth_weekday,
+        by_hour,
+        by_minute,
+        by_second,
+        by_set_pos,
+        week_start,
+    }
+}
+
+priv fn Rule.periods_between(r: Rule, start: std.time.DateTime, to: std.time.DateTime) -> i64 {
+    if to <= start {
+        return 0
+    }
+    let secs = diff_secs_dt(to, start)
+    let units = match r.freq {
+        .Yearly => (to.date.year - start.date.year).to_i64()
+        .Monthly => (to.date.year - start.date.year).to_i64() * 12 + (to.date.month.to_i64() - start.date.month.to_i64())
+        .Weekly => secs / 604_800
+        .Daily => secs / 86_400
+        .Hourly => secs / 3_600
+        .Minutely => secs / 60
+        .Secondly => secs
+    }
+    units / r.interval
+}
+
+priv fn days_from(first: std.time.Date, n: i64) -> Option<Vec<std.time.Date>> {
+    let out: Vec<std.time.Date> = []
+    let i: i64 = 0
+    while i < n {
+        let d = add_days_checked(first, i)?
+        out.push(d)
+        i += 1
+    }
+    .Some(out)
+}
+
+/// Days of period `k` and its first moment. None past year 9999.
+priv fn Rule.period(r: Rule, start: std.time.DateTime, k: i64) -> Option<(Vec<std.time.Date>, std.time.DateTime)> {
+    let step = k * r.interval
+    match r.freq {
+        .Yearly => {
+            let year = start.date.year.to_i64() + step
+            if year < -9999 || year > 9999 { return .None }
+            let first = make_date(year.to_i32(), 1u8, 1u8)?
+            let ds = days_from(first, days_in_year(first.year).to_i64())?
+            .Some((ds, midnight_of(first)))
+        }
+        .Monthly => {
+            let index = start.date.year.to_i64() * 12 + (start.date.month.to_i64() - 1) + step
+            let year = div_euclid(index, 12)
+            if year < -9999 || year > 9999 { return .None }
+            let mo = (rem_euclid(index, 12) + 1).to_u8()
+            let first = make_date(year.to_i32(), mo, 1u8)?
+            let dim = std.time.days_in_month(first.year, first.month).to_i64()
+            let ds = days_from(first, dim)?
+            .Some((ds, midnight_of(first)))
+        }
+        .Weekly => {
+            let back = rem_euclid(
+                weekday_monday_zero(std.time.weekday(start.date)) - weekday_monday_zero(r.week_start),
+                7,
+            )
+            let week_start_day = add_days_checked(start.date, 0 - back)?
+            let first = add_days_checked(week_start_day, step * 7)?
+            let ds = days_from(first, 7)?
+            .Some((ds, midnight_of(first)))
+        }
+        .Daily => {
+            let day = add_days_checked(start.date, step)?
+            .Some(([day], midnight_of(day)))
+        }
+        .Hourly => {
+            let t = make_time(start.time.hour, 0u8, 0u8)?
+            let trunc = std.time.DateTime { date: start.date, time: t }
+            let at = add_secs_dt(trunc, step * 3_600)?
+            .Some(([at.date], at))
+        }
+        .Minutely => {
+            let t = make_time(start.time.hour, start.time.minute, 0u8)?
+            let trunc = std.time.DateTime { date: start.date, time: t }
+            let at = add_secs_dt(trunc, step * 60)?
+            .Some(([at.date], at))
+        }
+        .Secondly => {
+            let t = make_time(start.time.hour, start.time.minute, start.time.second)?
+            let trunc = std.time.DateTime { date: start.date, time: t }
+            let at = add_secs_dt(trunc, step)?
+            .Some(([at.date], at))
+        }
+    }
+}
+
+priv fn product_times(hours: Vec<i64>, minutes: Vec<i64>, seconds: Vec<i64>) -> Vec<std.time.TimeOfDay> {
+    let out: Vec<std.time.TimeOfDay> = []
+    for h in hours {
+        for m in minutes {
+            for s in seconds {
+                if make_time(h.to_u8(), m.to_u8(), s.to_u8()) is .Some(tod) {
+                    out.push(tod)
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn week_one(year: i32, week_start: std.time.Weekday) -> std.time.Date {
+    let Some(jan4) = make_date(year, 1u8, 4u8) else {
+        assert false
+        return std.time.civil_from_days(0)
+    }
+    let back = rem_euclid(
+        weekday_monday_zero(std.time.weekday(jan4)) - weekday_monday_zero(week_start),
+        7,
+    )
+    std.time.add_days(jan4, 0 - back)
+}
+
+/// Week number of `day` (week 1 holds Jan 4, weeks start on `week_start`) and that year's week count.
+priv fn week_number(day: std.time.Date, week_start: std.time.Weekday) -> (i64, i64) {
+    let year = day.year
+    if day >= week_one(year + 1, week_start) {
+        year += 1
+    } else if day < week_one(year, week_start) {
+        year -= 1
+    }
+    let first = week_one(year, week_start)
+    let next_first = week_one(year + 1, week_start)
+    let num = (std.time.days_from_civil(day) - std.time.days_from_civil(first)) / 7 + 1
+    let total = (std.time.days_from_civil(next_first) - std.time.days_from_civil(first)) / 7
+    (num, total)
+}
+
+priv fn Rule.day_matches(r: Rule, day: std.time.Date) -> bool {
+    let month_day = day.day.to_i64()
+    let month_len = std.time.days_in_month(day.year, day.month).to_i64()
+    let yday = day_of_year(day).to_i64()
+    let ylen = days_in_year(day.year).to_i64()
+
+    if !r.by_month.is_empty() && !r.by_month.contains(day.month.to_i64()) {
+        return false
+    }
+    if !r.by_month_day.is_empty() {
+        let ok = false
+        for m in r.by_month_day {
+            if m == month_day || m == month_day - month_len - 1 {
+                ok = true
+                break
+            }
+        }
+        if !ok { return false }
+    }
+    if !r.by_year_day.is_empty() {
+        let ok = false
+        for y in r.by_year_day {
+            if y == yday || y == yday - ylen - 1 {
+                ok = true
+                break
+            }
+        }
+        if !ok { return false }
+    }
+    if !r.by_week_no.is_empty() && r.freq == Freq.Yearly {
+        let (number, total) = week_number(day, r.week_start)
+        let ok = false
+        for w in r.by_week_no {
+            if w == number || w == number - total - 1 {
+                ok = true
+                break
+            }
+        }
+        if !ok { return false }
+    }
+    if r.by_weekday.is_empty() && r.by_nth_weekday.is_empty() {
+        return true
+    }
+    let wd = std.time.weekday(day)
+    if r.by_weekday.contains(wd) {
+        return true
+    }
+    // nth weekday within the month (MONTHLY, or YEARLY with BYMONTH) or within the year.
+    let in_month = r.freq == Freq.Monthly || !r.by_month.is_empty()
+    let (index, len) = if in_month { (month_day, month_len) } else { (yday, ylen) }
+    let forward = (index - 1) / 7 + 1
+    let backward = 0 - ((len - index) / 7 + 1)
+    for (n, target_wd) in r.by_nth_weekday {
+        if target_wd == wd && (n == forward || n == backward) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn Rule.candidates(r: Rule, days: Vec<std.time.Date>, anchor: std.time.DateTime) -> Vec<std.time.DateTime> {
+    let times: Vec<std.time.TimeOfDay> = match r.freq {
+        .Hourly | .Minutely | .Secondly => {
+            let fixed_hour = anchor.time.hour.to_i64()
+            let has_fixed_min = r.freq >= Freq.Minutely
+            let fixed_min = anchor.time.minute.to_i64()
+            let has_fixed_sec = r.freq == Freq.Secondly
+            let fixed_sec = anchor.time.second.to_i64()
+            if !r.by_hour.is_empty() && !r.by_hour.contains(fixed_hour) {
+                return []
+            }
+            if has_fixed_min && !r.by_minute.is_empty() && !r.by_minute.contains(fixed_min) {
+                return []
+            }
+            if has_fixed_sec && !r.by_second.is_empty() && !r.by_second.contains(fixed_sec) {
+                return []
+            }
+            let minutes: Vec<i64> = if has_fixed_min { [fixed_min] } else { r.by_minute.clone() }
+            let seconds: Vec<i64> = if has_fixed_sec { [fixed_sec] } else { r.by_second.clone() }
+            product_times([fixed_hour], minutes, seconds)
+        }
+        _ => product_times(r.by_hour, r.by_minute, r.by_second)
+    }
+    let out: Vec<std.time.DateTime> = []
+    for d in days {
+        if r.day_matches(d) {
+            for t in times {
+                out.push(std.time.DateTime { date: d, time: t })
+            }
+        }
+    }
+    out
+}
+
+/// Repairs an UNTIL whose type doesn't match DTSTART, so such rules still expand.
+priv fn repair_until(until: When, start: When, all_dates: bool) -> When {
+    if all_dates {
+        return When.Date { date: until.civil().date }
+    }
+    match until {
+        .Zoned { dt, .. } => {
+            if start is .Floating { .. } {
+                When.Floating { dt }
+            } else {
+                until.clone()
+            }
+        }
+        .Date { .. } | .Floating { .. } => {
+            if start is .Zoned { .. } {
+                When.Zoned { dt: until.civil(), tz: time.TimeZone.utc(), tz_name: "UTC" }
+            } else {
+                until.clone()
+            }
+        }
+    }
+}
+
+/// One generated instance; `length` is set for RDATE periods (in seconds).
+pub struct Instance {
+    pub start: When
+    pub length: Option<i64>
+}
+
+pub fn Instance.ids(inst: Instance) -> Vec<std.time.DateTime> {
+    inst.start.ids()
+}
+
+/// A recurrence set anchored at its first instance.
+pub struct Series {
+    start: When
+    rules: Vec<(Rule, Option<When>)>
+    rdates: Vec<RDate>
+    exdate_ids: Set<std.time.DateTime>
+    exdate_days: Set<std.time.Date>
+    /// ICS feeds (RFC 5545): DTSTART is always an instance. The conformance data (tests): only when the rule
+    /// produces it.
+    include_start: bool
+}
+
+/// `end` only helps pick the series zone.
+pub fn Series.new(
+    start: When,
+    end: Option<When>,
+    rrules: Vec<str>,
+    rdates: Vec<RDate>,
+    exdates: Vec<When>,
+    include_start: bool,
+) -> Series fails { gymclaw.error.Error } {
+    let all_dates = start is .Date { .. }
+    let tz: Option<(time.TimeZone, str)> = start.tz()
+    if end is .Some(e) {
+        if !(e is .Date { .. }) { all_dates = false }
+        if tz is .None { tz = e.tz() }
+    }
+    for ex in exdates {
+        if !(ex is .Date { .. }) { all_dates = false }
+        if tz is .None { tz = ex.tz() }
+    }
+    for rd in rdates {
+        let w = match rd {
+            .At { when } => when.clone()
+            .Period { start: s, .. } => s.clone()
+        }
+        if !(w is .Date { .. }) { all_dates = false }
+        if tz is .None { tz = w.tz() }
+    }
+    let first = start.with_tz(tz)
+    let rules: Vec<(Rule, Option<When>)> = []
+    for text in rrules {
+        let rule = Rule.parse(text, first.civil())?
+        let until: Option<When> = match rule.until {
+            .Some(u) => .Some(repair_until(u, first, all_dates))
+            .None => .None
+        }
+        rules.push((rule, until))
+    }
+    let zoned_rdates: Vec<RDate> = []
+    for r in rdates {
+        match r {
+            .At { when } => zoned_rdates.push(RDate.At { when: when.with_tz(tz) })
+            .Period { start: s, length } => zoned_rdates.push(RDate.Period { start: s.with_tz(tz), length })
+        }
+    }
+    let exdate_ids: Set<std.time.DateTime> = Set.new()
+    let exdate_days: Set<std.time.Date> = Set.new()
+    for ex in exdates {
+        for id in ex.ids() {
+            exdate_ids.insert(id)
+        }
+        if ex is .Date { date } {
+            exdate_days.insert(date)
+        }
+    }
+    Series {
+        start: first,
+        rules,
+        rdates: zoned_rdates,
+        exdate_ids,
+        exdate_days,
+        include_start,
+    }
+}
+
+/// Whether `ids` (recurrence ids) hit an EXDATE.
+pub fn Series.excludes(s: Series, ids: Vec<std.time.DateTime>) -> bool {
+    for id in ids {
+        if s.exdate_ids.contains(id) {
+            return true
+        }
+    }
+    false
+}
+
+/// Instances with `lower <= start < upper`, sorted, EXDATEs removed. More than `limit` is an error.
+pub fn Series.between(s: Series, lower: When, upper: When, limit: u64) -> Vec<Instance> fails { gymclaw.error.Error } {
+    let tz = s.start.tz()
+    let Some(horizon) = add_secs_dt(upper.with_tz(tz).civil(), 2 * 86400) else {
+        fail invalid("horizon overflow")
+    }
+    let Some(from) = add_secs_dt(lower.with_tz(tz).civil(), 0 - 2 * 86400) else {
+        fail invalid("lower bound overflow")
+    }
+    let found: Vec<Instance> = []
+    let last_until: Option<When> = .None
+    let start_civil = s.start.civil()
+
+    for i in 0..s.rules.len() {
+        let (rule, until) = s.rules[i]
+        let first_period: i64 = if rule.count is .None {
+            let p = rule.periods_between(start_civil, from) - 1
+            if p < 0 { 0 } else { p }
+        } else {
+            0
+        }
+        let period = first_period
+        let emitted: u64 = 0
+        let done = false
+        while !done {
+            let Some((days, anchor)) = rule.period(start_civil, period) else {
+                break
+            }
+            if anchor > horizon {
+                break
+            }
+            period += 1
+            let set = rule.candidates(days, anchor)
+            if !rule.by_set_pos.is_empty() {
+                let n = set.len().to_i64()
+                let picked: Vec<std.time.DateTime> = []
+                for p in rule.by_set_pos {
+                    let idx = if p > 0 { p - 1 } else { n + p }
+                    if idx >= 0 && idx < n {
+                        picked.push(set[idx.to_u64()])
+                    }
+                }
+                picked.sort()
+                let deduped: Vec<std.time.DateTime> = []
+                for dt in picked {
+                    if deduped.is_empty() || deduped[deduped.len() - 1] != dt {
+                        deduped.push(dt)
+                    }
+                }
+                set = deduped
+            }
+            for dt in set {
+                if dt < start_civil {
+                    continue
+                }
+                if rule.count is .Some(c) {
+                    if emitted >= c {
+                        done = true
+                        break
+                    }
+                }
+                emitted += 1
+                let inst_start = match tz {
+                    .Some((t, name)) => When.Zoned { dt, tz: t.clone(), tz_name: name.clone() }
+                    .None => When.Floating { dt }
+                }
+                if until is .Some(u) {
+                    if compare(inst_start, u)? == Ordering.Greater {
+                        done = true
+                        break
+                    }
+                }
+                if compare(inst_start, lower)? != Ordering.Less && compare(inst_start, upper)? == Ordering.Less {
+                    found.push(Instance { start: inst_start, length: .None })
+                }
+            }
+        }
+        if until is .Some(u) {
+            match last_until {
+                .Some(last) => {
+                    if compare(u, last)? == Ordering.Greater {
+                        last_until = .Some(u.clone())
+                    }
+                }
+                .None => last_until = .Some(u.clone())
+            }
+        }
+    }
+
+    let start_counts = match last_until {
+        .Some(last) => compare(s.start, last)? != Ordering.Greater
+        .None => true
+    }
+    if s.include_start && start_counts {
+        if compare(s.start, lower)? != Ordering.Less && compare(s.start, upper)? == Ordering.Less {
+            found.push(Instance { start: s.start.clone(), length: .None })
+        }
+    }
+    for rdate in s.rdates {
+        let inst = match rdate {
+            .At { when } => Instance { start: when.clone(), length: .None }
+            .Period { start: st, length } => Instance { start: st.clone(), length: .Some(length) }
+        }
+        if compare(inst.start, lower)? != Ordering.Less && compare(inst.start, upper)? == Ordering.Less {
+            found.push(move inst)
+        }
+    }
+
+    found.sort_by { a, b =>
+        compare(a.start, b.start) catch { _ => Ordering.Equal }
+    }
+
+    let seen: Set<std.time.DateTime> = Set.new()
+    let result: Vec<Instance> = []
+    for instance in move found {
+        let ids = instance.ids()
+        if !seen.insert(ids[0]) || s.excludes(ids) || s.exdate_days.contains(instance.start.civil().date) {
+            continue
+        }
+        if result.len() == limit {
+            fail gymclaw.error.domain(
+                "CALENDAR_RECURRENCE_TOO_LARGE",
+                "Too many recurring blockers; simplify calendar recurrence",
+            )
+        }
+        result.push(move instance)
+    }
+    result
+}
+
+/// Instance end: start + series length on the wall clock.
+pub fn Series.end_of(instance: Instance, length: i64) -> When fails { gymclaw.error.Error } {
+    let dur = match instance.length {
+        .Some(l) => l
+        .None => length
+    }
+    instance.start.add(dur)?
+}
+
+// ============================================================================
+// Tests
+// ============================================================================
+
+priv fn test_occurrences(
+    lines: Vec<str>,
+    dtstart: When,
+    lower: When,
+    upper: When,
+    limit: u64,
+) -> Vec<When> needs { std.sys.Fs } fails { gymclaw.error.Error } {
+    let rrules: Vec<str> = []
+    let rdates: Vec<RDate> = []
+    let exdates: Vec<When> = []
+    for raw in lines {
+        let trimmed = raw.trim()
+        let Some(parsed) = ContentLine.parse(trimmed) else {
+            fail invalid("bad line \"$trimmed\"")
+        }
+        if parsed.name == "RRULE" {
+            rrules.push(parsed.value.clone())
+        } else if parsed.name == "EXDATE" {
+            for t in parsed.times()? {
+                exdates.push(t.clone())
+            }
+        } else if parsed.name == "RDATE" {
+            for r in rdate_values(parsed)? {
+                rdates.push(r.clone())
+            }
+        } else {
+            fail invalid("unsupported property ${parsed.name}")
+        }
+    }
+    let series = Series.new(dtstart, .None, rrules, rdates, exdates, false)?
+    let insts = series.between(lower, upper, limit)?
+    let out: Vec<When> = []
+    for i in move insts {
+        out.push(move i.start)
+    }
+    out
+}
+
+priv fn parse_iso_civil(s: str) -> std.time.DateTime {
+    let y = parse_ascii_digits(s[0..4]) ?? 0
+    let mo = parse_ascii_digits(s[5..7]) ?? 1
+    let d = parse_ascii_digits(s[8..10]) ?? 1
+    let h = parse_ascii_digits(s[11..13]) ?? 0
+    let mi = parse_ascii_digits(s[14..16]) ?? 0
+    let sec = parse_ascii_digits(s[17..19]) ?? 0
+    let Some(date) = make_date(y.to_i32(), mo.to_u8(), d.to_u8()) else {
+        assert false
+        return std.time.utc(std.time.Timestamp { ns: 0 })
+    }
+    let Some(tod) = make_time(h.to_u8(), mi.to_u8(), sec.to_u8()) else {
+        assert false
+        return std.time.utc(std.time.Timestamp { ns: 0 })
+    }
+    std.time.DateTime { date, time: tod }
+}
+
+priv fn pad2(n: i64) -> str {
+    if n < 10 { "0$n" } else { "$n" }
+}
+
+priv fn pad4(n: i64) -> str {
+    if n < 10 { "000$n" }
+    else if n < 100 { "00$n" }
+    else if n < 1000 { "0$n" }
+    else { "$n" }
+}
+
+priv fn format_civil_iso(dt: std.time.DateTime) -> str {
+    let y = pad4(dt.date.year.to_i64())
+    let mo = pad2(dt.date.month.to_i64())
+    let d = pad2(dt.date.day.to_i64())
+    let h = pad2(dt.time.hour.to_i64())
+    let mi = pad2(dt.time.minute.to_i64())
+    let s = pad2(dt.time.second.to_i64())
+    "$y-$mo-${d}T$h:$mi:$s"
+}
+
+test "recurrence expands to expected occurrences" {
+    provide { std.sys.Host } {
+        let raw = std.sys.Fs.read_text("src/providers/testdata/ics/recurrence.json")?
+        let root = std.json.Value.parse(raw)?
+        let berlin = gymclaw.time.zone("Europe/Berlin")?
+        match root {
+            .List { items } => {
+                assert items.len() > 0
+                for idx in 0..items.len() {
+                    let case = items[idx]
+                    let zoned = gymclaw.json_util.get_bool(case, "zoned") ?? false
+                    let dtstart_s = gymclaw.json_util.get_str(case, "dtstart") ?? ""
+                    let lower_s = gymclaw.json_util.get_str(case, "lower") ?? ""
+                    let upper_s = gymclaw.json_util.get_str(case, "upper") ?? ""
+                    let dtstart = if zoned {
+                        When.Zoned { dt: parse_iso_civil(dtstart_s), tz: berlin.clone(), tz_name: "Europe/Berlin" }
+                    } else {
+                        When.Floating { dt: parse_iso_civil(dtstart_s) }
+                    }
+                    let lower = if zoned {
+                        When.Zoned { dt: parse_iso_civil(lower_s), tz: berlin.clone(), tz_name: "Europe/Berlin" }
+                    } else {
+                        When.Floating { dt: parse_iso_civil(lower_s) }
+                    }
+                    let upper = if zoned {
+                        When.Zoned { dt: parse_iso_civil(upper_s), tz: berlin.clone(), tz_name: "Europe/Berlin" }
+                    } else {
+                        When.Floating { dt: parse_iso_civil(upper_s) }
+                    }
+                    let lines: Vec<str> = []
+                    if case.get_view("lines") is .Some(lv) {
+                        if lv is .List { items: litems } {
+                            for j in 0..litems.len() {
+                                if litems[j].as_str() is .Some(s) {
+                                    lines.push(s.clone())
+                                }
+                            }
+                        }
+                    }
+                    let actual: std.json.Value = try {
+                        let found = test_occurrences(lines, dtstart, lower, upper, 5000)?
+                        let strs: Vec<std.json.Value> = []
+                        for w in found {
+                            let formatted = match w {
+                                .Zoned { dt, tz, .. } => {
+                                    let ts = instant(dt, tz)?
+                                    gymclaw.time.iso_in(ts, tz)
+                                }
+                                other => format_civil_iso(other.civil())
+                            }
+                            strs.push(gymclaw.json_util.str_val(formatted))
+                        }
+                        gymclaw.json_util.list_val(move strs)
+                    } catch {
+                        e => gymclaw.json_util.obj_val([("error", gymclaw.json_util.str_val(e.code()))])
+                    }
+                    let Some(expected) = case.get_view("expected") else {
+                        assert false
+                        return
+                    }
+                    if actual.encode() != expected.encode() {
+                        dbg("CASE $idx FAILED")
+                        dbg("lines: ${std.text.join(lines, " | ")}")
+                        dbg("expected: ${expected.encode()}")
+                        dbg("actual:   ${actual.encode()}")
+                        assert false
+                    }
+                }
+            }
+            _ => assert false
+        }
+    }
+}

@@ -1,0 +1,500 @@
+/// What stood out in a finished workout: records, lifts that went up, volume and pace against the
+/// last session of the same workout. The wrap-up card and the Sunday recap both read it, so they never
+/// disagree. "Earlier" always means logged before the workout started, so a recap computed days later
+/// sees the same records the card showed. On an assisted machine less help is the better set, and its
+/// counterweight never counts as volume.
+namespace gymclaw.domain.highlights
+
+@derive(Copy, Eq, Hash, Show)
+pub enum Measure { Reps, Time, Distance }
+
+pub fn Measure.parse(s: str) -> Measure {
+    match s {
+        "time" => Measure.Time
+        "distance" => Measure.Distance
+        _ => Measure.Reps
+    }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum Load { External, Added, Assisted }
+
+pub fn Load.parse(s: str) -> Load {
+    match s {
+        "added" => Load.Added
+        "assisted" => Load.Assisted
+        _ => Load.External
+    }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct SetKind {
+    pub load: Load
+    pub per_side: bool
+    pub unit: gymclaw.db.models.WeightUnit
+}
+
+pub fn SetKind.default() -> SetKind {
+    SetKind { load: Load.External, per_side: false, unit: gymclaw.db.models.WeightUnit.Kg }
+}
+
+pub fn SetKind.in_unit(k: SetKind, unit: gymclaw.db.models.WeightUnit) -> SetKind {
+    SetKind { load: k.load, per_side: k.per_side, unit }
+}
+
+/// The weight with "better" pointing up: an assisted set with less help ranks higher.
+pub fn SetKind.signed(k: SetKind, weight: f64) -> f64 {
+    if k.load == Load.Assisted { 0.0 - weight } else { weight }
+}
+
+/// How a lift's top set beat earlier sessions; each carries the number it beat.
+@derive(Eq, Show)
+pub enum Change {
+    /// Heaviest working set ever.
+    WeightRecord(f64)
+    /// Most reps ever at this weight.
+    RepRecord(i64)
+    /// Heavier than the last session.
+    Heavier(f64)
+    /// More reps at the last session's weight.
+    MoreReps(i64)
+}
+
+@derive(Eq, Show)
+pub struct Lift {
+    pub name: str
+    pub weight: f64
+    pub reps: i64
+    pub change: Change
+    /// How the set reads ("+10 kg", "20 kg assist", "/side").
+    pub kind: SetKind
+}
+
+pub fn Lift.record(l: Lift) -> bool {
+    match l.change {
+        .WeightRecord(_) | .RepRecord(_) => true
+        _ => false
+    }
+}
+
+@derive(Show)
+pub struct Highlights {
+    pub name: str
+    pub started_at: gymclaw.time.Ts
+    pub minutes: i64
+    /// Working sets of reps; time and distance are in `timed` and `distances`.
+    pub sets: u64
+    /// Time per timed exercise (bike, plank) in seconds, in workout order.
+    pub timed: Vec<(str, i64)>
+    /// Distance per distance exercise (rower, carry) in meters, in workout order.
+    pub distances: Vec<(str, f64)>
+    /// Kilograms moved in working sets (weight * reps), without assisted machines' counterweight.
+    pub volume: f64
+    /// Minutes and volume of the previous session of the same workout.
+    pub last: Option<(i64, f64)>
+    /// Lifts that beat earlier sessions, in workout order.
+    pub lifts: Vec<Lift>
+}
+
+priv fn weekday_monday_offset(wd: std.time.Weekday) -> i64 {
+    match wd {
+        .Mon => 0
+        .Tue => 1
+        .Wed => 2
+        .Thu => 3
+        .Fri => 4
+        .Sat => 5
+        .Sun => 6
+    }
+}
+
+/// Monday of the local week containing `stamp`.
+pub fn week_of(stamp: gymclaw.time.Ts, tz: time.TimeZone) -> std.time.Date {
+    let day = gymclaw.time.local_datetime(stamp, tz).date
+    let off = weekday_monday_offset(std.time.weekday(day))
+    std.time.add_days(day, 0 - off)
+}
+
+priv fn div_euclid(a: i64, b: i64) -> i64 {
+    let q = a / b
+    let r = a % b
+    if r < 0 { q - 1 } else { q }
+}
+
+priv fn profile_weight_unit(conn: gymclaw.db.sqlite.Connection) -> gymclaw.db.models.WeightUnit needs { gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+    match conn.query_opt("SELECT weight_unit FROM user_profile WHERE id = 1", [])? {
+        .Some(row) => {
+            let s = row.get_str(0)?
+            gymclaw.db.models.WeightUnit.parse(s)?
+        }
+        .None => gymclaw.db.models.WeightUnit.Kg
+    }
+}
+
+/// Kilograms moved in a workout's working sets. Time and distance sets have no reps, so they add
+/// nothing; an assisted machine's weight is help, not load.
+priv fn volume(conn: gymclaw.db.sqlite.Connection, workout_id: str) -> f64 needs { gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+    match conn.query_opt(
+        "SELECT coalesce(sum(s.weight * s.reps), 0) FROM set_log s JOIN workout_exercise e ON e.id = s.workout_exercise_id WHERE e.workout_session_id = ?1 AND s.set_type = 'WORKING' AND coalesce(json_extract(e.config_json, '$.load'), '') != 'assisted'",
+        [gymclaw.db.sqlite.val_text(workout_id)],
+    )? {
+        .Some(row) => row.get_f64(0)?
+        .None => 0.0
+    }
+}
+
+/// Heaviest set, more reps breaking ties.
+priv fn top(sets: [gymclaw.db.models.SetLog]) -> Option<gymclaw.db.models.SetLog> {
+    if sets.is_empty() { return .None }
+    let best = sets[0].clone()
+    for i in 1..sets.len() {
+        let cur = sets[i]
+        if cur.weight > best.weight || (cur.weight == best.weight && cur.reps > best.reps) {
+            best = cur.clone()
+        }
+    }
+    .Some(best)
+}
+
+/// What `best` beat among `earlier` sets of the same exercise (oldest first). Nothing the first time.
+pub fn change(best: gymclaw.db.models.SetLog, earlier: [gymclaw.db.models.SetLog]) -> Option<Change> {
+    if earlier.is_empty() { return .None }
+    let heaviest = earlier[0].weight
+    for i in 1..earlier.len() {
+        if earlier[i].weight > heaviest {
+            heaviest = earlier[i].weight
+        }
+    }
+    if best.weight > heaviest {
+        return .Some(Change.WeightRecord(heaviest))
+    }
+    // Same weight only: an old heavy single must not make every lighter set a record.
+    let has_same = false
+    let most_reps: i64 = 0
+    for i in 0..earlier.len() {
+        if earlier[i].weight == best.weight {
+            if !has_same || earlier[i].reps > most_reps {
+                most_reps = earlier[i].reps
+                has_same = true
+            }
+        }
+    }
+    if has_same && best.reps > most_reps {
+        return .Some(Change.RepRecord(most_reps))
+    }
+    let last_ex_id = earlier[earlier.len() - 1].workout_exercise_id.clone()
+    let last_session_sets: Vec<gymclaw.db.models.SetLog> = []
+    for i in 0..earlier.len() {
+        if earlier[i].workout_exercise_id == last_ex_id {
+            last_session_sets.push(earlier[i].clone())
+        }
+    }
+    let .Some(last) = top(last_session_sets.view_of()) else { return .None }
+    if best.weight > last.weight {
+        .Some(Change.Heavier(last.weight))
+    } else if best.weight == last.weight && best.reps > last.reps {
+        .Some(Change.MoreReps(last.reps))
+    } else {
+        .None
+    }
+}
+
+priv fn read_set_logs(rows: [gymclaw.db.sqlite.Row]) -> Vec<gymclaw.db.models.SetLog> fails { gymclaw.error.Error } {
+    let out: Vec<gymclaw.db.models.SetLog> = []
+    for i in 0..rows.len() {
+        let r = rows[i]
+        out.push(gymclaw.db.models.SetLog {
+            id: r.get_str(0)?,
+            workout_exercise_id: r.get_str(1)?,
+            set_number: r.get_i64(2)?,
+            set_type: gymclaw.db.models.SetType.parse(r.get_str(3)?)?,
+            weight: r.get_f64(4)?,
+            reps: r.get_i64(5)?,
+            logged_at: r.get_ts(6)?,
+            rest_due_at: r.get_opt_ts(7)?,
+            seconds: r.get_opt_i64(8)?,
+            meters: r.get_opt_f64(9)?,
+        })
+    }
+    out
+}
+
+priv fn filter_reps_sets(sets: [gymclaw.db.models.SetLog]) -> Vec<gymclaw.db.models.SetLog> {
+    let out: Vec<gymclaw.db.models.SetLog> = []
+    for i in 0..sets.len() {
+        if sets[i].seconds is .None && sets[i].meters is .None {
+            out.push(sets[i].clone())
+        }
+    }
+    out
+}
+
+priv fn sign_sets(sets: [gymclaw.db.models.SetLog], kind: SetKind) -> Vec<gymclaw.db.models.SetLog> {
+    let out: Vec<gymclaw.db.models.SetLog> = []
+    for i in 0..sets.len() {
+        let s = sets[i]
+        out.push(gymclaw.db.models.SetLog {
+            id: s.id.clone(),
+            workout_exercise_id: s.workout_exercise_id.clone(),
+            set_number: s.set_number,
+            set_type: s.set_type,
+            weight: kind.signed(s.weight),
+            reps: s.reps,
+            logged_at: s.logged_at,
+            rest_due_at: s.rest_due_at,
+            seconds: s.seconds,
+            meters: s.meters,
+        })
+    }
+    out
+}
+
+priv fn read_workout_session(r: gymclaw.db.sqlite.Row) -> gymclaw.db.models.WorkoutSession fails { gymclaw.error.Error } {
+    gymclaw.db.models.WorkoutSession {
+        id: r.get_str(0)?,
+        planned_session_id: r.get_opt_str(1)?,
+        template_id: r.get_opt_str(2)?,
+        template_snapshot: r.get_json(3)?,
+        last_action_at: r.get_opt_ts(4)?,
+        started_at: r.get_opt_ts(5)?,
+        started_by_button: r.get_bool(6)?,
+        completed_at: r.get_opt_ts(7)?,
+        status: gymclaw.db.models.WorkoutStatus.parse(r.get_str(8)?)?,
+        initial_eta: r.get_opt_ts(9)?,
+        final_eta: r.get_opt_ts(10)?,
+        actual_duration_seconds: r.get_opt_i64(11)?,
+        crowd_feedback: r.get_opt_str(12)?,
+        waited_for_equipment_count: r.get_i64(13)?,
+    }
+}
+
+pub fn workout(conn: gymclaw.db.sqlite.Connection, workout_id: str) -> Highlights needs { gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+    let .Some(s_row) = conn.query_opt(
+        "SELECT id, planned_session_id, template_id, template_snapshot, last_action_at, started_at, started_by_button, completed_at, status, initial_eta, final_eta, actual_duration_seconds, crowd_feedback, waited_for_equipment_count FROM workout_session WHERE id = ?1",
+        [gymclaw.db.sqlite.val_text(workout_id)],
+    )? else {
+        fail gymclaw.error.domain("WORKOUT_NOT_FOUND", "Unknown workout")
+    }
+    let session = read_workout_session(s_row)?
+    let .Some(start) = session.started_at else {
+        fail gymclaw.error.domain("WORKOUT_NOT_STARTED", "Workout has no start time")
+    }
+    let name = gymclaw.json_util.get_str(session.template_snapshot, "name") ?? "Workout"
+    let unit = profile_weight_unit(conn)?
+
+    let lifts: Vec<Lift> = []
+    let timed: Vec<(str, i64)> = []
+    let distances: Vec<(str, f64)> = []
+    let sets_count: u64 = 0
+
+    let ex_rows = conn.query(
+        "SELECT id, exercise_id, config_json FROM workout_exercise WHERE workout_session_id = ?1 ORDER BY position",
+        [gymclaw.db.sqlite.val_text(workout_id)],
+    )?
+    for i in 0..ex_rows.len() {
+        let ex_row_id = ex_rows[i].get_str(0)?
+        let exercise_id = ex_rows[i].get_str(1)?
+        let cfg = ex_rows[i].get_json(2)?
+        let ex_name = gymclaw.json_util.get_str(cfg, "name") ?? exercise_id.clone()
+        let ex_measure = Measure.parse(gymclaw.json_util.get_str(cfg, "measure") ?? "reps")
+        let ex_load = Load.parse(gymclaw.json_util.get_str(cfg, "load") ?? "external")
+        let ex_per_side = gymclaw.json_util.get_bool(cfg, "per_side") ?? false
+
+        let raw_logged = conn.query(
+            "SELECT id, workout_exercise_id, set_number, set_type, weight, reps, logged_at, rest_due_at, seconds, meters FROM set_log WHERE set_type = 'WORKING' AND workout_exercise_id = ?1",
+            [gymclaw.db.sqlite.val_text(ex_row_id)],
+        )?
+        let logged = read_set_logs(raw_logged.view_of())?
+
+        let seconds: i64 = 0
+        let meters: f64 = 0.0
+        for j in 0..logged.len() {
+            if logged[j].seconds is .Some(s) {
+                seconds += s
+            }
+            if logged[j].meters is .Some(m) {
+                meters += m
+            }
+        }
+        if seconds > 0 {
+            timed.push((ex_name.clone(), seconds))
+        }
+        if meters > 0.0 {
+            distances.push((ex_name.clone(), meters))
+        }
+
+        let reps_only = filter_reps_sets(logged.view_of())
+        sets_count += reps_only.len()
+        if ex_measure != Measure.Reps {
+            continue
+        }
+
+        let set_kind = SetKind { load: ex_load, per_side: ex_per_side, unit }
+        let signed_logged = sign_sets(reps_only.view_of(), set_kind)
+        let .Some(best) = top(signed_logged.view_of()) else { continue }
+
+        let raw_earlier = conn.query(
+            "SELECT id, workout_exercise_id, set_number, set_type, weight, reps, logged_at, rest_due_at, seconds, meters FROM set_log WHERE set_type = 'WORKING' AND logged_at < ?1 AND workout_exercise_id IN (SELECT id FROM workout_exercise WHERE exercise_id = ?2 AND workout_session_id != ?3) ORDER BY logged_at",
+            [
+                gymclaw.db.sqlite.val_ts(start),
+                gymclaw.db.sqlite.val_text(exercise_id),
+                gymclaw.db.sqlite.val_text(workout_id),
+            ],
+        )?
+        let earlier = sign_sets(filter_reps_sets(read_set_logs(raw_earlier.view_of())?.view_of()).view_of(), set_kind)
+        if change(best, earlier.view_of()) is .Some(ch) {
+            let un_ch = match ch {
+                .WeightRecord(was) => Change.WeightRecord(set_kind.signed(was))
+                .Heavier(was) => Change.Heavier(set_kind.signed(was))
+                other => other
+            }
+            lifts.push(Lift {
+                name: ex_name,
+                weight: set_kind.signed(best.weight),
+                reps: best.reps,
+                change: un_ch,
+                kind: set_kind,
+            })
+        }
+    }
+
+    let prev_opt = conn.query_opt(
+        "SELECT id, actual_duration_seconds FROM workout_session WHERE status = 'PLAN_UPDATED' AND id != ?1 AND completed_at < ?2 AND json_extract(template_snapshot, '$.name') = ?3 ORDER BY completed_at DESC LIMIT 1",
+        [
+            gymclaw.db.sqlite.val_text(workout_id),
+            gymclaw.db.sqlite.val_ts(start),
+            gymclaw.db.sqlite.val_text(name),
+        ],
+    )?
+    let last: Option<(i64, f64)> = match prev_opt {
+        .Some(p) => {
+            let pid = p.get_str(0)?
+            let dur = p.get_opt_i64(1)? ?? 0
+            .Some((div_euclid(dur, 60), volume(conn, pid)?))
+        }
+        .None => .None
+    }
+
+    Highlights {
+        name,
+        started_at: start,
+        minutes: div_euclid(session.actual_duration_seconds ?? 0, 60),
+        sets: sets_count,
+        timed,
+        distances,
+        volume: volume(conn, workout_id)?,
+        last,
+        lifts,
+    }
+}
+
+/// Finished workouts that started in `week` (Monday, owner-local), oldest first.
+pub fn finished_in(
+    conn: gymclaw.db.sqlite.Connection,
+    week: std.time.Date,
+    tz: time.TimeZone,
+) -> Vec<gymclaw.db.models.WorkoutSession> needs { gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+    let rows = conn.query(
+        "SELECT id, planned_session_id, template_id, template_snapshot, last_action_at, started_at, started_by_button, completed_at, status, initial_eta, final_eta, actual_duration_seconds, crowd_feedback, waited_for_equipment_count FROM workout_session WHERE status = 'PLAN_UPDATED' AND started_at IS NOT NULL ORDER BY started_at",
+        [],
+    )?
+    let out: Vec<gymclaw.db.models.WorkoutSession> = []
+    for i in 0..rows.len() {
+        let w = read_workout_session(rows[i])?
+        if w.started_at is .Some(s) {
+            if week_of(s, tz) == week {
+                out.push(move w)
+            }
+        }
+    }
+    out
+}
+
+/// Kilograms moved in `workouts`' working sets.
+pub fn total_volume(
+    conn: gymclaw.db.sqlite.Connection,
+    workouts: [gymclaw.db.models.WorkoutSession],
+) -> f64 needs { gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+    let total: f64 = 0.0
+    for i in 0..workouts.len() {
+        total += volume(conn, workouts[i].id)?
+    }
+    total
+}
+
+priv fn mk_set(session: str, weight: f64, reps: i64) -> gymclaw.db.models.SetLog {
+    gymclaw.db.models.SetLog {
+        id: "",
+        workout_exercise_id: session.clone(),
+        set_number: 1,
+        set_type: gymclaw.db.models.SetType.Working,
+        weight,
+        reps,
+        logged_at: gymclaw.time.Ts.from_secs(0),
+        rest_due_at: .None,
+        seconds: .None,
+        meters: .None,
+    }
+}
+
+test "records beat everything before and progress beats last time" {
+    let earlier: Vec<gymclaw.db.models.SetLog> = [
+        mk_set("a", 90.0, 3),
+        mk_set("a", 85.0, 6),
+        mk_set("b", 80.0, 8),
+    ]
+    assert change(mk_set("x", 92.5, 1), earlier.view_of()) == .Some(Change.WeightRecord(90.0))
+    // 7 reps at 85 beats the 6 done at 85.
+    assert change(mk_set("x", 85.0, 7), earlier.view_of()) == .Some(Change.RepRecord(6))
+    assert change(mk_set("x", 80.0, 9), earlier.view_of()) == .Some(Change.RepRecord(8))
+    // Never done at 82.5: heavier than last time, not a rep record against the 90 kg triple.
+    assert change(mk_set("x", 82.5, 6), earlier.view_of()) == .Some(Change.Heavier(80.0))
+    // More reps than last time, still short of an older best at that weight: progress, not a record.
+    let e2: Vec<gymclaw.db.models.SetLog> = [mk_set("a", 80.0, 10), mk_set("b", 80.0, 8)]
+    assert change(mk_set("x", 80.0, 9), e2.view_of()) == .Some(Change.MoreReps(8))
+    assert change(mk_set("x", 80.0, 8), earlier.view_of()) is .None
+    // First time: nothing to beat. Bodyweight: reps are the record.
+    let empty: Vec<gymclaw.db.models.SetLog> = []
+    assert change(mk_set("x", 80.0, 8), empty.view_of()) is .None
+    let bw: Vec<gymclaw.db.models.SetLog> = [mk_set("b", 0.0, 12)]
+    assert change(mk_set("x", 0.0, 15), bw.view_of()) == .Some(Change.RepRecord(12))
+}
+
+test "workout highlights computes volume, assisted counterweight, and records" {
+    provide { std.sys.Host, gymclaw.db.sqlite.Sqlite3, std.Unsafe } {
+        let conn = gymclaw.db.test_db()?
+        defer conn.close()
+        conn.execute_batch(
+            """
+            INSERT INTO workout_session (id, template_snapshot, started_at, completed_at, status, actual_duration_seconds, waited_for_equipment_count)
+            VALUES ('w1', '{"name":"Upper"}', '2026-10-01 10:00:00.000000', '2026-10-01 10:45:00.000000', 'PLAN_UPDATED', 2700, 0);
+            INSERT INTO workout_exercise (id, workout_session_id, exercise_id, position, status, planned_working_sets, rep_min, rep_max, target_weight, rest_seconds, config_json)
+            VALUES ('e1', 'w1', 'bench', 0, 'COMPLETED', 2, 8, 10, 80, 90, '{"name":"Bench"}');
+            INSERT INTO set_log (id, workout_exercise_id, set_number, set_type, weight, reps, logged_at)
+            VALUES ('s1', 'e1', 1, 'WORKING', 80.0, 8, '2026-10-01 10:05:00.000000');
+
+            INSERT INTO workout_session (id, template_snapshot, started_at, completed_at, status, actual_duration_seconds, waited_for_equipment_count)
+            VALUES ('w2', '{"name":"Upper"}', '2026-10-05 10:00:00.000000', '2026-10-05 10:40:00.000000', 'PLAN_UPDATED', 2400, 0);
+            INSERT INTO workout_exercise (id, workout_session_id, exercise_id, position, status, planned_working_sets, rep_min, rep_max, target_weight, rest_seconds, config_json)
+            VALUES ('e2', 'w2', 'bench', 0, 'COMPLETED', 2, 8, 10, 80, 90, '{"name":"Bench"}');
+            INSERT INTO workout_exercise (id, workout_session_id, exercise_id, position, status, planned_working_sets, rep_min, rep_max, target_weight, rest_seconds, config_json)
+            VALUES ('e3', 'w2', 'assisted-dip', 1, 'COMPLETED', 1, 8, 10, 20, 90, '{"name":"Assisted Dip","load":"assisted"}');
+            INSERT INTO set_log (id, workout_exercise_id, set_number, set_type, weight, reps, logged_at)
+            VALUES ('s2', 'e2', 1, 'WORKING', 82.5, 8, '2026-10-05 10:05:00.000000');
+            INSERT INTO set_log (id, workout_exercise_id, set_number, set_type, weight, reps, logged_at)
+            VALUES ('s3', 'e3', 1, 'WORKING', 20.0, 10, '2026-10-05 10:15:00.000000');
+            """,
+        )?
+        let h = workout(conn, "w2")?
+        assert h.name == "Upper"
+        assert h.minutes == 40
+        assert h.sets == 2
+        // Assisted counterweight does not count toward volume: only 82.5 * 8 = 660.
+        assert h.volume == 660.0
+        assert h.last == .Some((45, 640.0))
+        assert h.lifts.len() == 1
+        assert h.lifts[0].name == "Bench"
+        assert h.lifts[0].change == Change.WeightRecord(80.0)
+        assert h.lifts[0].record()
+    }
+}
