@@ -110,7 +110,7 @@ docker compose exec gymclaw gymclaw call delivery_resolve '{"delivery_id": "ID",
 
 ## Running it without Docker
 
-Blood `v0.0.25`, `clang`, `lld`, SQLite >= 3.44 (`libsqlite3-dev`), and `libheif` (`libheif-dev` +
+Blood `v0.0.26`, `clang`, `lld`, SQLite >= 3.44 (`libsqlite3-dev`), and `libheif` (`libheif-dev` +
 `libheif-plugin-libde265` on Debian; `brew install libheif` on macOS).
 
 ```bash

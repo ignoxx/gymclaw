@@ -7,13 +7,13 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates curl git clang lld libsqlite3-dev libheif-dev \
     && rm -rf /var/lib/apt/lists/*
 
-# Install pinned Blood v0.0.25 toolchain with SHA-256 verification.
-ARG BLOOD_VERSION=0.0.25
+# Install pinned Blood v0.0.26 toolchain with SHA-256 verification.
+ARG BLOOD_VERSION=0.0.26
 RUN set -eu; \
     arch="$(dpkg --print-architecture)"; \
     case "$arch" in \
-      amd64) target="linux-x86_64"; sha="0c5e90877eda2a174500dbe02f37b35b0c5e771a7e60919b3eb42cb517fd7e84" ;; \
-      arm64) target="linux-arm64";  sha="68a0dd09f4386ee8a39c4120857e015fc94afa1830ca98341bb7a0fb294b2249" ;; \
+      amd64) target="linux-x86_64"; sha="48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6" ;; \
+      arm64) target="linux-arm64";  sha="5dfb7513c951b806aa32caf6c2bfedefd07e509571634624f5f27062ad219870" ;; \
       *) echo "Unsupported architecture: $arch" >&2; exit 1 ;; \
     esac; \
     tarball="blood-${BLOOD_VERSION}-${target}.tar.gz"; \

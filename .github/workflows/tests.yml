@@ -33,11 +33,11 @@ jobs:
       - uses: actions/checkout@v7
       - name: Install system deps (clang, lld, libsqlite3-dev, libheif)
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends clang lld libsqlite3-dev libheif-dev libheif-plugin-libde265
-      - name: Install pinned Blood v0.0.25 toolchain
+      - name: Install pinned Blood v0.0.26 toolchain
         run: |
           set -eu
-          BLOOD_VERSION=0.0.25
-          SHA=0c5e90877eda2a174500dbe02f37b35b0c5e771a7e60919b3eb42cb517fd7e84
+          BLOOD_VERSION=0.0.26
+          SHA=48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6
           TARBALL="blood-${BLOOD_VERSION}-linux-x86_64.tar.gz"
           curl -fsSL "https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/${TARBALL}" -o "/tmp/${TARBALL}"
           echo "${SHA}  /tmp/${TARBALL}" | sha256sum -c -

@@ -330,7 +330,9 @@ priv fn read_http_response(
         let rem = cl
         while rem > 0 {
             let got = try { sock.read(mut out, rem, deadline)? } catch { _ => fail gymclaw.error.http_err("body read failed") }
-            if got == 0 { break }
+            if got == 0 {
+                fail gymclaw.error.http_err("unexpected EOF reading proxied response body")
+            }
             rem -= got
         }
         body = std.bytes.Bytes.into_vec(move out)
@@ -368,6 +370,27 @@ priv fn parse_hex_u64(s: str) -> u64 fails { gymclaw.error.Error } {
     acc
 }
 
+priv fn format_host_port(host: str, port: u16) -> str {
+    if host.contains(":") && !host.starts_with("[") {
+        "[$host]:$port"
+    } else {
+        "$host:$port"
+    }
+}
+
+priv fn format_host_header(host: str, port: u16, is_https: bool) -> str {
+    let bracketed = if host.contains(":") && !host.starts_with("[") {
+        "[$host]"
+    } else {
+        host.clone()
+    }
+    if (is_https && port == 443u16) || (!is_https && port == 80u16) {
+        bracketed
+    } else {
+        "$bracketed:$port"
+    }
+}
+
 /// Send an `http.ClientRequest` through a forward HTTP proxy (`CONNECT` tunnel + TLS for `https://`).
 pub fn execute_via_proxy(
     req: http.ClientRequest,
@@ -386,7 +409,7 @@ pub fn execute_via_proxy(
         // 1. Establish HTTP CONNECT tunnel directly over `fd` (reading 1 byte at a time until \r\n\r\n
         //    so zero post-CONNECT TLS ServerHello bytes are consumed out of the kernel buffer).
         let connect_wire = std.bytes.Bytes.new()
-        let authority = "${u.host}:${u.port}"
+        let authority = format_host_port(u.host, u.port)
         connect_wire.push_str("CONNECT $authority HTTP/1.1\r\nHost: $authority\r\nProxy-Connection: Keep-Alive\r\n")
         if proxy.auth_basic is .Some(b64) {
             connect_wire.push_str("Proxy-Authorization: Basic $b64\r\n")
@@ -403,13 +426,51 @@ pub fn execute_via_proxy(
             try { std.sys.Net.close(move fd)? } catch { _ => {} }
             fail gymclaw.error.http_err("proxy CONNECT write failed")
         }
+        let poller = try {
+            std.sys.Poll.open()?
+        } catch {
+            _ => {
+                try { std.sys.Net.close(move fd)? } catch { _ => {} }
+                fail gymclaw.error.http_err("proxy CONNECT poll open failed")
+            }
+        }
+        let registered = try {
+            std.sys.Poll.register_fd(mut poller, std.os.Fd.borrow(fd), std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable))?
+            true
+        } catch {
+            _ => false
+        }
+        if !registered {
+            try { std.sys.Poll.close(mut poller)? } catch { _ => {} }
+            try { std.sys.Net.close(move fd)? } catch { _ => {} }
+            fail gymclaw.error.http_err("proxy CONNECT poll register failed")
+        }
+        let poll_events: Vec<std.sys.PollEvent> = []
         let resp_buf = std.bytes.Bytes.new()
         let found_end = false
+        let timed_out = false
         while resp_buf.len() < 16384 {
+            let wait_res = try {
+                http.poll.wait_until(mut poller, mut poll_events, .Some(deadline))?
+            } catch {
+                _ => {
+                    try { std.sys.Poll.close(mut poller)? } catch { _ => {} }
+                    try { std.sys.Net.close(move fd)? } catch { _ => {} }
+                    fail gymclaw.error.http_err("proxy CONNECT response poll failed")
+                }
+            }
+            match wait_res {
+                .Ready => {}
+                .TimedOut | .Cancelled => {
+                    timed_out = true
+                    break
+                }
+            }
             let got = try {
                 std.sys.Net.recv_upto(fd, mut resp_buf, 1)?
             } catch {
                 _ => {
+                    try { std.sys.Poll.close(mut poller)? } catch { _ => {} }
                     try { std.sys.Net.close(move fd)? } catch { _ => {} }
                     fail gymclaw.error.http_err("proxy CONNECT response read failed")
                 }
@@ -425,6 +486,11 @@ pub fn execute_via_proxy(
                     break
                 }
             }
+        }
+        try { std.sys.Poll.close(mut poller)? } catch { _ => {} }
+        if timed_out {
+            try { std.sys.Net.close(move fd)? } catch { _ => {} }
+            fail gymclaw.error.http_err("proxy CONNECT timed out")
         }
         if !found_end {
             try { std.sys.Net.close(move fd)? } catch { _ => {} }
@@ -478,7 +544,7 @@ pub fn execute_via_proxy(
         }
         let now_ts = std.time.Timestamp { ns: std.time.wall_ns() }
         let cfg = tls.ClientConfig { server_name: sni, roots }
-        let hs = tls.io.Handshake.client(move cfg, move fd, seed, now_ts, now_ms, req.timeout.connect_ms)
+        let hs = tls.io.Handshake.client(move cfg, move fd, seed, now_ts, now_ms, connect_ms)
         try {
             http.Socket.handshake(move hs, deadline)?
         } catch {
@@ -501,11 +567,7 @@ pub fn execute_via_proxy(
     wire.push_str("${method_str(req.method)} $target HTTP/1.1\r\n")
     let has_host = req.headers.contains("host")
     if !has_host {
-        let host_hdr = if (u.is_https && u.port == 443u16) || (!u.is_https && u.port == 80u16) {
-            u.host.clone()
-        } else {
-            "${u.host}:${u.port}"
-        }
+        let host_hdr = format_host_header(u.host, u.port, u.is_https)
         wire.push_str("Host: $host_hdr\r\n")
     }
     wire.push_str("Connection: close\r\n")
@@ -836,5 +898,48 @@ test "EnvProxy layer forwards HTTP, sends CONNECT for HTTPS, and honours NO_PROX
         assert seen_requests.len() == 2
         assert seen_requests[0].starts_with("GET http://example.test/ping HTTP/1.1\r\n")
         assert seen_requests[1].starts_with("CONNECT api.telegram.org:443 HTTP/1.1\r\n")
+    }
+}
+
+test "ipv6 bracketing and shareable fork with http.tls.Live, EnvProxy, and std.sys.Random" {
+    assert format_host_port("::1", 443u16) == "[::1]:443"
+    assert format_host_port("api.telegram.org", 443u16) == "api.telegram.org:443"
+    assert format_host_header("::1", 443u16, true) == "[::1]"
+    assert format_host_header("::1", 8443u16, true) == "[::1]:8443"
+
+    // Prove Blood v0.0.26 shareable concurrency: fork workers can simultaneously call
+    // std.sys.Random and http.Client wired over http.tls.Live + ClientFetch + EnvProxy.
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        http.DnsLookup,
+        http.tls.Live,
+        http.ClientFetch(http.ClientFetchConfig.default()),
+    } {
+        let penv = ProxyEnv { https_proxy: .None, http_proxy: .None, no_proxy: .None }
+        provide { EnvProxy(penv) } {
+            let (rand_len, err_ok) = scope {
+                let h_rand = fork {
+                    let b = std.sys.Random.bytes(16)?
+                    b.len()
+                }
+                let h_http = fork {
+                    // Connect to loopback port 1 (fast refusal, exercises shareable Client + TLS stack).
+                    let req = http.ClientRequest.get("https://127.0.0.1:1/health")
+                        .with_timeout(http.ClientTimeout { connect_ms: 500, headers_ms: 500, total_ms: 500, idle_ms: 500 })
+                    try {
+                        let _ = http.Client.execute(req)?
+                        false
+                    } catch {
+                        _ => true
+                    }
+                }
+                let r1 = h_rand.join()
+                let r2 = h_http.join()
+                (r1?, r2?)
+            }
+            assert rand_len == 16u64
+            assert err_ok
+        }
     }
 }
