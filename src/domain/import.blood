@@ -912,7 +912,7 @@ priv fn write_workout(
         } else if timed {
             let mins = (working[0].seconds ?? 60).to_f64() / 60.0
             pairs.push(("minutes", gymclaw.json_util.f64_val(mins)))
-        } else if top > 0.0 {
+        } else if top > 0.0 || target.load == gymclaw.domain.templates.LoadKind.Assisted {
             tops.push((target.id.clone(), top))
         }
         specs.push(gymclaw.json_util.obj_val(move pairs))

@@ -2260,6 +2260,9 @@ pub fn handle_tap(
         }
         let rating = args[0]
         let r = args[1]
+        if r.is_empty() {
+            return acked("⌛ Old button.", [])
+        }
         let opt = db.query_opt(
             "SELECT ${gymclaw.domain.workout.WORKOUT_SESSION_COLS} FROM workout_session WHERE substr(id, 1, length(?1)) = ?1 LIMIT 1",
             [gymclaw.db.sqlite.val_text(r)],
@@ -2672,6 +2675,9 @@ priv fn begin(
 ) -> gymclaw.domain.view.CoachView needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
     if gymclaw.domain.workout.active_workout(db)? is .Some(running) {
         return acked("Already running.", [exercise_card(db, running.id, now)?])
+    }
+    if r.is_empty() {
+        return acked("⌛ This session can't be started anymore.", [])
     }
     let cols = gymclaw.domain.calendar.PLANNED_SESSION_COLS
     let opt = db.query_opt(

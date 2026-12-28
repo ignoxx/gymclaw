@@ -1967,7 +1967,9 @@ pub fn cut_rest(
             .Some(j) if workout.status == gymclaw.db.models.WorkoutStatus.Resting => j
             _ => fail gymclaw.error.domain("NOT_RESTING", "No rest to change")
         }
-        let due = job.due_at.secs(0 - seconds)
+        let raw_due = job.due_at.secs(0 - seconds)
+        let max_due = now.secs(600)
+        let due = if raw_due > max_due { max_due } else { raw_due }
         if due <= now {
             cancel_rest(db, workout_id, now)?
             transition(db, mut workout, gymclaw.db.models.WorkoutStatus.SetActive)?

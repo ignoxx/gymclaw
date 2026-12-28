@@ -339,7 +339,7 @@ pub fn OpenRouter.complete(
                 .None => "$status"
             }
             if attempt == 0 && started.elapsed_ms() < MAX_RETRY_ELAPSED_MS {
-                if retry_delay(status, .None) is .Some(delay_secs) {
+                if retry_delay(status, resp.retry_after) is .Some(delay_secs) {
                     attempt += 1
                     std.time.sleep(std.time.seconds(delay_secs.to_i64()))
                     continue

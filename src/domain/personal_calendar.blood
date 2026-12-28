@@ -188,7 +188,18 @@ pub fn connect(
             insert_state(db, st)?
         }
     }
-    refresh(db, now, true, send, true)?
+    try {
+        refresh(db, now, true, send, true)?
+    } catch {
+        e => {
+            // Never leave a half-connected row behind if the initial fetch fails.
+            match prev {
+                .Some(old) => { try { update_state(db, old)? } catch { _ => {} } }
+                .None => { try { let _ = db.execute("DELETE FROM personal_calendar_state WHERE id = 1", [])? } catch { _ => {} } }
+            }
+            fail e
+        }
+    }
 }
 
 pub fn disconnect(

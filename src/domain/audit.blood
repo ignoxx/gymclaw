@@ -641,24 +641,39 @@ priv fn refresh_progression(
     exercise: gymclaw.db.models.WorkoutExercise,
     now: gymclaw.time.Ts,
 ) -> Option<f64> needs { std.sys.Env, std.sys.Fs, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
-    let Some(row) = db.query_opt(
+    let existing = db.query_opt(
         "SELECT source_workout_id FROM exercise_progression WHERE exercise_id = ?1",
         [gymclaw.db.sqlite.val_text(exercise.exercise_id)],
-    )? else {
-        return .None
-    }
-    if row.get_str(0)? != exercise.workout_session_id {
-        return .None
-    }
-    let (dec, _) = decide(db, exercise)?
-    let _ = db.execute(
-        "UPDATE exercise_progression SET next_weight = ?1, updated_at = ?2 WHERE exercise_id = ?3",
-        [
-            gymclaw.db.sqlite.val_real(dec.next_weight),
-            gymclaw.db.sqlite.val_ts(now),
-            gymclaw.db.sqlite.val_text(exercise.exercise_id),
-        ],
     )?
+    if existing is .Some(row) {
+        if row.get_str(0)? != exercise.workout_session_id {
+            return .None
+        }
+    }
+    let (dec, working) = decide(db, exercise)?
+    if working.is_empty() {
+        return .None
+    }
+    if existing is .Some(_) {
+        let _ = db.execute(
+            "UPDATE exercise_progression SET next_weight = ?1, updated_at = ?2 WHERE exercise_id = ?3",
+            [
+                gymclaw.db.sqlite.val_real(dec.next_weight),
+                gymclaw.db.sqlite.val_ts(now),
+                gymclaw.db.sqlite.val_text(exercise.exercise_id),
+            ],
+        )?
+    } else {
+        let _ = db.execute(
+            "INSERT INTO exercise_progression (exercise_id, next_weight, updated_at, source_workout_id) VALUES (?1, ?2, ?3, ?4)",
+            [
+                gymclaw.db.sqlite.val_text(exercise.exercise_id),
+                gymclaw.db.sqlite.val_real(dec.next_weight),
+                gymclaw.db.sqlite.val_ts(now),
+                gymclaw.db.sqlite.val_text(exercise.workout_session_id),
+            ],
+        )?
+    }
     .Some(dec.next_weight)
 }
 

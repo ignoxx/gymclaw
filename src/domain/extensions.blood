@@ -715,7 +715,8 @@ priv fn has_workout_today(
     let Some(start) = gymclaw.time.resolve_local(today.year, today.month, today.day, 0u8, 0u8, 0u8, 0, tz) else {
         return false
     }
-    let end = start.hours(24)
+    let tomorrow = std.time.add_days(today, 1)
+    let end = gymclaw.time.resolve_local(tomorrow.year, tomorrow.month, tomorrow.day, 0u8, 0u8, 0u8, 0, tz) ?? start.hours(24)
     let planned = db.query_i64(
         "SELECT count(*) FROM planned_session WHERE planned_start_at >= ?1 AND planned_start_at < ?2 AND status NOT IN ('CANCELLED', 'SKIPPED')",
         [gymclaw.db.sqlite.val_ts(start), gymclaw.db.sqlite.val_ts(end)],
@@ -789,22 +790,27 @@ pub fn fire_due_with_outbox(
         let due_keys: Vec<str> = []
         let due_extras: Vec<std.json.Value> = []
         let spent = false
+        let yesterday = std.time.add_days(local.date, -1)
         let slot = spec.when.slot()?
         match slot {
             .Daily { time } => {
-                if gymclaw.time.resolve_local(local.date.year, local.date.month, local.date.day, time.hour, time.minute, time.second, 0, tz) is .Some(slot_ts) {
-                    if since.ns <= slot_ts.ns && slot_ts.ns <= now.ns {
-                        due_keys.push(format_date(local.date))
-                        due_extras.push(gymclaw.json_util.empty_obj())
+                for cand in [yesterday, local.date] {
+                    if gymclaw.time.resolve_local(cand.year, cand.month, cand.day, time.hour, time.minute, time.second, 0, tz) is .Some(slot_ts) {
+                        if since.ns <= slot_ts.ns && slot_ts.ns <= now.ns {
+                            due_keys.push(format_date(cand))
+                            due_extras.push(gymclaw.json_util.empty_obj())
+                        }
                     }
                 }
             }
             .Weekly { day, time } => {
-                if date_weekday_index(local.date) == day.weekday_index() {
-                    if gymclaw.time.resolve_local(local.date.year, local.date.month, local.date.day, time.hour, time.minute, time.second, 0, tz) is .Some(slot_ts) {
-                        if since.ns <= slot_ts.ns && slot_ts.ns <= now.ns {
-                            due_keys.push(format_date(local.date))
-                            due_extras.push(gymclaw.json_util.empty_obj())
+                for cand in [yesterday, local.date] {
+                    if date_weekday_index(cand) == day.weekday_index() {
+                        if gymclaw.time.resolve_local(cand.year, cand.month, cand.day, time.hour, time.minute, time.second, 0, tz) is .Some(slot_ts) {
+                            if since.ns <= slot_ts.ns && slot_ts.ns <= now.ns {
+                                due_keys.push(format_date(cand))
+                                due_extras.push(gymclaw.json_util.empty_obj())
+                            }
                         }
                     }
                 }

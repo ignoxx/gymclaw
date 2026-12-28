@@ -94,6 +94,7 @@ pub struct Response {
     pub status: u16
     pub body: Vec<u8>
     pub location: Option<str>
+    pub retry_after: Option<str> = .None
 }
 
 pub fn Response.json(r: Response) -> std.json.Value fails { gymclaw.error.Error } {
@@ -355,6 +356,7 @@ pub fn send(req: Request) -> Response needs { http.Client } fails { gymclaw.erro
         status: resp.status,
         body: resp.body,
         location: resp.headers.get("location"),
+        retry_after: resp.headers.get("retry-after"),
     }
 }
 
