@@ -1,0 +1,219 @@
+/// What a failed turn says. The owner gets one plain line (`format_failure`); the turn log gets the
+/// classified diagnosis (`diagnose`). Raw provider errors, prompts and tool data reach neither.
+namespace gymclaw.agent.failure
+
+/// What the turn observed before it failed.
+@derive(Eq, Show)
+pub struct FailureState {
+    /// Our error text (model error, timeout, step limit...), classified below.
+    pub error: str
+    /// `finish_reason` of the last model call.
+    pub stop: Option<str>
+    pub output: Option<u64>
+    pub reasoning: Option<u64>
+    /// Each tool that ran (it may have changed data), in order, "(failed)" when it did: what a
+    /// reflection on the turn reads.
+    pub ran: Vec<str>
+    /// A model call was made at all.
+    pub observed_input: bool
+}
+
+pub fn FailureState.default() -> FailureState {
+    FailureState {
+        error: "",
+        stop: .None,
+        output: .None,
+        reasoning: .None,
+        ran: [],
+        observed_input: false,
+    }
+}
+
+priv fn has_any(haystack: str, patterns: [str]) -> bool {
+    for i in 0..patterns.len() {
+        if haystack.contains(patterns[i]) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_ascii_alnum(b: u8) -> bool {
+    (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+/// Match HTTP status codes as whole tokens so numbers like "150000 tokens" never match "500".
+priv fn has_code(haystack: str, codes: [str]) -> bool {
+    let n = haystack.len()
+    let i: u64 = 0
+    while i < n {
+        while i < n && !is_ascii_alnum(haystack.byte(i)) {
+            i += 1
+        }
+        let start = i
+        while i < n && is_ascii_alnum(haystack.byte(i)) {
+            i += 1
+        }
+        if i > start {
+            let token = haystack[start..i]
+            for j in 0..codes.len() {
+                if token == codes[j] {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Failure class: (code, reason, the model is reachable).
+pub fn classify(state: FailureState) -> (str, str, bool) {
+    let error = std.text.ascii_lower_str(state.error)
+    if state.stop == .Some("length") {
+        ("OUTPUT_LIMIT", "Model exhausted output/reasoning budget before finishing its answer.", true)
+    } else if (error.contains("context") && has_any(error, ["exceed", "limit", "overflow", "long"]))
+        || error.contains("too many tokens")
+    {
+        ("CONTEXT_LIMIT", "Model request exceeded context capacity.", true)
+    } else if has_code(error, ["402", "429"])
+        || has_any(error, ["rate limit", "rate-limit", "ratelimit", "quota", "insufficient credits"])
+    {
+        ("RATE_LIMIT", "Provider rate limit or quota blocked response.", false)
+    } else if has_code(error, ["401", "403"]) || has_any(error, ["unauthoriz", "authentication", "api key"]) {
+        ("PROVIDER_AUTH", "Provider rejected authentication or access.", false)
+    } else if has_any(error, ["step limit", "turn deadline"]) {
+        // One model request times out well inside the turn deadline, so hitting it means many steps.
+        ("STUCK", "Model kept calling tools without finishing.", true)
+    } else if has_any(error, ["timeout", "timed out"]) {
+        ("TIMEOUT", "Model request exceeded time limit.", false)
+    } else if has_code(error, ["500", "502", "503", "504", "529"])
+        || has_any(error, ["connection", "upstream", "overloaded"])
+    {
+        ("UPSTREAM_ERROR", "Model provider connection failed.", false)
+    } else {
+        ("NO_ANSWER", "Model returned no usable answer; cause not reported.", true)
+    }
+}
+
+/// Whether a failure is likely transient / worth retrying on a later turn.
+pub fn is_retryable(state: FailureState) -> bool {
+    let (code, _, _) = classify(state)
+    code == "RATE_LIMIT" || code == "TIMEOUT" || code == "UPSTREAM_ERROR"
+}
+
+/// The owner's line: what happened, in plain words. It never claims nothing saved: the fast path may
+/// have logged a set before handing the message over, and a resend would log it twice.
+pub fn format_failure(state: FailureState) -> str {
+    let (_, _, reachable) = classify(state)
+    let what = if reachable { "I got stuck on that." } else { "I can't reach my model right now." }
+    "⚠️ $what If it was a change, check whether it saved before sending it again."
+}
+
+/// Classified diagnosis for the turn log ("STUCK: ... · output 12 tokens · 2 tool calls").
+pub fn diagnose(state: FailureState) -> str {
+    let (code, reason, _) = classify(state)
+    let metrics: Vec<str> = []
+    if state.output is .Some(o) {
+        metrics.push("output ${thousands(o)} tokens")
+    }
+    if state.reasoning is .Some(r) {
+        metrics.push("reasoning ${thousands(r)}")
+    }
+    metrics.push("${state.ran.len()} tool calls")
+    if !state.observed_input {
+        metrics.push("no model call")
+    }
+    let joined = std.text.join(metrics, " · ")
+    "$code: $reason $joined"
+}
+
+priv fn thousands(n: u64) -> str {
+    let digits = "$n"
+    let len = digits.len()
+    let out = std.bytes.Bytes.with_capacity(len + len / 3)
+    for i in 0..len {
+        if i > 0 && ((len - i) % 3) == 0 {
+            out.push_byte(',')
+        }
+        out.push_byte(digits.byte(i))
+    }
+    out.to_str() catch { _ => digits }
+}
+
+test "owner line is plain and the log keeps the class" {
+    let state = FailureState {
+        error: "",
+        stop: .Some("length"),
+        output: .Some(16384u64),
+        reasoning: .Some(15900u64),
+        ran: ["get_week", "session_update"],
+        observed_input: true,
+    }
+    assert format_failure(state) == "⚠️ I got stuck on that. If it was a change, check whether it saved before sending it again."
+    assert diagnose(state) == "OUTPUT_LIMIT: Model exhausted output/reasoning budget before finishing its answer. output 16,384 tokens · reasoning 15,900 · 2 tool calls"
+    assert !is_retryable(state)
+
+    let rate = FailureState {
+        error: "MODEL_ERROR: 429 Provider returned error sk-secret",
+        stop: .None,
+        output: .None,
+        reasoning: .None,
+        ran: [],
+        observed_input: true,
+    }
+    assert format_failure(rate) == "⚠️ I can't reach my model right now. If it was a change, check whether it saved before sending it again."
+    let rate_diag = diagnose(rate)
+    assert rate_diag.starts_with("RATE_LIMIT:") && !rate_diag.contains("sk-secret")
+    assert is_retryable(rate)
+
+    let deadline = FailureState {
+        error: "turn deadline exceeded",
+        stop: .None,
+        output: .None,
+        reasoning: .None,
+        ran: [],
+        observed_input: true,
+    }
+    assert format_failure(deadline).contains("I got stuck")
+    assert diagnose(deadline).starts_with("STUCK:")
+
+    let upstream_errs = ["500 Internal Server Error", "529 Overloaded"]
+    for i in 0..upstream_errs.len() {
+        let s = FailureState {
+            error: upstream_errs[i].clone(),
+            stop: .None,
+            output: .None,
+            reasoning: .None,
+            ran: [],
+            observed_input: true,
+        }
+        assert format_failure(s).contains("can't reach my model")
+        assert diagnose(s).starts_with("UPSTREAM_ERROR:")
+        assert is_retryable(s)
+    }
+
+    let credits = FailureState {
+        error: "402 Insufficient credits",
+        stop: .None,
+        output: .None,
+        reasoning: .None,
+        ran: [],
+        observed_input: true,
+    }
+    assert format_failure(credits).contains("can't reach my model")
+    assert diagnose(credits).starts_with("RATE_LIMIT:")
+
+    // Digits embedded inside larger numbers must not trip HTTP status code matches.
+    let non_codes = ["MODEL_ERROR: 400 requested 150000 tokens", "MODEL_ERROR: 400 max 4020 items"]
+    for i in 0..non_codes.len() {
+        let s = FailureState {
+            error: non_codes[i].clone(),
+            stop: .None,
+            output: .None,
+            reasoning: .None,
+            ran: [],
+            observed_input: true,
+        }
+        assert diagnose(s).starts_with("NO_ANSWER:")
+    }
+}

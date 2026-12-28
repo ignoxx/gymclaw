@@ -1,0 +1,1621 @@
+/// Dashboard (`gymclaw dashboard`).
+///
+/// Serves the embedded frontend (`gymclaw.web.assets`, with content-hashed immutable URLs,
+/// inlined CSS/JS, CSP hashes, gzip and ETags), exercise SVGs, `/api/state` (full snapshot;
+/// slow parts cached until `PRAGMA data_version` advances), `/api/today` (lightweight cold-boot
+/// snapshot), `/api/live` (3 s mid-workout poll), `/api/catalog`, `/export.csv`, and
+/// `/calendar/<token>.ics`. Writes are limited to `DASHBOARD_TOOLS` (`POST /api/<tool>`) and
+/// `POST /api/coach`, guarded by Host allowlist, same-origin CSRF checks, and field allowlists.
+namespace gymclaw.web
+
+/// Optional Telegram Mini App auth (`TELEGRAM_BOT_TOKEN` + `GYMCLAW_TELEGRAM_USER_ID`).
+/// Enforced on every `/api/*` and `/export.csv` request whenever configured (`None` only for local dev).
+pub struct WebAuth {
+    pub bot_token: str
+    pub owner_id: i64
+}
+
+/// Transport-neutral HTTP request for dashboard routing and unit tests.
+pub struct WebRequest {
+    pub method: http.Method
+    pub path: str
+    pub query: Option<str>
+    pub headers: Vec<(str, str)>
+    pub body: Vec<u8>
+}
+
+/// Transport-neutral HTTP response produced by `handle_request`.
+pub struct WebResponse {
+    pub status: u16
+    pub content_type: str
+    pub headers: Vec<(str, str)>
+    pub body: Vec<u8>
+}
+
+pub fn WebResponse.header(r: WebResponse, name: str) -> Option<str> {
+    let want = ascii_lower(name)
+    if want == "content-type" && !r.content_type.is_empty() {
+        return .Some(r.content_type.clone())
+    }
+    for i in 0..r.headers.len() {
+        let (k, v) = r.headers[i]
+        if ascii_lower(k) == want {
+            return .Some(v.clone())
+        }
+    }
+    .None
+}
+
+pub fn WebResponse.to_http_response(r: WebResponse) -> http.Response {
+    let hbuf = ""
+    for i in 0..r.headers.len() {
+        let (k, v) = r.headers[i]
+        hbuf.push(k)
+        hbuf.push(": ")
+        hbuf.push(v)
+        hbuf.push("\r\n")
+    }
+    let body = if r.body.is_empty() {
+        http.Body.Empty
+    } else {
+        http.Body.Bytes(r.body.clone())
+    }
+    http.Response {
+        status: r.status
+        content_type: r.content_type.clone()
+        headers: move hbuf
+        body: move body
+    }
+}
+
+priv fn ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 65 && b <= 90 {
+            out.push_byte(b + 32)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    try { out.to_str()? } catch { _ => s }
+}
+
+priv fn eq_ignore_ascii_case(a: str, b: str) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        let ca = a.byte(i)
+        let cb = b.byte(i)
+        let la = if ca >= 65 && ca <= 90 { ca + 32 } else { ca }
+        let lb = if cb >= 65 && cb <= 90 { cb + 32 } else { cb }
+        if la != lb {
+            return false
+        }
+    }
+    true
+}
+
+priv fn get_header(headers: [(str, str)], name: str) -> Option<str> {
+    for i in 0..headers.len() {
+        let (k, v) = headers[i]
+        if eq_ignore_ascii_case(k, name) {
+            return .Some(v.clone())
+        }
+    }
+    .None
+}
+
+priv fn arr32_to_vec(a: [u8; 32]) -> Vec<u8> {
+    let v: Vec<u8> = Vec.with_capacity(32)
+    for i in 0..32 {
+        v.push(a[i])
+    }
+    v
+}
+
+priv fn split_once(s: str, sep: str) -> Option<(str, str)> {
+    try {
+        let idx = s.find(sep)?
+        .Some((s[0..idx].clone(), s[idx + sep.len()..s.len()].clone()))
+    } catch {
+        _ => .None
+    }
+}
+
+/// Tools the dashboard may call.
+pub fn is_dashboard_tool(name: str) -> bool {
+    match name {
+        "note_add" => true
+        "note_edit" => true
+        "note_delete" => true
+        "extension_edit" => true
+        "template_edit_exercise" => true
+        "set_edit" => true
+        "body_log" => true
+        "profile_update" => true
+        "runtime_pause" => true
+        "runtime_resume" => true
+        _ => false
+    }
+}
+
+/// The only exercise fields the dashboard may change.
+pub fn is_target_field(name: str) -> bool {
+    match name {
+        "target_weight" => true
+        "working_sets" => true
+        "rep_min" => true
+        "rep_max" => true
+        "rest_seconds" => true
+        _ => false
+    }
+}
+
+/// The only profile fields the Settings tab edits directly.
+pub fn is_profile_field(name: str) -> bool {
+    match name {
+        "weight_unit" => true
+        "rest_seconds" => true
+        "timezone" => true
+        _ => false
+    }
+}
+
+/// A plan edit that touches only targets: no reordering, no other fields.
+priv fn targets_only(args: std.json.Value) -> bool {
+    let pos_ok = match try { args.get("position")? } catch { _ => gymclaw.json_util.null_val() } {
+        .Null => true
+        _ => false
+    }
+    if !pos_ok {
+        return false
+    }
+    let changes = try { args.get("changes")? } catch { _ => gymclaw.json_util.null_val() }
+    match changes {
+        .Object { keys, values: _ } => {
+            for i in 0..keys.len() {
+                if !is_target_field(keys[i]) {
+                    return false
+                }
+            }
+            true
+        }
+        _ => false
+    }
+}
+
+priv fn percent_decode(input: str) -> Option<str> {
+    try {
+        let decoded = std.enc.percent_decode_form_bytes(std.bytes.of_str(input))?
+        .Some(std.text.from_utf8(decoded)?)
+    } catch {
+        _ => .None
+    }
+}
+
+/// Verify Telegram Mini App `initData` (HMAC-SHA256 with `WebAppData` + bot token, auth_date within
+/// `max_age_secs`) and return the verified Telegram user id.
+pub fn verified_telegram_user_id(
+    init_data: str,
+    bot_token: str,
+    now: gymclaw.time.Ts,
+    max_age_secs: i64,
+) -> Option<i64> {
+    let parts = init_data.split("&")
+    let pairs: Vec<(str, str)> = []
+    let hash_hex: Option<str> = .None
+    for i in 0..parts.len() {
+        let part = parts[i]
+        if part.is_empty() {
+            continue
+        }
+        let .Some((raw_k, raw_v)) = split_once(part, "=") else {
+            return .None
+        }
+        let .Some(k) = percent_decode(raw_k) else {
+            return .None
+        }
+        let .Some(v) = percent_decode(raw_v) else {
+            return .None
+        }
+        if k == "hash" {
+            hash_hex = .Some(move v)
+        } else {
+            pairs.push((move k, move v))
+        }
+    }
+    let .Some(h_str) = hash_hex else {
+        return .None
+    }
+    let hash_bytes = try { std.enc.hex_decode_vec(h_str)? } catch { _ => return .None }
+    if hash_bytes.len() != 32 {
+        return .None
+    }
+    let auth_date_opt: Option<i64> = .None
+    let user_id_opt: Option<i64> = .None
+    for i in 0..pairs.len() {
+        let (k, v) = pairs[i]
+        if k == "auth_date" {
+            auth_date_opt = try { .Some(std.num.parse_i64(v)?) } catch { _ => .None }
+        } else if k == "user" {
+            user_id_opt = try {
+                let u = std.json.Value.parse(v)?
+                gymclaw.json_util.get_i64(u, "id")
+            } catch {
+                _ => .None
+            }
+        }
+    }
+    let .Some(auth_date) = auth_date_opt else {
+        return .None
+    }
+    let age = now.unix_secs() - auth_date
+    if age < -300 || age > max_age_secs {
+        return .None
+    }
+    let .Some(user_id) = user_id_opt else {
+        return .None
+    }
+    pairs.sort_by { a, b =>
+        if a.0 < b.0 {
+            .Less
+        } else if a.0 > b.0 {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
+    let lines: Vec<str> = []
+    for i in 0..pairs.len() {
+        let (k, v) = pairs[i]
+        lines.push("$k=$v")
+    }
+    let check_string = std.text.join(lines, "\n")
+    let secret = arr32_to_vec(std.crypto.hmac_sha256(std.bytes.of_str("WebAppData"), std.bytes.of_str(bot_token)))
+    let expected = arr32_to_vec(std.crypto.hmac_sha256(secret, std.bytes.of_str(check_string)))
+    if std.crypto.ct_eq(expected, hash_bytes) {
+        .Some(user_id)
+    } else {
+        .None
+    }
+}
+
+/// Verify Telegram Mini App `initData` against `auth.bot_token` and `auth.owner_id`.
+pub fn verify_telegram_init_data(
+    init_data: str,
+    auth: WebAuth,
+    now: gymclaw.time.Ts,
+    max_age_secs: i64,
+) -> bool {
+    verified_telegram_user_id(init_data, auth.bot_token, now, max_age_secs) == .Some(auth.owner_id)
+}
+
+pub fn query_param(query: Option<str>, key: str) -> Option<str> {
+    let .Some(q) = query else {
+        return .None
+    }
+    let parts = q.split("&")
+    for i in 0..parts.len() {
+        if split_once(parts[i], "=") is .Some((k, v)) {
+            if k == key {
+                return percent_decode(v)
+            }
+        }
+    }
+    .None
+}
+
+priv fn authorized(
+    auth: Option<WebAuth>,
+    headers: [(str, str)],
+    query: Option<str>,
+    allow_query: bool,
+    now: gymclaw.time.Ts,
+) -> bool {
+    let .Some(a) = auth else {
+        return true
+    }
+    if get_header(headers, "x-telegram-init-data") is .Some(data) {
+        return verify_telegram_init_data(data, a, now, 86400)
+    }
+    // Query-param auth (CSV download) uses a shorter 5-min window to limit URL log exposure.
+    if allow_query {
+        if query_param(query, "init_data") is .Some(data) {
+            return verify_telegram_init_data(data, a, now, 300)
+        }
+    }
+    false
+}
+
+/// Read-only RFC 5545 calendar feed of non-cancelled planned sessions (past 30 days through future).
+pub fn render_ics(
+    db: gymclaw.db.sqlite.Connection,
+    now: gymclaw.time.Ts,
+) -> str needs { std.sys.Env, std.sys.Clock, std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+    let profile = gymclaw.domain.profile.get_profile(db)?
+    let cutoff = now.hours(-24 * 30)
+    let sql = "SELECT ${gymclaw.domain.calendar.PLANNED_SESSION_COLS} FROM planned_session WHERE status NOT IN ('CANCELLED', 'SKIPPED', 'MISSED') AND planned_end_at >= ?1 ORDER BY planned_start_at"
+    let rows = db.query(sql, [gymclaw.db.sqlite.val_ts(cutoff)])?
+    let stamp = gymclaw.domain.calendar.ics_utc(now)
+    let lines: Vec<str> = [
+        "BEGIN:VCALENDAR",
+        "VERSION:2.0",
+        "PRODID:-//gymclaw//Workouts//EN",
+        "X-WR-CALNAME:gymclaw",
+        "METHOD:PUBLISH",
+    ]
+    for i in 0..rows.len() {
+        let s = gymclaw.domain.calendar.planned_session_from_row(rows[i])?
+        let summary = gymclaw.domain.calendar.workout_name(s)
+        let plan_lines = try { gymclaw.domain.preview.plan_lines(db, s)? } catch { _ => [] }
+        lines.push("BEGIN:VEVENT")
+        lines.push("UID:${s.id}@gymclaw")
+        lines.push("DTSTAMP:$stamp")
+        lines.push("DTSTART:${gymclaw.domain.calendar.ics_utc(s.planned_start_at)}")
+        lines.push("DTEND:${gymclaw.domain.calendar.ics_utc(s.planned_end_at)}")
+        lines.push("SUMMARY:${gymclaw.domain.calendar.ics_escape(summary)}")
+        if profile.gym_address is .Some(addr) {
+            if !addr.is_empty() {
+                lines.push("LOCATION:${gymclaw.domain.calendar.ics_escape(addr)}")
+            }
+        }
+        if !plan_lines.is_empty() {
+            lines.push("DESCRIPTION:${gymclaw.domain.calendar.ics_escape(std.text.join(plan_lines, "\n"))}")
+        }
+        lines.push("END:VEVENT")
+    }
+    lines.push("END:VCALENDAR")
+    let out = std.text.join(lines, "\r\n")
+    out.push("\r\n")
+    out
+}
+
+pub fn accepts_gzip(headers: [(str, str)]) -> bool {
+    let .Some(val) = get_header(headers, "accept-encoding") else {
+        return false
+    }
+    let parts = val.split(",")
+    for i in 0..parts.len() {
+        let segs = parts[i].split(";")
+        if segs.is_empty() {
+            continue
+        }
+        if !eq_ignore_ascii_case(segs[0].trim(), "gzip") {
+            continue
+        }
+        let ok = true
+        for j in 1..segs.len() {
+            if split_once(segs[j], "=") is .Some((k, qv)) {
+                if eq_ignore_ascii_case(k.trim(), "q") {
+                    let parsed = try { std.num.parse_f64(qv.trim())? } catch { _ => 0.0 }
+                    ok = parsed > 0.0
+                }
+            }
+        }
+        if ok {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_compressible(mime: str) -> bool {
+    mime.starts_with("text/") || mime == "application/json" || mime == "image/svg+xml"
+}
+
+priv fn short_hash(bytes: [u8]) -> str {
+    let digest = std.crypto.sha256(bytes)
+    let prefix: Vec<u8> = Vec.with_capacity(6)
+    for i in 0..6 {
+        prefix.push(digest[i])
+    }
+    std.enc.hex_str(prefix)
+}
+
+priv fn csp_sha256(bytes: [u8]) -> str {
+    let digest = arr32_to_vec(std.crypto.sha256(bytes))
+    let b64 = std.enc.base64_str(digest, std.enc.Base64.Standard)
+    "'sha256-$b64'"
+}
+
+priv fn weak_etag(tag: str) -> str {
+    "W/\"$tag\""
+}
+
+pub fn etag_matches(headers: [(str, str)], etag: str) -> bool {
+    let .Some(inm) = get_header(headers, "if-none-match") else {
+        return false
+    }
+    let bare = if etag.starts_with("W/") { etag[2..etag.len()].clone() } else { etag.clone() }
+    let items = inm.split(",")
+    for i in 0..items.len() {
+        let item = items[i].trim()
+        if item == "*" || item == etag {
+            return true
+        }
+        let item_bare = if item.starts_with("W/") { item[2..item.len()].clone() } else { item.clone() }
+        if item_bare == bare {
+            return true
+        }
+    }
+    false
+}
+
+priv const DEFAULT_CSP: str = "default-src 'self'; style-src 'self'; script-src 'self' https://telegram.org; connect-src 'self'; img-src 'self' data:; font-src 'self'; frame-ancestors https://web.telegram.org"
+
+priv fn security_headers(csp: str) -> Vec<(str, str)> {
+    [
+        ("x-content-type-options", "nosniff"),
+        ("cross-origin-resource-policy", "same-origin"),
+        ("content-security-policy", csp.clone()),
+    ]
+}
+
+priv fn status_reason(status: u16) -> str {
+    match status {
+        200 => "OK"
+        304 => "Not Modified"
+        400 => "Bad Request"
+        401 => "Unauthorized"
+        403 => "Forbidden"
+        404 => "Not Found"
+        405 => "Method Not Allowed"
+        413 => "Payload Too Large"
+        503 => "Service Unavailable"
+        _ => ""
+    }
+}
+
+priv fn reply(status: u16, move body: Vec<u8>, mime: str) -> WebResponse {
+    let ct = if is_compressible(mime) { "$mime; charset=utf-8" } else { mime.clone() }
+    let hdrs = security_headers(DEFAULT_CSP)
+    hdrs.push(("cache-control", "no-store"))
+    WebResponse {
+        status: status
+        content_type: move ct
+        headers: move hdrs
+        body: move body
+    }
+}
+
+priv fn error_resp(status: u16) -> WebResponse {
+    reply(status, std.bytes.of_str(status_reason(status)), "text/plain")
+}
+
+priv fn reply_cached(
+    req_headers: [(str, str)],
+    move body: Vec<u8>,
+    move precompressed: Option<Vec<u8>>,
+    mime: str,
+    cache_control: str,
+    etag_seed_bytes: Option<[u8]>,
+    custom_csp: Option<str>,
+) -> WebResponse {
+    let tag = match etag_seed_bytes {
+        .Some(seed) => short_hash(seed)
+        .None => short_hash(body)
+    }
+    let etag = weak_etag(tag)
+    let csp = match custom_csp {
+        .Some(c) => c.clone()
+        .None => DEFAULT_CSP
+    }
+    if etag_matches(req_headers, etag) {
+        let hdrs = security_headers(csp)
+        hdrs.push(("cache-control", cache_control.clone()))
+        hdrs.push(("etag", etag))
+        if is_compressible(mime) {
+            hdrs.push(("vary", "Accept-Encoding"))
+        }
+        return WebResponse {
+            status: 304
+            content_type: ""
+            headers: move hdrs
+            body: []
+        }
+    }
+    let want_gz = is_compressible(mime) && body.len() >= 256 && accepts_gzip(req_headers)
+    let encoded = false
+    let payload = if want_gz {
+        match precompressed {
+            .Some(gz) => {
+                encoded = true
+                gz
+            }
+            .None => {
+                encoded = true
+                std.compress.gzip.compress(body)
+            }
+        }
+    } else {
+        body
+    }
+    let ct = if is_compressible(mime) { "$mime; charset=utf-8" } else { mime.clone() }
+    let hdrs = security_headers(csp)
+    hdrs.push(("cache-control", cache_control.clone()))
+    hdrs.push(("etag", etag))
+    if is_compressible(mime) {
+        hdrs.push(("vary", "Accept-Encoding"))
+    }
+    if encoded {
+        hdrs.push(("content-encoding", "gzip"))
+    }
+    WebResponse {
+        status: 200
+        content_type: move ct
+        headers: move hdrs
+        body: move payload
+    }
+}
+
+/// What a snapshot's ETag hashes: its JSON after the leading `"captured_at"` (snapshots put it first),
+/// so an unchanged poll is a 0-byte `304 Not Modified` instead of the whole snapshot again.
+priv fn etag_seed(body: [u8]) -> Vec<u8> {
+    let prefix = "{\"captured_at\":"
+    if body.len >= prefix.len() {
+        let matched = true
+        for i in 0..prefix.len() {
+            if body[i] != prefix.byte(i) {
+                matched = false
+                break
+            }
+        }
+        if matched {
+            let start = prefix.len()
+            let comma = start
+            while comma < body.len && body[comma] != 44 {
+                comma += 1
+            }
+            let from = if comma < body.len { comma } else { start }
+            let out: Vec<u8> = Vec.with_capacity(body.len - from)
+            for i in from..body.len {
+                out.push(body[i])
+            }
+            return out
+        }
+    }
+    let out: Vec<u8> = Vec.with_capacity(body.len)
+    for i in 0..body.len {
+        out.push(body[i])
+    }
+    out
+}
+
+pub fn host_allowed(hosts: [str], headers: [(str, str)]) -> bool {
+    let host = get_header(headers, "host") ?? ""
+    if get_header(headers, "sec-fetch-site") == .Some("cross-site") {
+        return false
+    }
+    for i in 0..hosts.len() {
+        if hosts[i] == host {
+            return true
+        }
+    }
+    false
+}
+
+pub struct PreparedAsset {
+    pub body: Vec<u8>
+    pub gzip: Option<Vec<u8>>
+    pub hash: str
+    pub mime: str
+    pub csp: Option<str>
+}
+
+priv fn asset_mime(route: str) -> str {
+    match route {
+        "/" => "text/html"
+        "/styles.css" => "text/css"
+        "/app.js" => "text/javascript"
+        "/extra.js" => "text/javascript"
+        "/sw.js" => "text/javascript"
+        "/favicon.svg" => "image/svg+xml"
+        "/apple-touch-icon.png" => "image/png"
+        "/fonts/BarlowCondensed-SemiBold.woff2" => "font/woff2"
+        "/fonts/DM-Sans.woff2" => "font/woff2"
+        _ => "application/octet-stream"
+    }
+}
+
+priv fn raw_asset_bytes(route: str) -> Vec<u8> {
+    match gymclaw.web.assets.lookup(route) {
+        .Some(a) => a.bytes()
+        .None => []
+    }
+}
+
+priv fn build_prepared_assets() -> Map<str, PreparedAsset> {
+    let routes: Vec<str> = [
+        "/",
+        "/styles.css",
+        "/app.js",
+        "/extra.js",
+        "/favicon.svg",
+        "/apple-touch-icon.png",
+        "/fonts/BarlowCondensed-SemiBold.woff2",
+        "/fonts/DM-Sans.woff2",
+        "/sw.js",
+    ]
+    let raw: Map<str, Vec<u8>> = Map.new()
+    for i in 0..routes.len() {
+        let r = routes[i]
+        raw.insert(r.clone(), raw_asset_bytes(r))
+    }
+    let barlow_hash = short_hash(raw.lookup("/fonts/BarlowCondensed-SemiBold.woff2") ?? [])
+    let dm_hash = short_hash(raw.lookup("/fonts/DM-Sans.woff2") ?? [])
+    if raw.lookup("/styles.css") is .Some(css_bytes) {
+        let css = try { std.text.from_utf8(css_bytes)? } catch { _ => "" }
+        let versioned = css
+            .replace("/fonts/BarlowCondensed-SemiBold.woff2", "/fonts/BarlowCondensed-SemiBold.woff2?v=$barlow_hash")
+            .replace("/fonts/DM-Sans.woff2", "/fonts/DM-Sans.woff2?v=$dm_hash")
+        raw.insert("/styles.css", std.bytes.of_str(versioned))
+    }
+    let css_inline = try { std.text.from_utf8(raw.lookup("/styles.css") ?? [])? } catch { _ => "" }
+    let js_inline = try { std.text.from_utf8(raw.lookup("/app.js") ?? [])? } catch { _ => "" }
+    let extra_hash = short_hash(raw.lookup("/extra.js") ?? [])
+    let fav_hash = short_hash(raw.lookup("/favicon.svg") ?? [])
+    let icon_hash = short_hash(raw.lookup("/apple-touch-icon.png") ?? [])
+    let html_csp: Option<str> = .None
+    if raw.lookup("/") is .Some(html_bytes) {
+        let html = try { std.text.from_utf8(html_bytes)? } catch { _ => "" }
+        let versioned = html
+            .replace("<link rel=\"stylesheet\" href=\"/styles.css\">", "<style>$css_inline</style>")
+            .replace("<script src=\"/app.js\" defer></script>", "<script>$js_inline</script>")
+            .replace("data-extra=\"/extra.js\"", "data-extra=\"/extra.js?v=$extra_hash\"")
+            .replace("href=\"/favicon.svg\"", "href=\"/favicon.svg?v=$fav_hash\"")
+            .replace("href=\"/apple-touch-icon.png\"", "href=\"/apple-touch-icon.png?v=$icon_hash\"")
+        let style_hash = csp_sha256(std.bytes.of_str(css_inline))
+        let app_hash = csp_sha256(std.bytes.of_str(js_inline))
+        let boot_hash: Option<str> = match split_once(versioned, "<script id=\"boot-script\">") {
+            .Some((_, rest)) => match split_once(rest, "</script>") {
+                .Some((inner, _)) => .Some(csp_sha256(std.bytes.of_str(inner)))
+                .None => .None
+            }
+            .None => .None
+        }
+        let script_src = match boot_hash {
+            .Some(h) => "'self' $h $app_hash https://telegram.org"
+            .None => "'self' $app_hash https://telegram.org"
+        }
+        html_csp = .Some("default-src 'self'; style-src 'self' $style_hash; script-src $script_src; connect-src 'self'; img-src 'self' data:; font-src 'self'; frame-ancestors https://web.telegram.org")
+        raw.insert("/", std.bytes.of_str(versioned))
+    }
+    let out: Map<str, PreparedAsset> = Map.new()
+    for i in 0..routes.len() {
+        let r = routes[i]
+        let body = raw.lookup(r) ?? []
+        let mime = asset_mime(r)
+        let hash = short_hash(body)
+        let gzip: Option<Vec<u8>> = if is_compressible(mime) && body.len() >= 256 {
+            .Some(std.compress.gzip.compress(body))
+        } else {
+            .None
+        }
+        let csp: Option<str> = if r == "/" { html_csp.clone() } else { .None }
+        out.insert(r.clone(), PreparedAsset {
+            body: move body
+            gzip: move gzip
+            hash: move hash
+            mime: mime
+            csp: move csp
+        })
+    }
+    out
+}
+
+pub struct CachedSnapshot {
+    pub body: Vec<u8>
+    pub gzip: Option<Vec<u8>>
+    pub tag: str
+    pub data_version: i64
+    pub minute: i64
+}
+
+pub struct DashboardApp {
+    pub db_path: str
+    pub data_dir: str
+    pub hosts: Vec<str>
+    pub auth: Option<WebAuth>
+    pub assets: Map<str, PreparedAsset>
+    pub state_cache: gymclaw.web.state.StateCache
+    pub snap_probe: Option<gymclaw.db.sqlite.Connection>
+    pub snap_state: Option<CachedSnapshot>
+    pub snap_today: Option<CachedSnapshot>
+    pub catalog_cache: Option<(Vec<u8>, Option<Vec<u8>>)>
+    pub svg_cache: Map<str, (Vec<u8>, Option<Vec<u8>>)>
+    pub illus_catalog: Option<gymclaw.domain.illustrations.Catalog>
+}
+
+pub fn DashboardApp.new(
+    db_path: str,
+    data_dir: str,
+    move hosts: Vec<str>,
+    move auth: Option<WebAuth>,
+) -> DashboardApp {
+    DashboardApp {
+        db_path: db_path.clone()
+        data_dir: data_dir.clone()
+        hosts: move hosts
+        auth: move auth
+        assets: build_prepared_assets()
+        state_cache: gymclaw.web.state.StateCache.new()
+        snap_probe: .None
+        snap_state: .None
+        snap_today: .None
+        catalog_cache: .None
+        svg_cache: Map.new()
+        illus_catalog: .None
+    }
+}
+
+priv fn DashboardApp.with_assets(
+    db_path: str,
+    data_dir: str,
+    move hosts: Vec<str>,
+    move auth: Option<WebAuth>,
+    move assets: Map<str, PreparedAsset>,
+) -> DashboardApp {
+    DashboardApp {
+        db_path: db_path.clone()
+        data_dir: data_dir.clone()
+        hosts: move hosts
+        auth: move auth
+        assets: move assets
+        state_cache: gymclaw.web.state.StateCache.new()
+        snap_probe: .None
+        snap_state: .None
+        snap_today: .None
+        catalog_cache: .None
+        svg_cache: Map.new()
+        illus_catalog: .None
+    }
+}
+
+pub fn DashboardApp.close(mut app: DashboardApp) needs { gymclaw.db.sqlite.Sqlite3 } {
+    app.state_cache.close()
+    if app.snap_probe is .Some(conn) {
+        conn.close()
+        app.snap_probe = .None
+    }
+}
+
+priv fn ensure_illus_catalog(mut app: DashboardApp) needs { std.sys.Env, std.sys.Fs } {
+    if app.illus_catalog.is_some() {
+        return
+    }
+    let loaded = try {
+        gymclaw.domain.illustrations.Catalog.load()?
+    } catch {
+        _ => gymclaw.domain.illustrations.Catalog {
+            assets_dir: ""
+            items: Map.new()
+            slugs: []
+            rarity: Map.new()
+        }
+    }
+    app.illus_catalog = .Some(move loaded)
+}
+
+priv fn is_safe_slug(slug: str) -> bool {
+    if slug.is_empty() || slug.contains("..") || slug.contains("/") || slug.contains("\\") {
+        return false
+    }
+    true
+}
+
+priv fn cached_svg(mut app: DashboardApp, slug: str) -> Option<(Vec<u8>, Option<Vec<u8>>)> needs { std.sys.Env, std.sys.Fs } {
+    if !is_safe_slug(slug) {
+        return .None
+    }
+    if app.svg_cache.lookup(slug) is .Some(hit) {
+        return .Some(hit)
+    }
+    ensure_illus_catalog(mut app)
+    let path_opt: Option<str> = match app.illus_catalog {
+        .Some(cat) => cat.svg_path(slug)
+        .None => .None
+    }
+    let .Some(path) = path_opt else {
+        return .None
+    }
+    let bytes = try { std.sys.Fs.read(path)? } catch { _ => return .None }
+    let gz: Option<Vec<u8>> = if bytes.len() >= 256 {
+        .Some(std.compress.gzip.compress(bytes))
+    } else {
+        .None
+    }
+    let entry = (bytes, gz)
+    app.svg_cache.insert(slug.clone(), entry)
+    app.svg_cache.lookup(slug)
+}
+
+/// Serve static dashboard assets (HTML/CSS/JS/fonts and `/illustrations/*.svg`) without requiring
+/// a database path, after enforcing the Host and `sec-fetch-site` checks. Returns `None` for
+/// non-static or non-GET routes so the caller can forward them to `handle_request`.
+pub fn serve_public(
+    mut app: DashboardApp,
+    req: WebRequest,
+) -> Option<WebResponse> needs { std.sys.Env, std.sys.Fs } {
+    if !host_allowed(app.hosts, req.headers) {
+        return .Some(error_resp(403))
+    }
+    if !(req.method is http.Method.Get) {
+        return .None
+    }
+    let path = req.path
+    if path.starts_with("/illustrations/") && path.ends_with(".svg") {
+        let slug = path[15..path.len() - 4].clone()
+        return match cached_svg(mut app, slug) {
+            .Some((bytes, gz)) => .Some(reply_cached(
+                req.headers,
+                move bytes,
+                move gz,
+                "image/svg+xml",
+                "private, max-age=86400",
+                .None,
+                .None,
+            ))
+            .None => .Some(error_resp(404))
+        }
+    }
+    if app.assets.lookup(path) is .Some(a) {
+        let cc = if path != "/" && query_param(req.query, "v") == .Some(a.hash) {
+            "public, max-age=31536000, immutable"
+        } else {
+            "no-cache, must-revalidate"
+        }
+        return .Some(reply_cached(req.headers, move a.body, move a.gzip, a.mime, cc, .None, a.csp))
+    }
+    .None
+}
+
+priv fn div_euclid_60(s: i64) -> i64 {
+    let q = s / 60
+    let r = s % 60
+    if r < 0 { q - 1 } else { q }
+}
+
+priv fn ensure_cached_snapshot(
+    mut app: DashboardApp,
+    kind: str,
+    now: gymclaw.time.Ts,
+) needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+    let minute = div_euclid_60(now.unix_secs())
+    if app.snap_probe.is_none() {
+        app.snap_probe = .Some(gymclaw.db.open_readonly(app.db_path)?)
+    }
+    let version = match app.snap_probe {
+        .Some(p) => p.query_i64("PRAGMA data_version", [])?
+        .None => -1
+    }
+    if kind == "state" {
+        if app.snap_state is .Some(snap) {
+            if snap.data_version == version && snap.minute == minute {
+                return
+            }
+        }
+    } else {
+        if app.snap_today is .Some(snap) {
+            if snap.data_version == version && snap.minute == minute {
+                return
+            }
+        }
+    }
+    let pre_version = match app.snap_probe {
+        .Some(p) => p.query_i64("PRAGMA data_version", [])?
+        .None => -1
+    }
+    let body = if kind == "state" {
+        match app.snap_probe {
+            .Some(p) => gymclaw.web.state.snapshot_cached(mut app.state_cache, p, app.db_path, now)?
+            .None => fail gymclaw.error.db("snapshot probe missing")
+        }
+    } else {
+        match app.snap_probe {
+            .Some(p) => std.bytes.of_str(gymclaw.web.state.today_snapshot(p, now)?.encode())
+            .None => fail gymclaw.error.db("snapshot probe missing")
+        }
+    }
+    let tag = short_hash(etag_seed(body))
+    let gz: Option<Vec<u8>> = if body.len() >= 256 {
+        .Some(std.compress.gzip.compress(body))
+    } else {
+        .None
+    }
+    let snap = CachedSnapshot {
+        body: move body
+        gzip: move gz
+        tag: move tag
+        data_version: pre_version
+        minute: minute
+    }
+    if kind == "state" {
+        app.snap_state = .Some(move snap)
+    } else {
+        app.snap_today = .Some(move snap)
+    }
+}
+
+priv fn validate_post_tool(tool: str, args: std.json.Value) -> bool {
+    if tool == "template_edit_exercise" {
+        return targets_only(args)
+    }
+    if tool == "set_edit" {
+        let forbidden: Vec<str> = ["warmup", "exercise", "delete"]
+        for i in 0..forbidden.len() {
+            let v = try { args.get(forbidden[i])? } catch { _ => gymclaw.json_util.null_val() }
+            if !v.is_null() {
+                return false
+            }
+        }
+        return true
+    }
+    if tool == "body_log" {
+        let entries = try { args.get("entries")? } catch { _ => gymclaw.json_util.null_val() }
+        match entries {
+            .List { items } => {
+                if items.len() != 1 {
+                    return false
+                }
+                match items[0] {
+                    .Object { keys, values: _ } => return keys.len() == 1 && keys[0] == "kg"
+                    _ => return false
+                }
+            }
+            _ => return false
+        }
+    }
+    if tool == "profile_update" {
+        let changes = try { args.get("changes")? } catch { _ => gymclaw.json_util.null_val() }
+        match changes {
+            .Object { keys, values: _ } => {
+                if keys.len() == 0 {
+                    return false
+                }
+                for i in 0..keys.len() {
+                    if !is_profile_field(keys[i]) {
+                        return false
+                    }
+                }
+                return true
+            }
+            _ => return false
+        }
+    }
+    if tool == "runtime_resume" {
+        let cp = try { args.get("crowd_polling")? } catch { _ => gymclaw.json_util.null_val() }
+        if !cp.is_null() {
+            return false
+        }
+    }
+    true
+}
+
+priv fn run_post_write(
+    app: DashboardApp,
+    tool: str,
+    args: std.json.Value,
+    now: gymclaw.time.Ts,
+) -> std.json.Value needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+    let db = gymclaw.db.open(app.db_path)?
+    defer db.close()
+    let recipient: Option<str> = match app.auth {
+        .Some(a) => {
+            let s = ""
+            std.text.push_i64(mut s, a.owner_id)
+            .Some(move s)
+        }
+        .None => .None
+    }
+    gymclaw.db.in_tx(db) {
+        let request_id = "dashboard:${gymclaw.db.new_id()}"
+        if tool == "coach" {
+            let view = if gymclaw.json_util.get_str(args, "start_template") is .Some(tid) {
+                gymclaw.domain.coach.app.app_start_template(db, tid, now, request_id)?
+            } else {
+                let data = gymclaw.json_util.get_str(args, "data") ?? ""
+                gymclaw.domain.coach.app.app_tap(db, data, now, request_id)?
+            }
+            gymclaw.json_util.obj_val([("ack", gymclaw.json_util.opt_str_val(view.ack))])
+        } else {
+            let cx = gymclaw.tools.Ctx.new(db, now, request_id, app.data_dir, recipient)
+            let res = gymclaw.tools.call(mut cx, tool, args)?
+            if tool == "set_edit" {
+                let set_id = gymclaw.json_util.get_str(args, "set_id") ?? ""
+                gymclaw.domain.coach.app.app_fixed(db, set_id, now)?
+            }
+            res
+        }
+    }?
+}
+
+/// Handle one dashboard HTTP request against `app`.
+pub fn handle_request(
+    mut app: DashboardApp,
+    req: WebRequest,
+    now: gymclaw.time.Ts,
+) -> WebResponse needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } {
+    if serve_public(mut app, req) is .Some(resp) {
+        return resp
+    }
+    if req.method is http.Method.Post {
+        if !authorized(app.auth, req.headers, req.query, false, now) {
+            return error_resp(401)
+        }
+        if !req.path.starts_with("/api/") {
+            return error_resp(404)
+        }
+        let tool = req.path[5..req.path.len()].clone()
+        if tool != "coach" && !is_dashboard_tool(tool) {
+            return error_resp(404)
+        }
+        let is_json = match get_header(req.headers, "content-type") {
+            .Some(ct) => ct.starts_with("application/json")
+            .None => false
+        }
+        let same_origin = match get_header(req.headers, "sec-fetch-site") {
+            .Some(s) => s == "same-origin"
+            .None => true
+        }
+        if !is_json || !same_origin {
+            return error_resp(403)
+        }
+        if req.body.len() > 8192 {
+            return error_resp(413)
+        }
+        let args = try { std.json.Value.parse_bytes(req.body)? } catch { _ => return error_resp(400) }
+        if !validate_post_tool(tool, args) {
+            return error_resp(403)
+        }
+        return try {
+            let data = run_post_write(app, tool, args, now)?
+            reply(200, std.bytes.of_str(data.encode()), "application/json")
+        } catch {
+            gymclaw.error.Error.Domain { code, message } => {
+                let err_val = gymclaw.error.domain(code, message)
+                reply(400, std.bytes.of_str(err_val.to_json_str()), "application/json")
+            }
+            _ => error_resp(503)
+        }
+    }
+    if !(req.method is http.Method.Get) {
+        return error_resp(405)
+    }
+    let path = req.path
+    if path.starts_with("/calendar/") && path.ends_with(".ics") {
+        let token = path[10..path.len() - 4].clone()
+        return try {
+            let db = gymclaw.db.open_readonly(app.db_path)?
+            defer db.close()
+            let .Some(expected) = gymclaw.domain.profile.ics_token(db)? else {
+                return error_resp(404)
+            }
+            if !std.crypto.ct_eq(std.bytes.of_str(expected), std.bytes.of_str(token)) {
+                return error_resp(404)
+            }
+            let ics = render_ics(db, now)?
+            reply(200, std.bytes.of_str(ics), "text/calendar")
+        } catch {
+            _ => error_resp(503)
+        }
+    }
+    if (path.starts_with("/api/") || path == "/export.csv") && !authorized(app.auth, req.headers, req.query, path == "/export.csv", now) {
+        return error_resp(401)
+    }
+    if path == "/api/state" || path == "/api/today" {
+        let kind = if path == "/api/state" { "state" } else { "today" }
+        return try {
+            ensure_cached_snapshot(mut app, kind, now)?
+            if kind == "state" {
+                match app.snap_state {
+                    .Some(snap) => {
+                        let gz_clone: Option<Vec<u8>> = match snap.gzip {
+                            .Some(g) => .Some(g.clone())
+                            .None => .None
+                        }
+                        reply_cached(
+                            req.headers,
+                            snap.body.clone(),
+                            move gz_clone,
+                            "application/json",
+                            "private, no-cache, must-revalidate",
+                            .Some(std.bytes.of_str(snap.tag)),
+                            .None,
+                        )
+                    }
+                    .None => error_resp(503)
+                }
+            } else {
+                match app.snap_today {
+                    .Some(snap) => {
+                        let gz_clone: Option<Vec<u8>> = match snap.gzip {
+                            .Some(g) => .Some(g.clone())
+                            .None => .None
+                        }
+                        reply_cached(
+                            req.headers,
+                            snap.body.clone(),
+                            move gz_clone,
+                            "application/json",
+                            "private, no-cache, must-revalidate",
+                            .Some(std.bytes.of_str(snap.tag)),
+                            .None,
+                        )
+                    }
+                    .None => error_resp(503)
+                }
+            }
+        } catch {
+            _ => error_resp(503)
+        }
+    }
+    if path == "/api/live" {
+        return try {
+            let db = gymclaw.db.open_readonly(app.db_path)?
+            defer db.close()
+            let body = std.bytes.of_str(gymclaw.web.state.live_snapshot(db, now)?.encode())
+            let tag = short_hash(etag_seed(body))
+            reply_cached(
+                req.headers,
+                move body,
+                .None,
+                "application/json",
+                "private, no-cache, must-revalidate",
+                .Some(std.bytes.of_str(tag)),
+                .None,
+            )
+        } catch {
+            _ => error_resp(503)
+        }
+    }
+    if path == "/export.csv" {
+        return try {
+            let db = gymclaw.db.open_readonly(app.db_path)?
+            defer db.close()
+            let csv = gymclaw.domain.import.export_csv(db)?
+            let resp = reply(200, std.bytes.of_str(csv), "text/csv")
+            resp.headers.push(("content-disposition", "attachment; filename=\"gymclaw-sets.csv\""))
+            resp
+        } catch {
+            _ => error_resp(503)
+        }
+    }
+    if path == "/api/catalog" {
+        if app.catalog_cache.is_none() {
+            ensure_illus_catalog(mut app)
+            let items = match app.illus_catalog {
+                .Some(cat) => gymclaw.web.state.catalog_from(cat)
+                .None => []
+            }
+            let val = gymclaw.json_util.list_val(move items)
+            let b = std.bytes.of_str(val.encode())
+            let g: Option<Vec<u8>> = if b.len() >= 256 {
+                .Some(std.compress.gzip.compress(b))
+            } else {
+                .None
+            }
+            app.catalog_cache = .Some((move b, move g))
+        }
+        return match app.catalog_cache {
+            .Some((b, g)) => {
+                let gz_clone: Option<Vec<u8>> = match g {
+                    .Some(gv) => .Some(gv.clone())
+                    .None => .None
+                }
+                reply_cached(req.headers, b.clone(), move gz_clone, "application/json", "private, max-age=86400", .None, .None)
+            }
+            .None => error_resp(503)
+        }
+    }
+    error_resp(404)
+}
+
+priv fn slice_bytes(rx: [u8], span: std.bytes.Span) -> Vec<u8> {
+    let off = span.off.to_u64()
+    let len = span.len.to_u64()
+    let out: Vec<u8> = Vec.with_capacity(len)
+    let end = if off + len <= rx.len { off + len } else { rx.len }
+    for i in off..end {
+        out.push(rx[i])
+    }
+    out
+}
+
+priv fn wire_to_web_request(req: http.WireRequest, rx: [u8]) -> WebRequest {
+    let target_bytes = slice_bytes(rx, req.head.target)
+    let target = try { std.text.from_utf8(target_bytes)? } catch { _ => "/" }
+    let (path, query): (str, Option<str>) = match split_once(target, "?") {
+        .Some((p, q)) => (p, .Some(q))
+        .None => (target, .None)
+    }
+    let hdr_bytes = slice_bytes(rx, req.head.headers)
+    let hdr_str = try { std.text.from_utf8(hdr_bytes)? } catch { _ => "" }
+    let headers: Vec<(str, str)> = []
+    let lines = hdr_str.split("\r\n")
+    for i in 0..lines.len() {
+        let line = lines[i]
+        if line.is_empty() {
+            continue
+        }
+        if split_once(line, ":") is .Some((k, v)) {
+            headers.push((k.trim(), v.trim()))
+        }
+    }
+    let body = slice_bytes(rx, req.body)
+    WebRequest {
+        method: req.head.method
+        path: move path
+        query: move query
+        headers: move headers
+        body: move body
+    }
+}
+
+priv layer DashboardConnHandler(
+    db_path: str,
+    data_dir: str,
+    hosts: Vec<str>,
+    auth: Option<WebAuth>,
+): http.ConnHandler needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } {
+    let assets: Map<str, PreparedAsset> = build_prepared_assets()
+    fn check_head(_head: http.RequestHead, _rx: [u8], _date: [u8], mut _tx: std.bytes.Bytes) -> bool {
+        true
+    }
+    fn handle(req: http.WireRequest, rx: [u8], date: [u8], close: bool, mut tx: std.bytes.Bytes) {
+        let wreq = wire_to_web_request(req, rx)
+        let now = gymclaw.time.Ts.now()
+        // Fast path for static assets without copying the prebuilt asset map.
+        if (wreq.method is http.Method.Get) && host_allowed(hosts, wreq.headers) {
+            if assets.lookup(wreq.path) is .Some(a) {
+                let cc = if wreq.path != "/" && query_param(wreq.query, "v") == .Some(a.hash) {
+                    "public, max-age=31536000, immutable"
+                } else {
+                    "no-cache, must-revalidate"
+                }
+                let resp = reply_cached(wreq.headers, move a.body, move a.gzip, a.mime, cc, .None, a.csp)
+                let mode = if req.head.method is http.Method.Head { http.BodyMode.HeadOnly } else { http.BodyMode.Full }
+                http.write_response(mut tx, resp.to_http_response(), date, close, mode)
+                return
+            }
+        }
+        let hosts_copy: Vec<str> = []
+        for i in 0..hosts.len() {
+            hosts_copy.push(hosts[i].clone())
+        }
+        let auth_copy: Option<WebAuth> = match auth {
+            .Some(a) => .Some(WebAuth { bot_token: a.bot_token.clone(), owner_id: a.owner_id })
+            .None => .None
+        }
+        let empty_assets: Map<str, PreparedAsset> = Map.new()
+        let app = DashboardApp.with_assets(db_path, data_dir, move hosts_copy, move auth_copy, move empty_assets)
+        defer app.close()
+        let resp = handle_request(mut app, wreq, now)
+        let mode = if req.head.method is http.Method.Head { http.BodyMode.HeadOnly } else { http.BodyMode.Full }
+        http.write_response(mut tx, resp.to_http_response(), date, close, mode)
+    }
+}
+
+priv fn parse_addr(addr: str) -> (u32, u16) fails { gymclaw.error.Error } {
+    let .Some((host_str, port_str)) = split_once(addr, ":") else {
+        fail gymclaw.error.io_err("invalid listen address: $addr")
+    }
+    let port_u64 = try { std.num.parse_u64(port_str)? } catch { _ => fail gymclaw.error.io_err("invalid port: $port_str") }
+    if port_u64 > 65535 {
+        fail gymclaw.error.io_err("port out of range: $port_str")
+    }
+    let ip_u32 = match http.parse_ip(host_str) {
+        .Some(http.Ip.V4 { addr: ip }) => ip
+        _ => fail gymclaw.error.io_err("expected IPv4 listen address: $host_str")
+    }
+    (ip_u32, port_u64.to_u16())
+}
+
+/// Serve the dashboard on `addr` (`"127.0.0.1:8766"`). Requests whose `Host` isn't loopback or
+/// `allowed_host` are rejected with 403.
+pub fn serve(
+    addr: str,
+    allowed_host: str,
+    db_path: str,
+    data_dir: str,
+    auth: Option<WebAuth>,
+) needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Poll, gymclaw.db.sqlite.Sqlite3, std.Unsafe } fails { gymclaw.error.Error } {
+    let (ip_u32, port) = parse_addr(addr)?
+    let port_str = ""
+    std.text.push_u64(mut port_str, port.to_u64())
+    let hosts: Vec<str> = ["127.0.0.1:$port_str", "localhost:$port_str", allowed_host.clone()]
+    let listener = try { http.listen_on(ip_u32, port)? } catch { e => fail gymclaw.error.io_err("dashboard listen: $e") }
+    defer { try { std.sys.Net.close(move listener)? } catch { _ => {} } }
+    try { std.sys.Net.set_nonblocking(listener, true)? } catch { e => fail gymclaw.error.io_err("dashboard nonblocking: $e") }
+    let lraw = listener.borrow().raw_fd()
+    let config = http.Config { max_body: 65536 }
+    let reactor = try { http.Reactor.open(config, lraw, 256)? } catch { e => fail gymclaw.error.io_err("dashboard reactor: $e") }
+    let transport = http.SocketTransport { listener: lraw }
+    defer reactor.close_sockets(transport)
+    let dates = http.DateCache.new()
+    provide { DashboardConnHandler(db_path, data_dir, hosts, auth) } {
+        while true {
+            let now_ms = std.sys.Clock.now() / 1_000_000
+            try { reactor.wait(now_ms)? } catch { e => fail gymclaw.error.io_err("dashboard wait: $e") }
+            let d = dates.header(std.time.Timestamp { ns: std.time.wall_ns() })
+            let now = http.Now { ms: now_ms, date: d }
+            try { http.Reactor.dispatch_handler_service_sockets(mut reactor, transport, now)? } catch { e => fail gymclaw.error.io_err("dashboard dispatch: $e") }
+        }
+    }
+}
+
+// ---------- Tests ----------
+
+priv fn test_req(
+    mut app: DashboardApp,
+    method: http.Method,
+    uri: str,
+    host: str,
+    hdrs: [(str, str)],
+    body: str,
+) -> WebResponse needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } {
+    let (path, query): (str, Option<str>) = match split_once(uri, "?") {
+        .Some((p, q)) => (p, .Some(q))
+        .None => (uri.clone(), .None)
+    }
+    let all_hdrs: Vec<(str, str)> = [("host", host.clone())]
+    for i in 0..hdrs.len() {
+        all_hdrs.push((hdrs[i].0.clone(), hdrs[i].1.clone()))
+    }
+    let wreq = WebRequest {
+        method: method
+        path: move path
+        query: move query
+        headers: move all_hdrs
+        body: std.bytes.of_str(body)
+    }
+    handle_request(mut app, wreq, gymclaw.time.Ts.now())
+}
+
+priv fn test_post(
+    mut app: DashboardApp,
+    path: str,
+    body: str,
+    site: str,
+) -> WebResponse needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, std.Unsafe } {
+    test_req(
+        mut app,
+        http.Method.Post,
+        path,
+        "gym.example",
+        [("content-type", "application/json"), ("sec-fetch-site", site.clone())],
+        body,
+    )
+}
+
+priv fn body_str(resp: WebResponse) -> str {
+    try { std.text.from_utf8(resp.body)? } catch { _ => "" }
+}
+
+priv fn sign_init_data(bot_token: str, user_id: i64, auth_date: i64) -> str {
+    let uid = ""
+    std.text.push_i64(mut uid, user_id)
+    let ad = ""
+    std.text.push_i64(mut ad, auth_date)
+    let user = "{\"id\":$uid}"
+    let secret = arr32_to_vec(std.crypto.hmac_sha256(std.bytes.of_str("WebAppData"), std.bytes.of_str(bot_token)))
+    let check = "auth_date=$ad\nuser=$user"
+    let hash = std.enc.hex_str(arr32_to_vec(std.crypto.hmac_sha256(secret, std.bytes.of_str(check))))
+    let enc = user.replace("{", "%7B").replace("}", "%7D").replace("\"", "%22").replace(":", "%3A")
+    "auth_date=$ad&user=$enc&hash=$hash"
+}
+
+test "telegram init data auth and ics export" {
+    provide { std.sys.Host, gymclaw.db.sqlite.Sqlite3, std.Unsafe } {
+        let tmp = std.r#test.TempDir.with_prefix("gymclaw-web-auth-")?
+        defer { try { tmp.close()? } catch { _ => {} } }
+        let db_path = std.path.join(tmp.path(), "gym.db")
+        let db = gymclaw.db.open(db_path)?
+        defer db.close()
+        gymclaw.db.migrate(db)?
+        let _ = gymclaw.domain.profile.get_profile(db)?
+        let .Some(token) = gymclaw.domain.profile.ics_token(db)? else {
+            assert(false)
+            return
+        }
+        let now = gymclaw.time.Ts.now()
+        let _ = db.execute(
+            "INSERT INTO planned_session (id, week_id, workout_template_id, status, planned_start_at, planned_end_at, prep_start_at, leave_home_at, user_locked, source_revision, created_at, updated_at, workout_plan_json) VALUES ('ps1', '2026-11-16', NULL, 'COMMITTED', ?1, ?2, ?1, ?1, 0, 1, ?1, ?1, '{\"template\":{\"name\":\"Push\"}}')",
+            [gymclaw.db.sqlite.val_ts(now), gymclaw.db.sqlite.val_ts(now.mins(60))],
+        )?
+
+        let auth = WebAuth { bot_token: "123:secret", owner_id: 42 }
+        let auth_check = WebAuth { bot_token: "123:secret", owner_id: 42 }
+        let app = DashboardApp.new(db_path, tmp.path(), move ["127.0.0.1:8766", "gym.example"], move .Some(auth))
+        defer app.close()
+        assert(test_req(mut app, http.Method.Get, "/api/state", "gym.example", [], "").status == 401)
+        assert(test_req(mut app, http.Method.Get, "/api/state", "127.0.0.1:8766", [], "").status == 401)
+
+        let now_sec = now.unix_secs()
+        let valid = sign_init_data("123:secret", 42, now_sec)
+        let wrong = sign_init_data("123:secret", 99, now_sec)
+        assert(test_req(mut app, http.Method.Get, "/api/state", "gym.example", [("x-telegram-init-data", valid.clone())], "").status == 200)
+        assert(test_req(mut app, http.Method.Get, "/api/state", "gym.example", [("x-telegram-init-data", wrong)], "").status == 401)
+
+        let expired = sign_init_data("123:secret", 42, now_sec - 90000)
+        let tampered = valid.replace("42", "43")
+        assert(!verify_telegram_init_data(expired, auth_check, now, 86400))
+        assert(!verify_telegram_init_data(tampered, auth_check, now, 86400))
+        assert(verified_telegram_user_id(valid, "123:secret", now, 86400) == .Some(42))
+
+        // ICS feed authenticates via its secret token without initData.
+        assert(test_req(mut app, http.Method.Get, "/calendar/wrong.ics", "gym.example", [], "").status == 404)
+        let ics = test_req(mut app, http.Method.Get, "/calendar/$token.ics", "gym.example", [], "")
+        assert(ics.status == 200)
+        let ics_body = body_str(ics)
+        assert(ics_body.contains("BEGIN:VCALENDAR"))
+        assert(ics_body.contains("SUMMARY:Push"))
+    }
+}
+
+test "allowed host and same origin csrf guards" {
+    provide { std.sys.Host, gymclaw.db.sqlite.Sqlite3, std.Unsafe } {
+        let tmp = std.r#test.TempDir.with_prefix("gymclaw-web-guard-")?
+        defer { try { tmp.close()? } catch { _ => {} } }
+        let db_path = std.path.join(tmp.path(), "gym.db")
+        let db = gymclaw.db.open(db_path)?
+        defer db.close()
+        gymclaw.db.migrate(db)?
+        let app = DashboardApp.new(db_path, tmp.path(), move ["gym.example"], move .None)
+        defer app.close()
+
+        assert(test_req(mut app, http.Method.Get, "/api/state", "gym.example", [], "").status == 200)
+        assert(test_req(mut app, http.Method.Get, "/api/state", "evil.example", [], "").status == 403)
+        let index = test_req(mut app, http.Method.Get, "/", "gym.example", [], "")
+        assert(index.status == 200)
+        let csp = index.header("content-security-policy") ?? ""
+        assert(csp.contains("frame-ancestors https://web.telegram.org"))
+
+        let bad_paths: Vec<str> = ["/../README.md", "/illustrations/../../README.svg", "/unknown"]
+        for i in 0..bad_paths.len() {
+            assert(test_req(mut app, http.Method.Get, bad_paths[i], "gym.example", [], "").status == 404)
+        }
+        assert(test_req(mut app, http.Method.Post, "/api/state", "gym.example", [], "").status == 404)
+
+        let pub_ok = serve_public(mut app, WebRequest { method: http.Method.Get, path: "/", query: .None, headers: [("host", "gym.example")], body: [] })
+        assert(pub_ok is .Some(r) && r.status == 200)
+        let pub_bad = serve_public(mut app, WebRequest { method: http.Method.Get, path: "/", query: .None, headers: [("host", "evil.example")], body: [] })
+        assert(pub_bad is .Some(r) && r.status == 403)
+        let pub_api = serve_public(mut app, WebRequest { method: http.Method.Get, path: "/api/state", query: .None, headers: [("host", "gym.example")], body: [] })
+        assert(pub_api.is_none())
+
+        assert(test_post(mut app, "/api/note_add", "{\"kind\":\"owner\",\"text\":\"hi\"}", "cross-site").status == 403)
+        assert(test_req(mut app, http.Method.Post, "/api/note_add", "gym.example", [("content-type", "text/plain"), ("sec-fetch-site", "same-origin")], "{\"kind\":\"owner\",\"text\":\"hi\"}").status == 403)
+        assert(test_post(mut app, "/api/sql_query", "{\"sql\":\"SELECT 1\"}", "same-origin").status == 404)
+    }
+}
+
+test "dashboard tool and field allowlists with rollback" {
+    provide { std.sys.Host, gymclaw.db.sqlite.Sqlite3, std.Unsafe } {
+        let tmp = std.r#test.TempDir.with_prefix("gymclaw-web-tools-")?
+        defer { try { tmp.close()? } catch { _ => {} } }
+        let db_path = std.path.join(tmp.path(), "gym.db")
+        let db = gymclaw.db.open(db_path)?
+        defer db.close()
+        gymclaw.db.migrate(db)?
+        let app = DashboardApp.new(db_path, tmp.path(), move ["gym.example"], move .None)
+        defer app.close()
+
+        // Notes & extensions are allowlisted; invalid args hit tool validation (400), not 403/404.
+        assert(test_post(mut app, "/api/note_add", "{\"kind\":\"owner\",\"text\":\"Weighs in on Sundays\"}", "same-origin").status == 200)
+        assert(test_post(mut app, "/api/note_edit", "{\"id\":99,\"text\":\"x\"}", "same-origin").status == 400)
+        assert(test_post(mut app, "/api/extension_edit", "{\"id\":99}", "same-origin").status == 400)
+        let notes = gymclaw.tools.meta.active_notes(db, gymclaw.time.Ts.now())?
+        assert(notes.len() == 1 && notes[0].text == "Weighs in on Sundays")
+
+        // Targets: only target fields on the named variant; mid-tx abort rolls back cleanly.
+        let legs_json = gymclaw.json_util.parse("""
+        {
+            "id": "legs",
+            "name": "Legs",
+            "source": "user",
+            "exercises": [
+                {"id": "leg-press", "name": "Leg press", "role": "legs", "guide_id": "leg-press", "target_weight": 85.0},
+                {"id": "leg-press-45", "name": "Leg press (45°)", "role": "legs", "guide_id": "leg-press", "target_weight": 140.0}
+            ]
+        }
+        """)?
+        let legs = gymclaw.domain.templates.TemplateDef.from_json(legs_json)?
+        let _ = gymclaw.domain.templates.upsert_template(db, legs)?
+
+        let bad_changes: Vec<str> = ["{\"id\":\"x\"}", "{\"guide_id\":null}", "{\"name\":\"Squat\"}"]
+        for i in 0..bad_changes.len() {
+            let payload = "{\"template_id\":\"legs\",\"exercise\":\"Leg press (45°)\",\"changes\":${bad_changes[i]}}"
+            assert(test_post(mut app, "/api/template_edit_exercise", payload, "same-origin").status == 403)
+        }
+        assert(test_post(mut app, "/api/template_edit_exercise", "{\"template_id\":\"legs\",\"exercise\":\"Leg press (45°)\",\"changes\":{},\"position\":0}", "same-origin").status == 403)
+        assert(test_post(mut app, "/api/template_edit_exercise", "{\"template_id\":\"legs\",\"exercise\":\"Leg press (45°)\",\"changes\":{\"target_weight\":150,\"rest_seconds\":null}}", "same-origin").status == 200)
+        let updated = gymclaw.domain.templates.get_template(db, "legs")?
+        assert(updated.exercises[0].target_weight == 85.0)
+        assert(updated.exercises[1].target_weight == 150.0)
+
+        let now = gymclaw.time.Ts.now()
+        let _ = db.execute(
+            "INSERT INTO planned_session (id, week_id, workout_template_id, status, planned_start_at, planned_end_at, prep_start_at, leave_home_at, user_locked, source_revision, created_at, updated_at, workout_plan_json) VALUES ('ps-rb', '2026-11-16', 'legs', 'TENTATIVE', ?1, ?2, ?1, ?1, 0, 1, ?1, ?1, '{}')",
+            [gymclaw.db.sqlite.val_ts(now), gymclaw.db.sqlite.val_ts(now.mins(60))],
+        )?
+        db.execute_batch("CREATE TRIGGER fail BEFORE UPDATE ON planned_session BEGIN SELECT RAISE(ABORT, 'disk full'); END")?
+        let failed = test_post(mut app, "/api/template_edit_exercise", "{\"template_id\":\"legs\",\"exercise\":\"Leg press (45°)\",\"changes\":{\"target_weight\":160}}", "same-origin")
+        assert(failed.status == 503 || failed.status == 400)
+        assert(gymclaw.domain.templates.get_template(db, "legs")?.exercises[1].target_weight == 150.0)
+
+        // Field guards on body_log, runtime_resume, profile_update, and set_edit.
+        assert(test_post(mut app, "/api/body_log", "{\"entries\":[{\"kg\":80,\"photo\":\"/etc/passwd\"}]}", "same-origin").status == 403)
+        assert(test_post(mut app, "/api/body_log", "{\"entries\":[{\"kg\":80.5}]}", "same-origin").status == 200)
+        assert(test_post(mut app, "/api/runtime_resume", "{\"owner_asked\":true,\"crowd_polling\":true}", "same-origin").status == 403)
+        assert(test_post(mut app, "/api/profile_update", "{\"changes\":{\"weekly_target_sessions\":5}}", "same-origin").status == 403)
+        assert(test_post(mut app, "/api/profile_update", "{\"changes\":{\"weight_unit\":\"lb\",\"timezone\":\"America/New_York\"}}", "same-origin").status == 200)
+        assert(test_post(mut app, "/api/set_edit", "{\"set_id\":\"x\",\"delete\":true}", "same-origin").status == 403)
+    }
+}
+
+test "gzip etag immutable assets and today endpoint" {
+    provide { std.sys.Host, gymclaw.db.sqlite.Sqlite3, std.Unsafe } {
+        let tmp = std.r#test.TempDir.with_prefix("gymclaw-web-gz-")?
+        defer { try { tmp.close()? } catch { _ => {} } }
+        let db_path = std.path.join(tmp.path(), "gym.db")
+        let db = gymclaw.db.open(db_path)?
+        defer db.close()
+        gymclaw.db.migrate(db)?
+        let app = DashboardApp.new(db_path, tmp.path(), move ["gym.example"], move .None)
+        defer app.close()
+
+        let res = test_req(mut app, http.Method.Get, "/", "gym.example", [("accept-encoding", "gzip, deflate")], "")
+        assert(res.status == 200)
+        assert(res.header("content-encoding") == .Some("gzip"))
+        assert(res.header("vary") == .Some("Accept-Encoding"))
+        let etag = res.header("etag") ?? ""
+        assert(!etag.is_empty())
+        assert(test_req(mut app, http.Method.Get, "/", "gym.example", [("if-none-match", etag)], "").status == 304)
+
+        let index_res = test_req(mut app, http.Method.Get, "/", "gym.example", [], "")
+        let csp = index_res.header("content-security-policy") ?? ""
+        assert(csp.contains("style-src 'self' 'sha256-"))
+        assert(csp.contains("script-src 'self' 'sha256-"))
+        assert(!csp.contains("unsafe-inline"))
+        let html = body_str(index_res)
+        assert(html.contains("<style>") && !html.contains("href=\"/styles.css\""))
+        assert(html.contains("<script>") && !html.contains("src=\"/app.js\""))
+        assert(html.contains("telegram-web-app.js?59\" async"))
+
+        let font_idx = html.find("/fonts/DM-Sans.woff2?v=")?
+        let rest_font = html[font_idx..html.len()]
+        let end_quote = rest_font.find("'")?
+        let font_url = rest_font[0..end_quote]
+        let font = test_req(mut app, http.Method.Get, font_url, "gym.example", [], "")
+        assert(font.status == 200)
+        assert(font.header("cache-control") == .Some("public, max-age=31536000, immutable"))
+
+        let today = test_req(mut app, http.Method.Get, "/api/today", "gym.example", [], "")
+        assert(today.status == 200)
+        let today_etag = today.header("etag") ?? ""
+        let today_json = std.json.Value.parse_bytes(today.body)?
+        assert(!(try { today_json.get("days")? } catch { _ => gymclaw.json_util.null_val() }).is_null())
+        assert(!(try { today_json.get("crowd")? } catch { _ => gymclaw.json_util.null_val() }).is_null())
+        let crowd_v = try { today_json.get("crowd")? } catch { _ => gymclaw.json_util.null_val() }
+        assert(!(try { crowd_v.get("typical")? } catch { _ => gymclaw.json_util.null_val() }).is_null())
+        assert(!(try { today_json.get("previews")? } catch { _ => gymclaw.json_util.null_val() }).is_null())
+        assert(!(try { today_json.get("start_templates")? } catch { _ => gymclaw.json_util.null_val() }).is_null())
+        assert((try { today_json.get("history")? } catch { _ => gymclaw.json_util.null_val() }).is_null())
+        assert((try { today_json.get("insights")? } catch { _ => gymclaw.json_util.null_val() }).is_null())
+        assert(test_req(mut app, http.Method.Get, "/api/today", "gym.example", [("if-none-match", today_etag)], "").status == 304)
+
+        let live_res = test_req(mut app, http.Method.Get, "/api/live", "gym.example", [], "")
+        assert(live_res.status == 200)
+        let live_json = std.json.Value.parse_bytes(live_res.body)?
+        assert(live_json.is_object())
+        assert((try { live_json.get("history")? } catch { _ => gymclaw.json_util.null_val() }).is_null())
+        assert((try { live_json.get("crowd")? } catch { _ => gymclaw.json_util.null_val() }).is_null())
+
+        assert(!accepts_gzip([("accept-encoding", "br, gzip;q=0")]))
+        assert(accepts_gzip([("accept-encoding", "deflate, gzip;q=0.5")]))
+        assert(etag_matches([("if-none-match", "\"abc\", W/\"def\"")], "W/\"abc\""))
+        assert(!etag_matches([("if-none-match", "\"abc\", W/\"def\"")], "W/\"xyz\""))
+    }
+}

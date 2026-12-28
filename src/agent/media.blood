@@ -1,0 +1,274 @@
+/// Photos and image documents for the vision model; CSV documents for the history import.
+///
+/// Originals are saved under `data/media/` (EXIF intact, so tools can read the capture date for
+/// scale backfill); the model gets an upright JPEG at most `photo.MAX_EDGE` on its longest side.
+namespace gymclaw.agent.media
+
+/// Image kind from magic bytes.
+pub fn sniff(bytes: [u8]) -> Option<str> {
+    if bytes.len() >= 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF {
+        return .Some("image/jpeg")
+    }
+    if bytes.len() >= 4 && bytes[0] == 0x89 && bytes[1] == 'P' && bytes[2] == 'N' && bytes[3] == 'G' {
+        return .Some("image/png")
+    }
+    if bytes.len() >= 12
+        && bytes[0] == 'R' && bytes[1] == 'I' && bytes[2] == 'F' && bytes[3] == 'F'
+        && bytes[8] == 'W' && bytes[9] == 'E' && bytes[10] == 'B' && bytes[11] == 'P'
+    {
+        return .Some("image/webp")
+    }
+    if bytes.len() >= 4 && bytes[0] == 'G' && bytes[1] == 'I' && bytes[2] == 'F' && bytes[3] == '8' {
+        return .Some("image/gif")
+    }
+    if gymclaw.providers.photo.is_heif(bytes) {
+        return .Some("image/heic")
+    }
+    .None
+}
+
+/// Telegram's file id as a file name: only `[A-Za-z0-9_-]`.
+priv fn safe_name(unique_id: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(unique_id.len())
+    for i in 0..unique_id.len() {
+        let b = unique_id.byte(i)
+        if (b >= 'A' && b <= 'Z')
+            || (b >= 'a' && b <= 'z')
+            || (b >= '0' && b <= '9')
+            || b == '-'
+            || b == '_'
+        {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() catch { _ => "" }
+}
+
+/// Save an inbound file as `data/media/<unique id>.<ext>`.
+pub fn save(
+    data_dir: str,
+    unique_id: str,
+    bytes: [u8],
+) -> Option<gymclaw.telegram.Media> needs { std.sys.Fs } fails { gymclaw.error.Error } {
+    let Some(mime) = sniff(bytes) else { return .None }
+    let ext = if mime.starts_with("image/") {
+        mime[6..mime.len()].clone()
+    } else {
+        mime.clone()
+    }
+    let dir = std.path.join(data_dir, "media")
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+    } catch {
+        e => fail gymclaw.error.io_err("mkdir $dir failed: $e")
+    }
+    let path = std.path.join(dir, "${safe_name(unique_id)}.$ext")
+    let raw: Vec<u8> = Vec.with_capacity(bytes.len())
+    for i in 0..bytes.len() {
+        raw.push(bytes[i])
+    }
+    try {
+        std.sys.Fs.write(path, raw)?
+    } catch {
+        e => fail gymclaw.error.io_err("write $path failed: $e")
+    }
+    .Some(gymclaw.telegram.Media { path, mime })
+}
+
+/// A CSV document: another app's workout export.
+pub fn is_csv(doc: gymclaw.telegram.Document) -> bool {
+    let by_name = match doc.file_name {
+        .Some(n) => std.text.ascii_lower_str(n).ends_with(".csv")
+        .None => false
+    }
+    let by_mime = match doc.mime_type {
+        .Some(m) => m == "text/csv" || m == "text/comma-separated-values"
+        .None => false
+    }
+    by_name || by_mime
+}
+
+/// Save an inbound CSV as `data/imports/<unique id>.csv`.
+pub fn save_import(
+    data_dir: str,
+    unique_id: str,
+    bytes: [u8],
+) -> str needs { std.sys.Fs } fails { gymclaw.error.Error } {
+    let dir = std.path.join(data_dir, "imports")
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+    } catch {
+        e => fail gymclaw.error.io_err("mkdir $dir failed: $e")
+    }
+    let path = std.path.join(dir, "${safe_name(unique_id)}.csv")
+    let raw: Vec<u8> = Vec.with_capacity(bytes.len())
+    for i in 0..bytes.len() {
+        raw.push(bytes[i])
+    }
+    try {
+        std.sys.Fs.write(path, raw)?
+    } catch {
+        e => fail gymclaw.error.io_err("write $path failed: $e")
+    }
+    path
+}
+
+/// Bytes the vision model can read: JPEG, PNG and HEIC as an upright, downscaled JPEG; WebP and GIF
+/// (which `photo` doesn't decode) as is. None when a JPEG/PNG/HEIC can't be decoded.
+pub fn viewable(media: gymclaw.telegram.Media, bytes: Vec<u8>) -> Option<(str, Vec<u8>)> {
+    let converted = try {
+        let photo = gymclaw.providers.photo.to_jpeg(bytes.view_of(), gymclaw.providers.photo.MAX_EDGE)?
+        Option<(str, Vec<u8>)>.Some(("image/jpeg", photo.jpeg))
+    } catch {
+        _ => Option<(str, Vec<u8>)>.None
+    }
+    if converted is .Some(pair) {
+        return .Some(pair)
+    }
+    if media.mime == "image/webp" || media.mime == "image/gif" {
+        return .Some((media.mime.clone(), bytes.clone()))
+    }
+    .None
+}
+
+/// Text of a message's content (string or parts).
+pub fn text_of(content: std.json.Value) -> str {
+    match content {
+        .Str { value } => value.clone()
+        .List { items } => {
+            let parts: Vec<str> = []
+            for i in 0..items.len() {
+                if gymclaw.json_util.get_str(items[i], "text") is .Some(t) {
+                    parts.push(move t)
+                }
+            }
+            std.text.join(parts, "\n")
+        }
+        _ => ""
+    }
+}
+
+priv fn replace_content(msg: std.json.Value, new_content: std.json.Value) -> std.json.Value {
+    gymclaw.json_util.merge_objects(
+        msg,
+        gymclaw.json_util.obj_val([("content", new_content.clone())]),
+    )
+}
+
+/// Attach this turn's images to the last owner message, each distinct picture once (the same
+/// screenshot sent twice costs vision tokens twice and reads as two pages). Returns how many the
+/// model will see.
+pub fn attach(
+    mut messages: Vec<std.json.Value>,
+    images: [gymclaw.telegram.Media],
+) -> u64 needs { std.sys.Fs } {
+    if images.is_empty() || messages.is_empty() {
+        return 0
+    }
+    let last_idx: Option<u64> = .None
+    let idx = messages.len()
+    while idx > 0 {
+        idx -= 1
+        if gymclaw.json_util.get_str(messages[idx], "role") == .Some("user") {
+            last_idx = .Some(idx)
+            break
+        }
+    }
+    let Some(target) = last_idx else { return 0 }
+    let existing_text = match messages[target].get_view("content") {
+        .Some(c) => text_of(c.to_owned())
+        .None => ""
+    }
+    let parts: Vec<std.json.Value> = [
+        gymclaw.json_util.obj_val([
+            ("type", gymclaw.json_util.str_val("text")),
+            ("text", gymclaw.json_util.str_val(existing_text)),
+        ]),
+    ]
+    let shown: u64 = 0
+    let seen: Set<str> = Set.new()
+    for i in 0..images.len() {
+        let media = images[i]
+        let read_opt = try {
+            Option<Vec<u8>>.Some(std.sys.Fs.read(media.path)?)
+        } catch {
+            _ => Option<Vec<u8>>.None
+        }
+        let Some(bytes) = read_opt else { continue }
+        let digest = std.enc.hex_32(std.crypto.sha256(bytes.view_of()))
+        if !seen.insert(move digest) {
+            continue
+        }
+        match viewable(media, bytes) {
+            .Some((mime, raw)) => {
+                let data = std.enc.base64_str(raw.view_of(), std.enc.Base64.Standard)
+                parts.push(gymclaw.json_util.obj_val([
+                    ("type", gymclaw.json_util.str_val("image_url")),
+                    ("image_url", gymclaw.json_util.obj_val([
+                        ("url", gymclaw.json_util.str_val("data:$mime;base64,$data")),
+                    ])),
+                ]))
+                shown += 1
+            }
+            .None => {
+                parts.push(gymclaw.json_util.obj_val([
+                    ("type", gymclaw.json_util.str_val("text")),
+                    ("text", gymclaw.json_util.str_val("(Image ${media.path} could not be decoded for viewing.)")),
+                ]))
+            }
+        }
+    }
+    if parts.len() > 1 {
+        messages[target] = replace_content(messages[target], gymclaw.json_util.list_val(move parts))
+    }
+    shown
+}
+
+test "photos reach the model upright" {
+    provide { std.sys.Host } {
+        let offset_jpg = std.sys.Fs.read("src/providers/testdata/photo/offset.jpg")?
+        let m_jpg = gymclaw.telegram.Media { path: "", mime: "image/jpeg" }
+        let Some((mime, jpeg)) = viewable(m_jpg, offset_jpg) else {
+            assert false
+            return
+        }
+        let shown = gymclaw.providers.photo.to_jpeg(jpeg.view_of(), gymclaw.providers.photo.MAX_EDGE)?
+        assert mime == "image/jpeg"
+        assert shown.width == 48u32
+        assert shown.height == 64u32
+
+        let m_gif = gymclaw.telegram.Media { path: "", mime: "image/gif" }
+        let Some((gif_mime, _)) = viewable(m_gif, std.bytes.of_str("GIF89a")) else {
+            assert false
+            return
+        }
+        assert gif_mime == "image/gif"
+
+        assert viewable(m_jpg, [0xFFu8, 0xD8u8, 0xFFu8, 0u8]) is .None
+    }
+}
+
+test "attach deduplicates identical images and encodes data urls" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("gymclaw-media-")?
+        defer { try { std.r#test.TempDir.close(move tmp)? } catch { _ => {} } }
+        let offset_jpg = std.sys.Fs.read("src/providers/testdata/photo/offset.jpg")?
+        let Some(m1) = save(tmp.path(), "img-1", offset_jpg.view_of())? else { assert false; return }
+        let Some(m2) = save(tmp.path(), "img-2", offset_jpg.view_of())? else { assert false; return }
+
+        let msgs: Vec<std.json.Value> = [
+            gymclaw.json_util.obj_val([
+                ("role", gymclaw.json_util.str_val("user")),
+                ("content", gymclaw.json_util.str_val("check this")),
+            ]),
+        ]
+        let count = attach(mut msgs, [m1, m2])
+        assert count == 1
+        let content = match msgs[0].get_view("content") {
+            .Some(v) => v.to_owned()
+            .None => gymclaw.json_util.null_val()
+        }
+        assert text_of(content) == "check this"
+        assert content.encode().contains("data:image/jpeg;base64,")
+    }
+}

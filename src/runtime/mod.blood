@@ -1,0 +1,228 @@
+/// Runtime coordinator: wires `Bot`, `Scheduler`, shared `Health`, and a cooperative
+/// `std.sync.Atomic<bool>` stop flag across `std.tasks` workers (`gymclaw serve`).
+namespace gymclaw.runtime
+
+/// Format uptime duration in seconds (`"5m"`, `"2h 15m"`, `"3d"`).
+pub fn uptime(secs: i64) -> str {
+    gymclaw.runtime.scheduler.uptime(secs)
+}
+
+/// Dependencies needed to wire one owner's runtime (`Bot` + `Scheduler`).
+@derive(Eq, Show)
+pub struct OpenOptions {
+    pub owner_id: i64
+    pub db_path: str
+    pub data_dir: str
+    pub crowd_config: Option<str>
+    pub chat_model: str
+    pub audio_model: str
+}
+
+/// A wired runtime ready to handle updates and run scheduled ticks/jobs.
+pub struct Runtime {
+    pub bot: gymclaw.runtime.bot.Bot
+    pub scheduler: gymclaw.runtime.scheduler.Scheduler
+    pub started_at: gymclaw.time.Ts
+}
+
+/// Wire `Bot` and `Scheduler` without starting background loops.
+pub fn open(opts: OpenOptions, started_at: gymclaw.time.Ts) -> Runtime {
+    let recipient = "${opts.owner_id}"
+    let bot = gymclaw.runtime.bot.Bot.new(
+        opts.owner_id,
+        opts.db_path,
+        opts.data_dir,
+        opts.chat_model,
+        opts.audio_model,
+        started_at,
+    )
+    let scheduler = gymclaw.runtime.scheduler.Scheduler.new(
+        opts.db_path,
+        opts.data_dir,
+        recipient,
+        opts.crowd_config,
+        started_at,
+    )
+    Runtime { bot, scheduler, started_at }
+}
+
+/// Run the bot long-poller, periodic ticks, and notification jobs cooperatively until `stop`
+/// becomes `true`. Runs on the caller's task (so non-`shareable` `Sqlite3` calls never contend
+/// across threads) while checking `stop` via `std.sync.Atomic<bool>` and sleeping via `std.tasks`.
+pub fn run_until_stopped(
+    move rt: Runtime,
+    stop: std.sync.Atomic<bool>,
+) needs { std.tasks.Tasks, http.Client, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, gymclaw.telegram.Telegram, gymclaw.runtime.bot.TurnRunner, std.Unsafe } {
+    let offset: i64 = 0
+    let last_tick_at: Option<gymclaw.time.Ts> = .None
+    let next_job_at: gymclaw.time.Ts = rt.started_at
+
+    while !stop.load(std.sync.Ordering.Acquire) {
+        let now = gymclaw.time.Ts.now()
+
+        // 1. Periodic scheduler ticks (every WATCH_EVERY_SECS) + heartbeat.
+        let tick_due = match last_tick_at {
+            .Some(prev) => now.diff_secs(prev) >= gymclaw.runtime.scheduler.WATCH_EVERY_SECS
+            .None => true
+        }
+        if tick_due {
+            last_tick_at = .Some(now)
+            let hb_path = std.path.join(rt.scheduler.data_dir, "heartbeat")
+            try { std.sys.write_text(hb_path, now.iso())? } catch { _ => {} }
+            try { rt.scheduler.tick_once(now)? } catch { _ => {} }
+            rt.bot.health = rt.scheduler.health.clone()
+        }
+
+        // 2. Due notification jobs.
+        if now.ns >= next_job_at.ns {
+            let sleep_secs = rt.scheduler.fire_due(now)
+            next_job_at = now.secs(sleep_secs)
+        }
+
+        // 3. Telegram long-poll + inbound routing + coach + background event wakes.
+        let poll_res: Result<Vec<gymclaw.telegram.Update>, gymclaw.error.Error> = try {
+            Result<Vec<gymclaw.telegram.Update>, gymclaw.error.Error>.Ok(
+                gymclaw.telegram.Telegram.updates(offset, 2u64)?,
+            )
+        } catch {
+            e => Result<Vec<gymclaw.telegram.Update>, gymclaw.error.Error>.Err(e)
+        }
+        match poll_res {
+            .Ok(updates) => {
+                for u in updates {
+                    if u.update_id + 1 > offset {
+                        offset = u.update_id + 1
+                    }
+                    rt.bot.handle(u, gymclaw.time.Ts.now())
+                }
+            }
+            .Err(_) => {
+                try { std.tasks.sleep(std.time.Duration { ns: 2_000_000_000i64 })? } catch { _ => break }
+            }
+        }
+        let step_now = gymclaw.time.Ts.now()
+        if rt.bot.flush_inbox(step_now) {
+            // Wake job loop immediately after an agent turn that may have scheduled jobs/deliveries.
+            next_job_at = step_now
+        }
+        rt.bot.poll_app_views(step_now)
+        rt.bot.tick_coach(step_now)
+        try { rt.bot.event_turn(step_now)? } catch { _ => {} }
+
+        if !stop.load(std.sync.Ordering.Acquire) {
+            try {
+                std.tasks.sleep(std.time.Duration { ns: gymclaw.runtime.bot.APP_POLL_MS * 1_000_000 })?
+            } catch {
+                _ => break
+            }
+        }
+    }
+}
+
+// ---- Tests ----
+
+priv layer NoopTelegram(): gymclaw.telegram.Telegram {
+    fn send(chat: i64, text: str, photo: Option<str>, buttons: Vec<Vec<gymclaw.domain.view.Button>>, effect: Option<str>) -> i64 fails { gymclaw.error.Error } {
+        let _ = chat
+        let _ = text
+        let _ = photo
+        let _ = buttons
+        let _ = effect
+        100
+    }
+    fn edit(chat: i64, message: i64, text: str, buttons: Vec<Vec<gymclaw.domain.view.Button>>, caption: bool) fails { gymclaw.error.Error } {
+        let _ = chat
+        let _ = message
+        let _ = text
+        let _ = buttons
+        let _ = caption
+    }
+    fn edit_buttons(chat: i64, message: i64, buttons: Vec<Vec<gymclaw.domain.view.Button>>) fails { gymclaw.error.Error } {
+        let _ = chat
+        let _ = message
+        let _ = buttons
+    }
+    fn remove(chat: i64, message: i64) fails { gymclaw.error.Error } {
+        let _ = chat
+        let _ = message
+    }
+    fn pin(chat: i64, message: i64, pinned: bool) fails { gymclaw.error.Error } {
+        let _ = chat
+        let _ = message
+        let _ = pinned
+    }
+    fn react(chat: i64, message: i64, emoji: Option<str>) fails { gymclaw.error.Error } {
+        let _ = chat
+        let _ = message
+        let _ = emoji
+    }
+    fn typing(chat: i64) fails { gymclaw.error.Error } {
+        let _ = chat
+    }
+    fn answer_callback(callback_id: str, text: Option<str>) fails { gymclaw.error.Error } {
+        let _ = callback_id
+        let _ = text
+    }
+    fn updates(offset: i64, timeout_secs: u64) -> Vec<gymclaw.telegram.Update> fails { gymclaw.error.Error } {
+        let _ = offset
+        let _ = timeout_secs
+        []
+    }
+    fn download(file_id: str) -> Vec<u8> fails { gymclaw.error.Error } {
+        let _ = file_id
+        []
+    }
+}
+
+priv layer NoopTurnRunner(): gymclaw.runtime.bot.TurnRunner {
+    fn run_turn(input: gymclaw.runtime.bot.TurnInput) -> gymclaw.runtime.bot.Outcome {
+        let _ = input
+        gymclaw.runtime.bot.Outcome.ok_silent("r0")
+    }
+    fn transcribe_audio(audio_bytes: Vec<u8>, mime_type: Option<str>) -> str fails { gymclaw.error.Error } {
+        let _ = audio_bytes
+        let _ = mime_type
+        ""
+    }
+    fn log_event(entry: std.json.Value) {
+        let _ = entry
+    }
+    fn maybe_curate(key: str, owner_texts: Vec<str>, actions: Vec<str>, curate_hint: bool) {
+        let _ = key
+        let _ = owner_texts
+        let _ = actions
+        let _ = curate_hint
+    }
+}
+
+test "open and run_until_stopped exits cleanly when stop flag is set" {
+    let config = http.ClientStubConfig.empty()
+    provide { std.sys.Host, std.tasks.PoolTasks, gymclaw.db.sqlite.Sqlite3, std.Unsafe, http.Client.Stub(move config), NoopTelegram(), NoopTurnRunner() } {
+        let dir = std.r#test.TempDir.with_prefix("gymclaw-rt-")?
+        defer { try { std.r#test.TempDir.close(move dir)? } catch { _ => {} } }
+        let path = std.path.join(dir.path(), "test.db")
+        let db = gymclaw.db.open(path)?
+        gymclaw.db.migrate(db)?
+        db.close()
+
+        let now = gymclaw.time.Ts.parse("2026-10-12T10:00:00Z", .None)?
+        let opts = OpenOptions {
+            owner_id: 42,
+            db_path: path,
+            data_dir: dir.path(),
+            crowd_config: .None,
+            chat_model: "test-chat",
+            audio_model: "test-audio",
+        }
+        let rt = open(opts.clone(), now)
+        assert rt.bot.owner == 42
+        assert rt.scheduler.recipient == "42"
+        assert uptime(300) == "5m"
+        assert uptime(150 * 60) == "2h 30m"
+        assert uptime(3 * 86400) == "3d"
+
+        let stop = std.sync.Atomic.new(true)
+        run_until_stopped(move rt, stop)
+        let _ = std.sync.Atomic.into_inner(move stop)
+    }
+}
