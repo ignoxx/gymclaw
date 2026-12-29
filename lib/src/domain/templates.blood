@@ -511,13 +511,13 @@ pub fn TemplateDef.validate(t: TemplateDef) fails { gymclaw.error.Error } {
         let spec = all[i]
         for j in 0..spec.substitutes.len() {
             let sub = spec.substitutes[j]
-            let found = false
-            for k in 0..t.alternatives.len() {
+            let found = for k in 0..t.alternatives.len() {
                 let alt = t.alternatives[k]
                 if alt.id == sub && alt.role == spec.role && sub != spec.id {
-                    found = true
-                    break
+                    break true
                 }
+            } else {
+                false
             }
             if !found {
                 fail invalid_tpl("Substitutes must reference same-role alternatives")
@@ -531,12 +531,65 @@ pub fn TemplateDef.validate(t: TemplateDef) fails { gymclaw.error.Error } {
     }
 }
 
-priv fn str_list_val(xs: [str]) -> std.json.Value {
-    let out: Vec<std.json.Value> = []
-    for i in 0..xs.len() {
-        out.push(gymclaw.json_util.str_val(xs[i]))
+@derive(std.Json)
+priv struct ExerciseSpecDto {
+    pub id: str
+    pub name: str
+    pub role: str
+    pub guide_id: Option<str>
+    @std.Json(omit_empty)
+    pub muscle: Option<str> = .None
+    pub primary: bool
+    pub working_sets: i64
+    pub rep_min: i64
+    pub rep_max: i64
+    pub target_weight: f64
+    pub increment: f64
+    pub rest_seconds: Option<i64>
+    pub warmup_weight: Option<f64>
+    pub warmup_reps: i64
+    pub priority: i64
+    pub requires_completed: Vec<str>
+    pub substitutes: Vec<str>
+    pub measure: str
+    @std.Json(omit_empty)
+    pub minutes: Option<f64> = .None
+    @std.Json(omit_empty)
+    pub meters: Option<f64> = .None
+    @std.Json(omit_empty)
+    pub load: Option<str> = .None
+    @std.Json(omit_empty)
+    pub per_side: Option<bool> = .None
+    @std.Json(omit_empty)
+    pub group: Option<str> = .None
+}
+
+priv fn exercise_spec_to_dto(s: ExerciseSpec) -> ExerciseSpecDto {
+    ExerciseSpecDto {
+        id: s.id.clone(),
+        name: s.name.clone(),
+        role: s.role.clone(),
+        guide_id: s.guide_id.clone(),
+        muscle: s.muscle.clone(),
+        primary: s.primary,
+        working_sets: s.working_sets,
+        rep_min: s.rep_min,
+        rep_max: s.rep_max,
+        target_weight: s.target_weight,
+        increment: s.increment,
+        rest_seconds: s.rest_seconds,
+        warmup_weight: s.warmup_weight,
+        warmup_reps: s.warmup_reps,
+        priority: s.priority,
+        requires_completed: s.requires_completed.clone(),
+        substitutes: s.substitutes.clone(),
+        measure: s.measure.as_str(),
+        minutes: s.minutes,
+        meters: s.meters,
+        load: if s.load != LoadKind.External { .Some(s.load.as_str()) } else { .None },
+        per_side: if s.per_side { .Some(true) } else { .None },
+        group: s.group.clone(),
     }
-    gymclaw.json_util.list_val(move out)
 }
 
 priv fn parse_str_list(v: std.json.Value, field: str) -> Vec<str> fails { gymclaw.error.Error } {
@@ -556,44 +609,7 @@ priv fn parse_str_list(v: std.json.Value, field: str) -> Vec<str> fails { gymcla
 }
 
 pub fn ExerciseSpec.to_json(s: ExerciseSpec) -> std.json.Value {
-    let pairs: Vec<(str, std.json.Value)> = [
-        ("id", gymclaw.json_util.str_val(s.id)),
-        ("name", gymclaw.json_util.str_val(s.name)),
-        ("role", gymclaw.json_util.str_val(s.role)),
-        ("guide_id", gymclaw.json_util.opt_str_val(s.guide_id)),
-    ]
-    if s.muscle is .Some(m) {
-        pairs.push(("muscle", gymclaw.json_util.str_val(m)))
-    }
-    pairs.push(("primary", gymclaw.json_util.bool_val(s.primary)))
-    pairs.push(("working_sets", gymclaw.json_util.i64_val(s.working_sets)))
-    pairs.push(("rep_min", gymclaw.json_util.i64_val(s.rep_min)))
-    pairs.push(("rep_max", gymclaw.json_util.i64_val(s.rep_max)))
-    pairs.push(("target_weight", gymclaw.json_util.f64_val(s.target_weight)))
-    pairs.push(("increment", gymclaw.json_util.f64_val(s.increment)))
-    pairs.push(("rest_seconds", gymclaw.json_util.opt_i64_val(s.rest_seconds)))
-    pairs.push(("warmup_weight", gymclaw.json_util.opt_f64_val(s.warmup_weight)))
-    pairs.push(("warmup_reps", gymclaw.json_util.i64_val(s.warmup_reps)))
-    pairs.push(("priority", gymclaw.json_util.i64_val(s.priority)))
-    pairs.push(("requires_completed", str_list_val(s.requires_completed.view_of())))
-    pairs.push(("substitutes", str_list_val(s.substitutes.view_of())))
-    pairs.push(("measure", gymclaw.json_util.str_val(s.measure.as_str())))
-    if s.minutes is .Some(m) {
-        pairs.push(("minutes", gymclaw.json_util.f64_val(m)))
-    }
-    if s.meters is .Some(m) {
-        pairs.push(("meters", gymclaw.json_util.f64_val(m)))
-    }
-    if s.load != LoadKind.External {
-        pairs.push(("load", gymclaw.json_util.str_val(s.load.as_str())))
-    }
-    if s.per_side {
-        pairs.push(("per_side", gymclaw.json_util.bool_val(true)))
-    }
-    if s.group is .Some(g) {
-        pairs.push(("group", gymclaw.json_util.str_val(g)))
-    }
-    gymclaw.json_util.obj_val(move pairs)
+    gymclaw.json_util.to_value(exercise_spec_to_dto(s))
 }
 
 pub fn ExerciseSpec.from_json(v: std.json.Value) -> ExerciseSpec fails { gymclaw.error.Error } {
@@ -766,24 +782,35 @@ pub fn ExerciseSpec.from_json(v: std.json.Value) -> ExerciseSpec fails { gymclaw
     spec
 }
 
+@derive(std.Json)
+priv struct TemplateDefDto {
+    pub id: str
+    pub name: str
+    pub exercises: Vec<ExerciseSpecDto>
+    pub alternatives: Vec<ExerciseSpecDto>
+    pub set_duration_seconds: i64
+    pub transition_seconds: i64
+    pub source: str
+}
+
 pub fn TemplateDef.to_json(t: TemplateDef) -> std.json.Value {
-    let exs: Vec<std.json.Value> = []
+    let exs: Vec<ExerciseSpecDto> = []
     for i in 0..t.exercises.len() {
-        exs.push(t.exercises[i].to_json())
+        exs.push(exercise_spec_to_dto(t.exercises[i]))
     }
-    let alts: Vec<std.json.Value> = []
+    let alts: Vec<ExerciseSpecDto> = []
     for i in 0..t.alternatives.len() {
-        alts.push(t.alternatives[i].to_json())
+        alts.push(exercise_spec_to_dto(t.alternatives[i]))
     }
-    gymclaw.json_util.obj_val([
-        ("id", gymclaw.json_util.str_val(t.id)),
-        ("name", gymclaw.json_util.str_val(t.name)),
-        ("exercises", gymclaw.json_util.list_val(move exs)),
-        ("alternatives", gymclaw.json_util.list_val(move alts)),
-        ("set_duration_seconds", gymclaw.json_util.i64_val(t.set_duration_seconds)),
-        ("transition_seconds", gymclaw.json_util.i64_val(t.transition_seconds)),
-        ("source", gymclaw.json_util.str_val(t.source)),
-    ])
+    gymclaw.json_util.to_value(TemplateDefDto {
+        id: t.id.clone(),
+        name: t.name.clone(),
+        exercises: move exs,
+        alternatives: move alts,
+        set_duration_seconds: t.set_duration_seconds,
+        transition_seconds: t.transition_seconds,
+        source: t.source.clone(),
+    })
 }
 
 pub fn TemplateDef.from_json(v: std.json.Value) -> TemplateDef fails { gymclaw.error.Error } {
@@ -1088,7 +1115,7 @@ test "template roundtrip, validation, and CRUD" {
         let raw = std.sys.Fs.read_text("lib/src/domain/testdata/template.json")?
         let val = gymclaw.json_util.parse(raw)?
         let tpl = TemplateDef.from_json(val)?
-        let _ = upsert_template(db, tpl.clone())?
+        let _ = upsert_template(db, tpl)?
         let loaded = get_template(db, "upper-a")?
         assert loaded == tpl
         assert list_templates(db)?.len() == 1

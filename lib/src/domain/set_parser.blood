@@ -62,17 +62,24 @@ pub fn SetInput.validate(s: SetInput) fails { gymclaw.error.Error } {
     }
 }
 
+@derive(std.Json)
+priv struct SetInputDto {
+    pub weight: f64
+    pub reps: i64
+    pub set_type: str
+    pub seconds: Option<i64>
+    @std.Json(omit_empty)
+    pub meters: Option<f64> = .None
+}
+
 pub fn SetInput.to_json(s: SetInput) -> std.json.Value {
-    let pairs: Vec<(str, std.json.Value)> = [
-        ("weight", gymclaw.json_util.f64_val(s.weight)),
-        ("reps", gymclaw.json_util.i64_val(s.reps)),
-        ("set_type", gymclaw.json_util.str_val(s.set_type.as_str())),
-        ("seconds", gymclaw.json_util.opt_i64_val(s.seconds)),
-    ]
-    if s.meters is .Some(m) {
-        pairs.push(("meters", gymclaw.json_util.f64_val(m)))
-    }
-    gymclaw.json_util.obj_val(move pairs)
+    gymclaw.json_util.to_value(SetInputDto {
+        weight: s.weight,
+        reps: s.reps,
+        set_type: s.set_type.as_str(),
+        seconds: s.seconds,
+        meters: s.meters,
+    })
 }
 
 priv const MAX_PLAUSIBLE_REPS: f64 = 30.0

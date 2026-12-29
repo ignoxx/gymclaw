@@ -10,7 +10,7 @@ pub struct PerformanceSet {
     pub reps: i64
 }
 
-@derive(Eq, Show)
+@derive(Eq, Show, std.Json)
 pub struct ProgressionDecision {
     pub exercise_id: str
     pub previous_weight: f64
@@ -29,13 +29,7 @@ priv fn milli(weight: f64) -> i64 {
 }
 
 pub fn ProgressionDecision.to_json(d: ProgressionDecision) -> std.json.Value {
-    gymclaw.json_util.obj_val([
-        ("exercise_id", gymclaw.json_util.str_val(d.exercise_id)),
-        ("previous_weight", gymclaw.json_util.f64_val(d.previous_weight)),
-        ("next_weight", gymclaw.json_util.f64_val(d.next_weight)),
-        ("progressed", gymclaw.json_util.bool_val(d.progressed)),
-        ("reason", gymclaw.json_util.str_val(d.reason)),
-    ])
+    gymclaw.json_util.to_value(d)
 }
 
 pub fn double_progression(
@@ -76,13 +70,13 @@ pub fn double_progression(
         target
     }
     let stepped_down = complete && base < target
-    let all_met = true
-    for i in 0..performance.len() {
+    let all_met = for i in 0..performance.len() {
         let s = performance[i]
         if milli(s.weight) < base || s.reps < rep_max {
-            all_met = false
-            break
+            break false
         }
+    } else {
+        true
     }
     // Stepping down (deload or switching to bodyweight) holds at the new weight instead of bumping right back up.
     let achieved = complete && !stepped_down && all_met

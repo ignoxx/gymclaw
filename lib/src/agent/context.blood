@@ -524,6 +524,12 @@ pub fn name_sessions(
     out.to_str() catch { _ => text.clone() }
 }
 
+@derive(std.Json)
+priv struct ChatMessageDto {
+    pub role: str
+    pub content: str
+}
+
 /// The last `HISTORY` rows of real human-coach conversation as OpenAI messages, oldest first.
 pub fn history(
     db: gymclaw.db.sqlite.Connection,
@@ -544,22 +550,22 @@ pub fn history(
         let at = fmt_short_day_hm(gymclaw.time.local_datetime(at_ts, tz))
         match role {
             .Owner => {
-                out.push(gymclaw.json_util.obj_val([
-                    ("role", gymclaw.json_util.str_val("user")),
-                    ("content", gymclaw.json_util.str_val("[$at] $text")),
-                ]))
+                out.push(gymclaw.json_util.to_value(ChatMessageDto {
+                    role: "user",
+                    content: "[$at] $text",
+                }))
             }
             .Assistant => {
                 if !out.is_empty() && gymclaw.json_util.get_str(out[out.len() - 1], "role") == .Some("assistant") {
-                    out.push(gymclaw.json_util.obj_val([
-                        ("role", gymclaw.json_util.str_val("user")),
-                        ("content", gymclaw.json_util.str_val("[$at, system] Proactive follow-up.")),
-                    ]))
+                    out.push(gymclaw.json_util.to_value(ChatMessageDto {
+                        role: "user",
+                        content: "[$at, system] Proactive follow-up.",
+                    }))
                 }
-                out.push(gymclaw.json_util.obj_val([
-                    ("role", gymclaw.json_util.str_val("assistant")),
-                    ("content", gymclaw.json_util.str_val(text)),
-                ]))
+                out.push(gymclaw.json_util.to_value(ChatMessageDto {
+                    role: "assistant",
+                    content: text.clone(),
+                }))
                 if meta.get_view("actions") is .Some(.List { items }) {
                     let saved_list: Vec<str> = []
                     for j in 0..items.len() {
@@ -568,18 +574,18 @@ pub fn history(
                         }
                     }
                     if !saved_list.is_empty() {
-                        out.push(gymclaw.json_util.obj_val([
-                            ("role", gymclaw.json_util.str_val("user")),
-                            ("content", gymclaw.json_util.str_val("[$at, system] ${saved(saved_list.view_of())}")),
-                        ]))
+                        out.push(gymclaw.json_util.to_value(ChatMessageDto {
+                            role: "user",
+                            content: "[$at, system] ${saved(saved_list.view_of())}",
+                        }))
                     }
                 }
             }
             .Bot => {
-                out.push(gymclaw.json_util.obj_val([
-                    ("role", gymclaw.json_util.str_val("user")),
-                    ("content", gymclaw.json_util.str_val("[$at, system] $text")),
-                ]))
+                out.push(gymclaw.json_util.to_value(ChatMessageDto {
+                    role: "user",
+                    content: "[$at, system] $text",
+                }))
             }
         }
     }
@@ -598,6 +604,39 @@ pub fn saved(actions: [str]) -> str {
     "That turn saved (sessions as they were before it):\n${std.text.join(lines, "\n")}"
 }
 
+@derive(std.Json)
+priv struct TestPlanTemplate {
+    pub name: str
+}
+
+@derive(std.Json)
+priv struct TestPlanJson {
+    pub template: TestPlanTemplate
+}
+
+@derive(std.Json)
+priv struct TestChatMeta {
+    pub kind: str
+    @std.Json(omit_empty)
+    pub actions: Option<Vec<str>> = .None
+}
+
+@derive(std.Json)
+priv struct TestWeightUnitPatch {
+    pub weight_unit: str
+}
+
+@derive(std.Json)
+priv struct TestLocaleAnswer {
+    pub locale: str
+}
+
+@derive(std.Json)
+priv struct TestLocaleProfilePatch {
+    pub timezone: str
+    pub weight_unit: str
+}
+
 priv fn insert_test_session(
     db: gymclaw.db.sqlite.Connection,
     id: str,
@@ -606,9 +645,9 @@ priv fn insert_test_session(
     start: gymclaw.time.Ts,
     name: str,
 ) needs { gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
-    let plan = gymclaw.json_util.obj_val([
-        ("template", gymclaw.json_util.obj_val([("name", gymclaw.json_util.str_val(name))])),
-    ])
+    let plan = std.json.encode(TestPlanJson {
+        template: TestPlanTemplate { name: name.clone() },
+    })
     let _ = db.execute(
         "INSERT INTO planned_session (id, week_id, workout_template_id, status, planned_start_at, planned_end_at, prep_start_at, leave_home_at, user_locked, source_revision, created_at, updated_at, workout_plan_json, follows_session_id) VALUES (?1, ?2, ?3, 'TENTATIVE', ?4, ?5, ?6, ?7, 1, 1, ?4, ?4, ?8, NULL)",
         [
@@ -619,7 +658,7 @@ priv fn insert_test_session(
             gymclaw.db.sqlite.val_ts(start.mins(60)),
             gymclaw.db.sqlite.val_ts(start.mins(-35)),
             gymclaw.db.sqlite.val_ts(start.mins(-20)),
-            gymclaw.db.sqlite.val_text(plan.encode()),
+            gymclaw.db.sqlite.val_text(plan),
         ],
     )?
 }
@@ -670,32 +709,32 @@ test "history shows what each reply saved" {
         assert action == "session_update {\"session_id\":\"$short (Fri 13 Nov 11:45 Pull)\"}"
 
         let at = gymclaw.time.Ts.parse("2026-11-12T11:35:00+01:00", .None)?
-        insert_test_chat(db, at, "assistant", "Friday is Cardio now.", .Some(1), gymclaw.json_util.obj_val([
-            ("kind", gymclaw.json_util.str_val("reply")),
-            ("actions", gymclaw.json_util.list_val([gymclaw.json_util.str_val(action)])),
-        ]))?
-        insert_test_chat(db, at, "assistant", "Friday Push stays.", .Some(1), gymclaw.json_util.obj_val([
-            ("kind", gymclaw.json_util.str_val("reply")),
-            ("actions", gymclaw.json_util.list_val([])),
-        ]))?
-        insert_test_chat(db, at, "assistant", "Before this was recorded.", .Some(1), gymclaw.json_util.obj_val([
-            ("kind", gymclaw.json_util.str_val("reply")),
-        ]))?
+        insert_test_chat(db, at, "assistant", "Friday is Cardio now.", .Some(1), gymclaw.json_util.to_value(TestChatMeta {
+            kind: "reply",
+            actions: .Some([action.clone()]),
+        }))?
+        insert_test_chat(db, at, "assistant", "Friday Push stays.", .Some(1), gymclaw.json_util.to_value(TestChatMeta {
+            kind: "reply",
+            actions: .Some([]),
+        }))?
+        insert_test_chat(db, at, "assistant", "Before this was recorded.", .Some(1), gymclaw.json_util.to_value(TestChatMeta {
+            kind: "reply",
+        }))?
 
         let hist = history(db)?
         assert hist.len() == 5
-        assert gymclaw.json_util.get_str(hist[0], "content") == .Some("Friday is Cardio now.")
-        assert gymclaw.json_util.get_str(hist[1], "content") == .Some("[Thu 11:35, system] That turn saved (sessions as they were before it):\n- $action")
-        assert gymclaw.json_util.get_str(hist[2], "content") == .Some("Friday Push stays.")
-        assert gymclaw.json_util.get_str(hist[3], "content") == .Some("[Thu 11:35, system] Proactive follow-up.")
-        assert gymclaw.json_util.get_str(hist[4], "content") == .Some("Before this was recorded.")
+        assert std.json.decode<ChatMessageDto>(hist[0].encode())?.content == "Friday is Cardio now."
+        assert std.json.decode<ChatMessageDto>(hist[1].encode())?.content == "[Thu 11:35, system] That turn saved (sessions as they were before it):\n- $action"
+        assert std.json.decode<ChatMessageDto>(hist[2].encode())?.content == "Friday Push stays."
+        assert std.json.decode<ChatMessageDto>(hist[3].encode())?.content == "[Thu 11:35, system] Proactive follow-up."
+        assert std.json.decode<ChatMessageDto>(hist[4].encode())?.content == "Before this was recorded."
 
         let at2 = gymclaw.time.Ts.parse("2026-11-12T12:00:00+01:00", .None)?
-        insert_test_chat(db, at2, "bot", "Silent turn. That turn saved:\n- session_update {}", .None, gymclaw.json_util.obj_val([
-            ("kind", gymclaw.json_util.str_val(SILENT_ACTIONS)),
-        ]))?
+        insert_test_chat(db, at2, "bot", "Silent turn. That turn saved:\n- session_update {}", .None, gymclaw.json_util.to_value(TestChatMeta {
+            kind: SILENT_ACTIONS,
+        }))?
         let after = history(db)?
-        let last_txt = gymclaw.json_util.get_str(after[after.len() - 1], "content") ?? ""
+        let last_txt = std.json.decode<ChatMessageDto>(after[after.len() - 1].encode())?.content
         assert last_txt.contains("Silent turn.")
     }
 }
@@ -706,13 +745,13 @@ test "context shows whole messages without workout clutter" {
         defer db.close()
         let now = gymclaw.time.Ts.parse("2026-11-13T14:00:00+01:00", .None)?
         let at = now.mins(-5)
-        insert_test_chat(db, at, "bot", "⏰ Pull at 12:00", .Some(1), gymclaw.json_util.obj_val([("kind", gymclaw.json_util.str_val("delivery"))]))?
+        insert_test_chat(db, at, "bot", "⏰ Pull at 12:00", .Some(1), gymclaw.json_util.to_value(TestChatMeta { kind: "delivery" }))?
         for n in 1..=6 {
-            insert_test_chat(db, at, "bot", "Set $n/6", .Some(1), gymclaw.json_util.obj_val([("kind", gymclaw.json_util.str_val("coach"))]))?
-            insert_test_chat(db, at, "owner", "8x30", .Some(1), gymclaw.json_util.obj_val([("kind", gymclaw.json_util.str_val("set"))]))?
+            insert_test_chat(db, at, "bot", "Set $n/6", .Some(1), gymclaw.json_util.to_value(TestChatMeta { kind: "coach" }))?
+            insert_test_chat(db, at, "owner", "8x30", .Some(1), gymclaw.json_util.to_value(TestChatMeta { kind: "set" }))?
         }
         let rows = std.text.repeat(">> Seated cable row 80 kg: 8 · 8\n", 12)
-        insert_test_chat(db, at, "bot", "🏁 Pull done\n${rows}>> Dumbbell curl 30 kg: 6 · 6", .Some(1), gymclaw.json_util.obj_val([("kind", gymclaw.json_util.str_val("coach"))]))?
+        insert_test_chat(db, at, "bot", "🏁 Pull done\n${rows}>> Dumbbell curl 30 kg: 6 · 6", .Some(1), gymclaw.json_util.to_value(TestChatMeta { kind: "coach" }))?
         let (ctx, _) = snapshot(db, now)?
         assert ctx.contains(">> Dumbbell curl 30 kg: 6 · 6")
         assert ctx.contains("⏰ Pull at 12:00")
@@ -726,18 +765,18 @@ test "snapshot inlines setup step and weight unit" {
         let db = gymclaw.db.test_db()?
         defer db.close()
         let now = gymclaw.time.Ts.parse("2026-11-13T14:00:00+01:00", .None)?
-        let _ = gymclaw.domain.profile.update_profile(db, gymclaw.json_util.obj_val([("weight_unit", gymclaw.json_util.str_val("lb"))]))?
+        let _ = gymclaw.domain.profile.update_profile(db, gymclaw.json_util.to_value(TestWeightUnitPatch { weight_unit: "lb" }))?
         let (text1, _) = snapshot(db, now)?
         assert text1.contains("Setup: INTERVIEW (0/3 done) · next: goal")
         assert text1.contains("Timezone: not set yet") && text1.contains("weight unit not set yet")
         assert !text1.contains("Europe/Berlin") && !text1.contains("commute")
 
         let upd = gymclaw.domain.onboarding.Update.Answer {
-            answers: gymclaw.json_util.obj_val([("locale", gymclaw.json_util.str_val("Chicago"))]),
-            profile: .Some(gymclaw.json_util.obj_val([
-                ("timezone", gymclaw.json_util.str_val("America/Chicago")),
-                ("weight_unit", gymclaw.json_util.str_val("lb")),
-            ])),
+            answers: gymclaw.json_util.to_value(TestLocaleAnswer { locale: "Chicago" }),
+            profile: .Some(gymclaw.json_util.to_value(TestLocaleProfilePatch {
+                timezone: "America/Chicago",
+                weight_unit: "lb",
+            })),
         }
         let _ = gymclaw.domain.onboarding.update(db, upd, now, "locale")?
         let (text2, _) = snapshot(db, now)?

@@ -53,7 +53,12 @@ pub fn for_tool(name: str) -> Option<std.json.Value> {
     }
 }
 
+@derive(std.Json)
+priv struct EmptyObjectSchema {
+    pub r#type: str
+}
+
 /// Return the canonical JSON Schema `parameters` object for `name` (empty object fallback if unknown).
 pub fn require(name: str) -> std.json.Value {
-    for_tool(name) ?? gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("object"))])
+    for_tool(name) ?? gymclaw.json_util.to_value(EmptyObjectSchema { r#type: "object" })
 }

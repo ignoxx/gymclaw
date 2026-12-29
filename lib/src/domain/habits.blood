@@ -21,6 +21,44 @@ pub struct Point {
     pub weight: f64
 }
 
+@derive(std.Json)
+priv struct EditPatch {
+    pub start: Option<std.json.Value> = .None
+}
+
+@derive(std.Json)
+priv struct EditIntent {
+    pub patch: Option<EditPatch> = .None
+}
+
+@derive(std.Json)
+priv struct EditRequest {
+    pub intent: Option<EditIntent> = .None
+}
+
+@derive(std.Json)
+priv struct EditedSession {
+    pub id: Option<str> = .None
+    pub start: Option<str> = .None
+}
+
+@derive(std.Json)
+priv struct EditResultData {
+    pub from: Option<str> = .None
+    pub session: Option<EditedSession> = .None
+}
+
+@derive(std.Json)
+priv struct EditResult {
+    pub data: Option<EditResultData> = .None
+}
+
+@derive(std.Json)
+priv struct EditEventPayload {
+    pub request: Option<EditRequest> = .None
+    pub result: Option<EditResult> = .None
+}
+
 priv fn make_point(at: gymclaw.time.Ts, sign: f64, now: gymclaw.time.Ts, tz: time.TimeZone) -> Point {
     let dt = gymclaw.time.local_datetime(at, tz)
     let age_days = (now.ns - at.ns).to_f64() / 86_400_000_000_000.0
@@ -58,12 +96,16 @@ pub fn evidence(
         [gymclaw.db.sqlite.val_ts(since)],
     )?
     for i in 0..ev_rows.len() {
-        let payload = ev_rows[i].get_json(0)?
-        // Check payload["request"]["intent"]["patch"]["start"] is not null.
-        let has_start = match payload.get_view("request") {
-            .Some(req) => match req.get_view("intent") {
-                .Some(intent) => match intent.get_view("patch") {
-                    .Some(patch) => match patch.get_view("start") {
+        let raw = ev_rows[i].get_str(0)?
+        let payload = try {
+            std.json.decode<EditEventPayload>(raw)?
+        } catch {
+            e => fail gymclaw.error.json(e.format())
+        }
+        let has_start = match payload.request {
+            .Some(req) => match req.intent {
+                .Some(intent) => match intent.patch {
+                    .Some(patch) => match patch.start {
                         .Some(st) => !st.is_null()
                         .None => false
                     }
@@ -76,17 +118,15 @@ pub fn evidence(
         if !has_start {
             continue
         }
-        let .Some(res) = payload.get_view("result") else { continue }
-        let .Some(data) = res.get_view("data") else { continue }
-        let .Some(sess) = data.get_view("session") else { continue }
-        let .Some(session_id) = gymclaw.json_util.get_str(sess.clone(), "id") else { continue }
+        let .Some(res) = payload.result else { continue }
+        let .Some(data) = res.data else { continue }
+        let .Some(sess) = data.session else { continue }
+        let .Some(session_id) = sess.id else { continue }
         if !moves_from.contains(session_id) {
             order.push(session_id.clone())
-            let from_opt = gymclaw.json_util.get_str(data.clone(), "from")
-            moves_from.insert(session_id.clone(), move from_opt)
+            moves_from.insert(session_id.clone(), data.from)
         }
-        let to_opt = gymclaw.json_util.get_str(sess.clone(), "start")
-        moves_to.insert(session_id, move to_opt)
+        moves_to.insert(session_id, sess.start)
     }
 
     for i in 0..order.len() {

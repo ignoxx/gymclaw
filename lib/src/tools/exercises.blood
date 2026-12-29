@@ -10,19 +10,42 @@ priv fn parse_unit(s: str) -> gymclaw.domain.import.Unit fails { gymclaw.error.E
     }
 }
 
+@derive(std.Json)
+priv struct PastSetArg {
+    pub exercise: Option<str> = .None
+    pub reps: i64 = 0
+    pub weight: f64 = 0.0
+    pub minutes: Option<f64> = .None
+    pub meters: Option<f64> = .None
+}
+
+@derive(std.Json)
+priv struct PastWorkoutArg {
+    pub at: Option<str> = .None
+    pub title: Option<str> = .None
+    pub sets: Option<Vec<PastSetArg>> = .None
+}
+
 priv fn parse_past_set(v: std.json.Value) -> gymclaw.domain.past.PastSet fails { gymclaw.error.Error } {
     match v {
         .Object { .. } => {}
         _ => fail gymclaw.error.domain("INVALID_ARGUMENTS", "history_import: set must be an object")
     }
-    let Some(exercise) = gymclaw.json_util.get_str(v, "exercise") else {
+    let raw = try {
+        std.json.decode<PastSetArg>(v.encode())?
+    } catch {
+        e => fail gymclaw.error.domain("INVALID_ARGUMENTS", "history_import: invalid set: ${e.format()}")
+    }
+    let Some(exercise) = raw.exercise else {
         fail gymclaw.error.domain("INVALID_ARGUMENTS", "history_import: set missing 'exercise'")
     }
-    let reps = gymclaw.json_util.get_i64(v, "reps") ?? 0
-    let weight = gymclaw.json_util.get_f64(v, "weight") ?? 0.0
-    let minutes = gymclaw.json_util.get_f64(v, "minutes")
-    let meters = gymclaw.json_util.get_f64(v, "meters")
-    gymclaw.domain.past.PastSet { exercise, reps, weight, minutes, meters }
+    gymclaw.domain.past.PastSet {
+        exercise,
+        reps: raw.reps,
+        weight: raw.weight,
+        minutes: raw.minutes,
+        meters: raw.meters,
+    }
 }
 
 priv fn parse_past_workout(v: std.json.Value) -> gymclaw.domain.import.PastWorkout fails { gymclaw.error.Error } {
@@ -30,24 +53,32 @@ priv fn parse_past_workout(v: std.json.Value) -> gymclaw.domain.import.PastWorko
         .Object { .. } => {}
         _ => fail gymclaw.error.domain("INVALID_ARGUMENTS", "history_import: workout must be an object")
     }
-    let Some(at) = gymclaw.json_util.get_str(v, "at") else {
+    let raw = try {
+        std.json.decode<PastWorkoutArg>(v.encode())?
+    } catch {
+        e => fail gymclaw.error.domain("INVALID_ARGUMENTS", "history_import: invalid workout: ${e.format()}")
+    }
+    let Some(at) = raw.at else {
         fail gymclaw.error.domain("INVALID_ARGUMENTS", "history_import: workout missing 'at'")
     }
-    let title = gymclaw.json_util.get_str(v, "title")
-    let sets: Vec<gymclaw.domain.past.PastSet> = []
-    if v.get_view("sets") is .Some(sv) {
-        match sv {
-            .List { items } => {
-                for i in 0..items.len() {
-                    sets.push(parse_past_set(items[i])?)
-                }
-            }
-            _ => fail gymclaw.error.domain("INVALID_ARGUMENTS", "history_import: workout.sets must be an array")
-        }
-    } else {
+    let Some(raw_sets) = raw.sets else {
         fail gymclaw.error.domain("INVALID_ARGUMENTS", "history_import: workout missing 'sets'")
     }
-    gymclaw.domain.import.PastWorkout { at, title, sets }
+    let sets: Vec<gymclaw.domain.past.PastSet> = []
+    for i in 0..raw_sets.len() {
+        let s = raw_sets[i]
+        let Some(exercise) = s.exercise.clone() else {
+            fail gymclaw.error.domain("INVALID_ARGUMENTS", "history_import: set missing 'exercise'")
+        }
+        sets.push(gymclaw.domain.past.PastSet {
+            exercise,
+            reps: s.reps,
+            weight: s.weight,
+            minutes: s.minutes,
+            meters: s.meters,
+        })
+    }
+    gymclaw.domain.import.PastWorkout { at, title: raw.title, sets }
 }
 
 pub fn tools() -> Vec<gymclaw.tools.ToolDef> {
@@ -107,7 +138,10 @@ pub fn run_history_import(
     let zone = gymclaw.domain.profile.get_profile(cx.db)?.tz()
     let history = match (file_opt, workouts_opt) {
         (.Some(file), .None) => {
-            let path = cx.confined_path("imports", file, "IMPORT_FILE", "file")?
+            let path = cx.confined_path(
+                gymclaw.tools.ConfinedDir { subdir: "imports", code: "IMPORT_FILE", kind: "file" },
+                file,
+            )?
             let text = try {
                 std.sys.Fs.read_text(path)?
             } catch {

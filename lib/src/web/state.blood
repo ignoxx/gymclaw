@@ -18,13 +18,13 @@ priv fn activity_label(kind: str) -> Option<str> {
     }
 }
 
-priv fn crowd_rating_label(rating: str) -> std.json.Value {
+priv fn crowd_rating_label(rating: str) -> Option<str> {
     match rating {
-        "EMPTY" => gymclaw.json_util.str_val("Empty")
-        "FINE" => gymclaw.json_util.str_val("A few")
-        "BUSY" => gymclaw.json_util.str_val("Busy")
-        "PACKED" => gymclaw.json_util.str_val("Packed")
-        _ => gymclaw.json_util.null_val()
+        "EMPTY" => .Some("Empty")
+        "FINE" => .Some("A few")
+        "BUSY" => .Some("Busy")
+        "PACKED" => .Some("Packed")
+        _ => .None
     }
 }
 
@@ -216,8 +216,387 @@ priv struct NextExerciseDto {
     pub last: Option<str>
 }
 
+@derive(std.Json)
+priv struct NextSessionDto {
+    pub template: str
+    pub when: str
+    pub leave: str
+    pub today: bool
+    pub begin: Option<str>
+    pub crowd: std.json.Value
+    pub count: std.json.Value
+    pub exercises: Vec<NextExerciseDto>
+}
+
+@derive(std.Json)
+priv struct PlanExerciseDto {
+    pub id: str
+    pub name: str
+    pub guide_id: Option<str>
+    pub svg_url: Option<str>
+    pub muscle: Option<str>
+    pub bodyweight: bool
+    pub sets: i64
+    pub rep_min: i64
+    pub rep_max: i64
+    pub weight: f64
+    pub rest_seconds: Option<i64>
+    pub measure: str
+    pub load: str
+    pub equipment: Option<str>
+    pub time: Option<str>
+    pub target: str
+}
+
+@derive(std.Json)
+priv struct PlanDto {
+    pub id: str
+    pub name: str
+    pub exercises: Vec<PlanExerciseDto>
+}
+
+@derive(std.Json)
+priv struct CatalogItemDto {
+    pub guide_id: str
+    pub name: str
+    pub equipment: str
+    pub muscle: str
+    pub secondary_muscles: Vec<str>
+    pub svg_url: str
+}
+
+@derive(std.Json)
+priv struct ActiveWorkoutExerciseDto {
+    pub id: str
+    pub exercise_id: str
+    pub name: str
+    pub svg_url: Option<str>
+    pub sets: i64
+    pub done: i64
+    pub status: str
+}
+
+@derive(std.Json)
+priv struct ActiveExerciseDetailDto {
+    pub id: std.json.Value
+    pub name: std.json.Value
+    pub set_type: std.json.Value
+    pub set_number: std.json.Value
+    pub sets: std.json.Value
+    pub weight: std.json.Value
+    pub rep_min: std.json.Value
+    pub rep_max: std.json.Value
+    pub time: Option<str>
+}
+
+@derive(std.Json)
+priv struct ActiveWorkoutDto {
+    pub id: str
+    pub template: std.json.Value
+    pub eta: Option<str>
+    pub active: Option<ActiveExerciseDetailDto>
+    pub rest_until: std.json.Value
+    pub last: std.json.Value
+    pub exercises: Vec<ActiveWorkoutExerciseDto>
+    pub live: std.json.Value
+}
+
+@derive(std.Json)
+priv struct CrowdLatestDto {
+    pub count: f64
+    pub at: str
+    pub time: str
+}
+
+@derive(std.Json)
+priv struct CrowdStateDto {
+    pub now: Option<CrowdLatestDto>
+    pub local_now: i64
+    pub polling: bool
+    pub health: std.json.Value
+}
+
+@derive(std.Json)
+priv struct CrowdSessionDto {
+    pub start: i64
+    pub status: str
+    pub name: std.json.Value
+}
+
+@derive(std.Json)
+priv struct CrowdWithSessionsDto {
+    pub now: Option<CrowdLatestDto>
+    pub local_now: i64
+    pub polling: bool
+    pub health: std.json.Value
+    pub sessions: Vec<CrowdSessionDto>
+}
+
+@derive(std.Json)
+priv struct CrowdTodayDto {
+    pub now: Option<CrowdLatestDto>
+    pub local_now: i64
+    pub polling: bool
+    pub health: std.json.Value
+    pub series: std.json.Value
+    pub typical: Vec<std.json.Value>
+    pub sessions: Vec<CrowdSessionDto>
+}
+
+@derive(std.Json)
+priv struct ButtonDto {
+    pub text: str
+    pub data: str
+}
+
+@derive(std.Json)
+priv struct HistorySetDto {
+    pub id: str
+    pub weight: f64
+    pub reps: i64
+    pub seconds: Option<i64>
+    pub meters: Option<f64>
+    pub text: str
+    pub rank: f64
+}
+
+@derive(std.Json)
+priv struct HistoryExerciseDto {
+    pub id: str
+    pub name: str
+    pub muscle: Option<str>
+    pub svg_url: Option<str>
+    pub lifted: bool
+    pub unit: str
+    pub added: bool
+    pub per_side: bool
+    pub equipment: Option<str>
+    pub sets: Vec<HistorySetDto>
+}
+
+@derive(std.Json)
+priv struct HistoryWorkoutDto {
+    pub id: str
+    pub date: str
+    pub label: str
+    pub time: str
+    pub template: std.json.Value
+    pub minutes: i64
+    pub sets: i64
+    pub volume: i64
+    pub prs: Vec<str>
+    pub crowd: Option<str>
+    pub exercises: Vec<HistoryExerciseDto>
+    pub finished_at: Option<str>
+    pub rate: Vec<ButtonDto>
+    @std.Json(omit_empty)
+    pub last: Option<std.json.Value> = .None
+}
+
+@derive(std.Json)
+priv struct InsightWeekDto {
+    pub label: str
+    pub start: str
+    pub count: i64
+}
+
+@derive(Copy, std.Json)
+priv struct InsightKpisDto {
+    pub workouts_30d: i64
+    pub this_week: i64
+    pub volume_7d: i64
+    pub volume_prev_7d: i64
+    pub prs_30d: i64
+}
+
+@derive(std.Json)
+priv struct ProgressPointDto {
+    pub date: str
+    pub label: str
+    pub weight: f64
+    pub reps: i64
+    pub e1rm: f64
+}
+
+@derive(std.Json)
+priv struct ProgressEntryDto {
+    pub id: str
+    pub name: str
+    pub points: Vec<ProgressPointDto>
+}
+
+@derive(std.Json)
+priv struct MuscleVolumeDto {
+    pub muscle: str
+    pub volume: i64
+    pub sets: i64
+}
+
+@derive(Copy, std.Json)
+priv struct HeatmapCellDto {
+    pub weekday: i64
+    pub hour: i64
+    pub count: f64
+    pub days: i64
+}
+
+@derive(std.Json)
+priv struct BodyWeightDto {
+    pub date: str
+    pub label: str
+    pub kg: f64
+    pub avg: f64
+}
+
+@derive(std.Json)
+priv struct InsightsDto {
+    pub target: i64
+    pub weeks: Vec<InsightWeekDto>
+    pub kpis: InsightKpisDto
+    pub progress: Vec<ProgressEntryDto>
+    pub muscles: Vec<MuscleVolumeDto>
+    pub heatmap: Vec<HeatmapCellDto>
+    pub weight: Vec<BodyWeightDto>
+}
+
+@derive(std.Json)
+priv struct MemoryNoteDto {
+    pub id: Option<i64>
+    pub text: str
+    pub expires_at: Option<str>
+    pub updated_at: str
+}
+
+@derive(Copy, std.Json)
+priv struct MemoryBudgetDto {
+    pub used: i64
+    pub limit: i64
+}
+
+@derive(Copy, std.Json)
+priv struct MemoryUsageDto {
+    pub owner: MemoryBudgetDto
+    pub learned: MemoryBudgetDto
+}
+
+@derive(std.Json)
+priv struct MemoryDto {
+    pub owner: Vec<MemoryNoteDto>
+    pub learned: Vec<MemoryNoteDto>
+    pub usage: MemoryUsageDto
+}
+
+@derive(std.Json)
+priv struct ExtensionVersionDto {
+    pub version: i64
+    pub author: str
+    pub enabled: bool
+    pub summary: str
+    pub same: bool
+    pub when: str
+}
+
+@derive(std.Json)
+priv struct ExtensionItemDto {
+    pub id: i64
+    pub kind: str
+    pub name: str
+    pub enabled: bool
+    pub summary: str
+    pub spec: std.json.Value
+    pub versions: Vec<ExtensionVersionDto>
+}
+
+@derive(std.Json)
+priv struct CapabilityGapDto {
+    pub when: str
+    pub source: str
+    pub asked: str
+    pub tried: str
+    pub why: str
+}
+
+@derive(std.Json)
+priv struct ExtensionsDto {
+    pub items: Vec<ExtensionItemDto>
+    pub gaps: Vec<CapabilityGapDto>
+}
+
+@derive(std.Json)
+priv struct ActivityItemDto {
+    pub time: str
+    pub day: str
+    pub text: Option<str>
+}
+
+@derive(std.Json)
+priv struct StartTemplateDto {
+    pub id: str
+    pub name: str
+}
+
+@derive(std.Json)
+priv struct ProfileSnapshotDto {
+    pub weekly_target_sessions: i64
+    pub rest_seconds: i64
+    pub earliest_workout_start: str
+    pub latest_workout_finish: str
+    pub weight_unit: str
+}
+
+@derive(Copy, std.Json)
+priv struct RuntimeSnapshotDto {
+    pub enabled: bool
+}
+
+@derive(std.Json)
+priv struct SnapshotHeadDto {
+    pub captured_at: str
+    pub timezone: str
+    pub unit: str
+    pub setup_done: bool
+    pub ics_path: Option<str>
+    pub profile: ProfileSnapshotDto
+    pub runtime: RuntimeSnapshotDto
+    pub range: str
+    pub days: Vec<DayDto>
+    pub next: std.json.Value
+    pub workout: std.json.Value
+    pub memory: MemoryDto
+    pub extensions: ExtensionsDto
+    pub plans: Vec<PlanDto>
+    pub previews: std.json.Value
+    pub activity: Vec<ActivityItemDto>
+}
+
+@derive(std.Json)
+priv struct TodaySnapshotDto {
+    pub captured_at: str
+    pub timezone: str
+    pub unit: str
+    pub setup_done: bool
+    pub range: str
+    pub days: Vec<DayDto>
+    pub next: std.json.Value
+    pub workout: std.json.Value
+    pub start_templates: Vec<StartTemplateDto>
+    pub crowd: CrowdTodayDto
+    pub previews: std.json.Value
+    pub activity: Vec<ActivityItemDto>
+}
+
+@derive(std.Json)
+priv struct LiveSnapshotDto {
+    pub captured_at: str
+    pub timezone: str
+    pub unit: str
+    pub setup_done: bool
+    pub workout: std.json.Value
+    pub next: std.json.Value
+}
+
 /// The next seven days from today, each with its session (if any).
-priv fn days(db: gymclaw.db.sqlite.Connection, tz: time.TimeZone, today: std.time.Date) -> Vec<std.json.Value> needs { gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
+priv fn days(db: gymclaw.db.sqlite.Connection, tz: time.TimeZone, today: std.time.Date) -> Vec<DayDto> needs { gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let start = start_of(today, tz)
     let end = start.hours(24 * 7)
     let sql = "SELECT ${gymclaw.domain.calendar.PLANNED_SESSION_COLS} FROM planned_session WHERE planned_start_at >= ?1 AND planned_start_at < ?2 AND status NOT IN ('CANCELLED', 'MISSED') ORDER BY planned_start_at"
@@ -228,7 +607,7 @@ priv fn days(db: gymclaw.db.sqlite.Connection, tz: time.TimeZone, today: std.tim
         let day_key = gymclaw.time.local_date_str(s.planned_start_at, tz)
         by_day.insert(move day_key, move s)
     }
-    let out: Vec<std.json.Value> = []
+    let out: Vec<DayDto> = []
     for offset in 0..7 {
         let day = std.time.add_days(today, offset.to_i64())
         let day_key = std.time.format_date(day)
@@ -248,12 +627,12 @@ priv fn days(db: gymclaw.db.sqlite.Connection, tz: time.TimeZone, today: std.tim
             .None => .None
         }
         let wd = std.time.weekday_short(std.time.weekday(day))
-        out.push(gymclaw.json_util.to_value(DayDto {
+        out.push(DayDto {
             name: wd,
             date: day.day.to_i64(),
             today: offset == 0,
             session: move session_opt,
-        }))
+        })
     }
     out
 }
@@ -306,7 +685,7 @@ pub fn next_session(
     let sets_obj = json_field_or_null(row.workout_plan_json, "sets")
     let forecast_raw = json_field_or_null(row.workout_plan_json, "crowd_forecast")
     let forecast = if forecast_raw.is_object() { forecast_raw } else { gymclaw.json_util.empty_obj() }
-    let exercises: Vec<std.json.Value> = []
+    let exercises: Vec<NextExerciseDto> = []
     for i in 0..template.exercises.len() {
         let spec = template.exercises[i]
         let last = gymclaw.domain.preview.last_set(db, spec.id)?
@@ -327,7 +706,7 @@ pub fn next_session(
         }
         let sets_val = {
             let from_plan = json_field_or_null(sets_obj, spec.id)
-            if from_plan.is_null() { gymclaw.json_util.i64_val(spec.working_sets) } else { from_plan }
+            if from_plan.is_null() { std.json.Value.from_i64(spec.working_sets) } else { from_plan }
         }
         let time_opt: Option<str> = match spec.set_seconds() {
             .Some(s) => .Some(gymclaw.domain.templates.format_time(s))
@@ -337,7 +716,7 @@ pub fn next_session(
             .Some(l) => .Some(spec.kind().in_unit(unit).set(l.weight, l.reps, l.seconds, l.meters))
             .None => .None
         }
-        exercises.push(gymclaw.json_util.to_value(NextExerciseDto {
+        exercises.push(NextExerciseDto {
             id: spec.id.clone(),
             name: spec.name.clone(),
             svg_url: svg_url(cat, spec.name, spec.guide_id),
@@ -346,25 +725,25 @@ pub fn next_session(
             time: time_opt,
             target: target_text(spec, next_w, unit),
             last: last_opt,
-        }))
+        })
     }
     let today = gymclaw.time.local_date_str(row.planned_start_at, tz) == gymclaw.time.local_date_str(now, tz)
     let can_begin = now.ns >= row.prep_start_at.ns && gymclaw.domain.workout.startable(db, row, now)?
-    let begin_val = if can_begin {
-        gymclaw.json_util.str_val(gymclaw.domain.coach.begin_data(row.id))
+    let begin: Option<str> = if can_begin {
+        .Some(gymclaw.domain.coach.begin_data(row.id))
     } else {
-        gymclaw.json_util.null_val()
+        .None
     }
-    gymclaw.json_util.obj_val([
-        ("template", gymclaw.json_util.str_val(template.name)),
-        ("when", gymclaw.json_util.str_val(fmt_day_hm(row.planned_start_at, tz))),
-        ("leave", gymclaw.json_util.str_val(gymclaw.time.local_hm(row.leave_home_at, tz))),
-        ("today", gymclaw.json_util.bool_val(today)),
-        ("begin", move begin_val),
-        ("crowd", json_field_or_null(forecast, "feel")),
-        ("count", json_field_or_null(forecast, "count")),
-        ("exercises", gymclaw.json_util.list_val(move exercises)),
-    ])
+    gymclaw.json_util.to_value(NextSessionDto {
+        template: template.name,
+        when: fmt_day_hm(row.planned_start_at, tz),
+        leave: gymclaw.time.local_hm(row.leave_home_at, tz),
+        today,
+        begin,
+        crowd: json_field_or_null(forecast, "feel"),
+        count: json_field_or_null(forecast, "count"),
+        exercises: move exercises,
+    })
 }
 
 priv fn load_filtered_templates(db: gymclaw.db.sqlite.Connection) -> Vec<(str, std.json.Value)> needs { gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
@@ -393,14 +772,14 @@ priv fn plans(
     db: gymclaw.db.sqlite.Connection,
     unit: gymclaw.db.models.WeightUnit,
     cat: gymclaw.domain.illustrations.Catalog,
-) -> Vec<std.json.Value> needs { gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
+) -> Vec<PlanDto> needs { gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let templates = load_filtered_templates(db)?
     let progression = load_progression_map(db)?
-    let out: Vec<std.json.Value> = []
+    let out: Vec<PlanDto> = []
     for i in 0..templates.len() {
         let (tid, _) = templates[i]
         let template = gymclaw.domain.templates.get_template(db, tid)?
-        let exercises: Vec<std.json.Value> = []
+        let exercises: Vec<PlanExerciseDto> = []
         for j in 0..template.exercises.len() {
             let spec = template.exercises[j]
             let next_w = match progression.lookup(spec.id) {
@@ -409,43 +788,43 @@ priv fn plans(
             }
             let muscle: Option<str> = match cat.primary_muscle(spec.guide_id) {
                 .Some(m) => .Some(m)
-                .None => spec.muscle
+                .None => spec.muscle.clone()
             }
             let equipment: Option<str> = match spec.guide_id {
                 .Some(g) => match cat.get(g) {
-                    .Some(item) => .Some(item.equipment)
+                    .Some(item) => .Some(item.equipment.clone())
                     .None => .None
                 }
                 .None => .None
             }
-            let time_val = match spec.set_seconds() {
-                .Some(s) => gymclaw.json_util.str_val(gymclaw.domain.templates.format_time(s))
-                .None => gymclaw.json_util.null_val()
+            let time_opt: Option<str> = match spec.set_seconds() {
+                .Some(s) => .Some(gymclaw.domain.templates.format_time(s))
+                .None => .None
             }
-            exercises.push(gymclaw.json_util.obj_val([
-                ("id", gymclaw.json_util.str_val(spec.id)),
-                ("name", gymclaw.json_util.str_val(spec.name)),
-                ("guide_id", gymclaw.json_util.opt_str_val(spec.guide_id)),
-                ("svg_url", gymclaw.json_util.opt_str_val(svg_url(cat, spec.name, spec.guide_id))),
-                ("muscle", gymclaw.json_util.opt_str_val(muscle)),
-                ("bodyweight", gymclaw.json_util.bool_val(cat.bodyweight(spec.guide_id))),
-                ("sets", gymclaw.json_util.i64_val(spec.working_sets)),
-                ("rep_min", gymclaw.json_util.i64_val(spec.rep_min)),
-                ("rep_max", gymclaw.json_util.i64_val(spec.rep_max)),
-                ("weight", gymclaw.json_util.f64_val(next_w)),
-                ("rest_seconds", gymclaw.json_util.opt_i64_val(spec.rest_seconds)),
-                ("measure", gymclaw.json_util.str_val(spec.measure.as_str())),
-                ("load", gymclaw.json_util.str_val(spec.load.as_str())),
-                ("equipment", gymclaw.json_util.opt_str_val(equipment)),
-                ("time", move time_val),
-                ("target", gymclaw.json_util.str_val(target_text(spec, next_w, unit))),
-            ]))
+            exercises.push(PlanExerciseDto {
+                id: spec.id.clone(),
+                name: spec.name.clone(),
+                guide_id: spec.guide_id.clone(),
+                svg_url: svg_url(cat, spec.name, spec.guide_id),
+                muscle,
+                bodyweight: cat.bodyweight(spec.guide_id),
+                sets: spec.working_sets,
+                rep_min: spec.rep_min,
+                rep_max: spec.rep_max,
+                weight: next_w,
+                rest_seconds: spec.rest_seconds,
+                measure: spec.measure.as_str(),
+                load: spec.load.as_str(),
+                equipment,
+                time: time_opt,
+                target: target_text(spec, next_w, unit),
+            })
         }
-        out.push(gymclaw.json_util.obj_val([
-            ("id", gymclaw.json_util.str_val(template.id)),
-            ("name", gymclaw.json_util.str_val(template.name)),
-            ("exercises", gymclaw.json_util.list_val(move exercises)),
-        ]))
+        out.push(PlanDto {
+            id: template.id,
+            name: template.name,
+            exercises: move exercises,
+        })
     }
     out
 }
@@ -461,21 +840,29 @@ pub fn catalog_from(cat: gymclaw.domain.illustrations.Catalog) -> Vec<std.json.V
     for i in 0..cat.slugs.len() {
         let slug = cat.slugs[i]
         if cat.get(slug) is .Some(item) {
-            let sec: Vec<std.json.Value> = []
-            for j in 0..item.secondary_muscles.len() {
-                sec.push(gymclaw.json_util.str_val(item.secondary_muscles[j]))
-            }
-            out.push(gymclaw.json_util.obj_val([
-                ("guide_id", gymclaw.json_util.str_val(item.slug)),
-                ("name", gymclaw.json_util.str_val(item.name)),
-                ("equipment", gymclaw.json_util.str_val(item.equipment)),
-                ("muscle", gymclaw.json_util.str_val(item.primary_muscle)),
-                ("secondary_muscles", gymclaw.json_util.list_val(move sec)),
-                ("svg_url", gymclaw.json_util.str_val("/illustrations/${item.slug}.svg")),
-            ]))
+            let sec: Vec<str> = [m.clone() for m in item.secondary_muscles]
+            out.push(gymclaw.json_util.to_value(CatalogItemDto {
+                guide_id: item.slug.clone(),
+                name: item.name.clone(),
+                equipment: item.equipment.clone(),
+                muscle: item.primary_muscle.clone(),
+                secondary_muscles: move sec,
+                svg_url: "/illustrations/${item.slug}.svg",
+            }))
         }
     }
     out
+}
+
+priv fn collect_preview_url(url_opt: Option<str>, cat: gymclaw.domain.illustrations.Catalog, mut out: Map<str, str>) needs { std.sys.Fs } {
+    if url_opt is .Some(url) {
+        if !out.contains(url) && url.starts_with("/illustrations/") && url.ends_with(".svg") {
+            let slug = url[15..url.len() - 4]
+            if cat.lqip_data_uri(slug) is .Some(uri) {
+                out.insert(url.clone(), move uri)
+            }
+        }
+    }
 }
 
 priv fn walk_previews(v: std.json.Value, cat: gymclaw.domain.illustrations.Catalog, mut out: Map<str, str>) needs { std.sys.Fs } {
@@ -538,13 +925,13 @@ priv fn active_workout(
         [],
     )?
     let .Some(r) = opt_row else {
-        return gymclaw.json_util.null_val()
+        return std.json.Value.Null
     }
     let w_id = r.get_str(0)?
     let snapshot_json = r.get_json(1)?
     let data = gymclaw.domain.workout.current(db, w_id, now)?
     let ex_rows = gymclaw.domain.workout.exercises(db, w_id)?
-    let exercises: Vec<std.json.Value> = []
+    let exercises: Vec<ActiveWorkoutExerciseDto> = []
     for i in 0..ex_rows.len() {
         let row = ex_rows[i]
         if row.status == .Substituted {
@@ -553,63 +940,63 @@ priv fn active_workout(
         let name = gymclaw.json_util.get_str(row.config_json, "name") ?? ""
         let guide_id = gymclaw.json_util.get_str(row.config_json, "guide_id")
         let done_logs = gymclaw.domain.workout.logs(db, row.id, .Some(.Working))?
-        exercises.push(gymclaw.json_util.obj_val([
-            ("id", gymclaw.json_util.str_val(row.id)),
-            ("exercise_id", gymclaw.json_util.str_val(row.exercise_id)),
-            ("name", gymclaw.json_util.str_val(name)),
-            ("svg_url", gymclaw.json_util.opt_str_val(svg_url(cat, name, guide_id))),
-            ("sets", gymclaw.json_util.i64_val(row.planned_working_sets)),
-            ("done", gymclaw.json_util.i64_val(done_logs.len().to_i64())),
-            ("status", gymclaw.json_util.str_val(row.status.as_str())),
-        ]))
+        exercises.push(ActiveWorkoutExerciseDto {
+            id: row.id.clone(),
+            exercise_id: row.exercise_id.clone(),
+            name: name.clone(),
+            svg_url: svg_url(cat, name, guide_id),
+            sets: row.planned_working_sets,
+            done: done_logs.len().to_i64(),
+            status: row.status.as_str(),
+        })
     }
     let active_raw = json_field_or_null(data, "active_exercise")
-    let eta_val = match gymclaw.json_util.get_str(data, "eta") {
+    let eta: Option<str> = match gymclaw.json_util.get_str(data, "eta") {
         .Some(e) => {
             try {
                 let ts = gymclaw.time.Ts.parse(e, .None)?
-                gymclaw.json_util.str_val(gymclaw.time.local_hm(ts, tz))
+                .Some(gymclaw.time.local_hm(ts, tz))
             } catch {
-                _ => gymclaw.json_util.null_val()
+                _ => .None
             }
         }
-        .None => gymclaw.json_util.null_val()
+        .None => .None
     }
-    let active_val = if active_raw.is_object() {
-        let time_val = match gymclaw.json_util.get_i64(active_raw, "seconds") {
-            .Some(s) => gymclaw.json_util.str_val(gymclaw.domain.templates.format_time(s))
-            .None => gymclaw.json_util.null_val()
+    let active: Option<ActiveExerciseDetailDto> = if active_raw.is_object() {
+        let time_opt: Option<str> = match gymclaw.json_util.get_i64(active_raw, "seconds") {
+            .Some(s) => .Some(gymclaw.domain.templates.format_time(s))
+            .None => .None
         }
-        gymclaw.json_util.obj_val([
-            ("id", json_field_or_null(active_raw, "id")),
-            ("name", json_field_or_null(active_raw, "name")),
-            ("set_type", json_field_or_null(active_raw, "set_type")),
-            ("set_number", json_field_or_null(active_raw, "set_number")),
-            ("sets", json_field_or_null(active_raw, "working_sets")),
-            ("weight", json_field_or_null(active_raw, "target_weight")),
-            ("rep_min", json_field_or_null(active_raw, "rep_min")),
-            ("rep_max", json_field_or_null(active_raw, "rep_max")),
-            ("time", move time_val),
-        ])
+        .Some(ActiveExerciseDetailDto {
+            id: json_field_or_null(active_raw, "id"),
+            name: json_field_or_null(active_raw, "name"),
+            set_type: json_field_or_null(active_raw, "set_type"),
+            set_number: json_field_or_null(active_raw, "set_number"),
+            sets: json_field_or_null(active_raw, "working_sets"),
+            weight: json_field_or_null(active_raw, "target_weight"),
+            rep_min: json_field_or_null(active_raw, "rep_min"),
+            rep_max: json_field_or_null(active_raw, "rep_max"),
+            time: time_opt,
+        })
     } else {
-        gymclaw.json_util.null_val()
+        .None
     }
     let rest_job = json_field_or_null(data, "rest_job")
     let rest_until = json_field_or_null(rest_job, "due_at")
     let last = gymclaw.domain.coach.app.app_last(db, w_id)?
     let live = gymclaw.domain.coach.app.app_live(db, w_id, now)?
     let tpl_name = json_field_or_null(snapshot_json, "name")
-    let tpl_val = if tpl_name.is_null() { gymclaw.json_util.str_val("Workout") } else { tpl_name }
-    gymclaw.json_util.obj_val([
-        ("id", gymclaw.json_util.str_val(w_id)),
-        ("template", move tpl_val),
-        ("eta", move eta_val),
-        ("active", move active_val),
-        ("rest_until", move rest_until),
-        ("last", move last),
-        ("exercises", gymclaw.json_util.list_val(move exercises)),
-        ("live", move live),
-    ])
+    let tpl_val = if tpl_name.is_null() { std.json.Value.Str { value: "Workout" } } else { tpl_name }
+    gymclaw.json_util.to_value(ActiveWorkoutDto {
+        id: w_id,
+        template: move tpl_val,
+        eta,
+        active: move active,
+        rest_until: move rest_until,
+        last: move last,
+        exercises: move exercises,
+        live: move live,
+    })
 }
 
 /// Gym readings of the last `lookback_days` as `[local minutes, count]`, oldest first.
@@ -644,31 +1031,31 @@ priv fn crowd_state(
     now: gymclaw.time.Ts,
     polling: bool,
     lookback_days: i64,
-) -> std.json.Value needs { gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
+) -> CrowdStateDto needs { gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let cutoff = now.hours(-24 * lookback_days)
     let latest_row = db.query_opt(
         "SELECT observed_at, raw_value FROM crowd_observation WHERE source = 'GYM_API' AND observed_at <= ?1 AND observed_at >= ?2 ORDER BY observed_at DESC LIMIT 1",
         [gymclaw.db.sqlite.val_ts(now), gymclaw.db.sqlite.val_ts(cutoff)],
     )?
-    let latest = match latest_row {
+    let latest: Option<CrowdLatestDto> = match latest_row {
         .Some(r) => {
             let obs_at = r.get_ts(0)?
             let raw_val = r.get_f64(1)?
-            gymclaw.json_util.obj_val([
-                ("count", gymclaw.json_util.f64_val(raw_val)),
-                ("at", gymclaw.json_util.str_val(obs_at.iso())),
-                ("time", gymclaw.json_util.str_val(gymclaw.time.local_hm(obs_at, tz))),
-            ])
+            .Some(CrowdLatestDto {
+                count: raw_val,
+                at: obs_at.iso(),
+                time: gymclaw.time.local_hm(obs_at, tz),
+            })
         }
-        .None => gymclaw.json_util.null_val()
+        .None => .None
     }
     let health = gymclaw.domain.crowd.polling_health(db, now)?
-    gymclaw.json_util.obj_val([
-        ("now", move latest),
-        ("local_now", gymclaw.json_util.i64_val(local_minutes(now, tz))),
-        ("polling", gymclaw.json_util.bool_val(polling)),
-        ("health", move health),
-    ])
+    CrowdStateDto {
+        now: move latest,
+        local_now: local_minutes(now, tz),
+        polling,
+        health: move health,
+    }
 }
 
 priv fn crowd_sessions_window(
@@ -677,23 +1064,23 @@ priv fn crowd_sessions_window(
     now: gymclaw.time.Ts,
     back_days: i64,
     ahead_days: i64,
-) -> Vec<std.json.Value> needs { gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
+) -> Vec<CrowdSessionDto> needs { gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let from = now.hours(-24 * back_days)
     let to = now.hours(24 * ahead_days)
     let rows = db.query(
         "SELECT planned_start_at, status, workout_plan_json FROM planned_session WHERE status != 'CANCELLED' AND planned_start_at >= ?1 AND planned_start_at < ?2 ORDER BY planned_start_at",
         [gymclaw.db.sqlite.val_ts(from), gymclaw.db.sqlite.val_ts(to)],
     )?
-    let out: Vec<std.json.Value> = []
+    let out: Vec<CrowdSessionDto> = []
     for i in 0..rows.len() {
         let start_at = rows[i].get_ts(0)?
         let status = rows[i].get_str(1)?
         let plan_json = rows[i].get_json(2)?
-        out.push(gymclaw.json_util.obj_val([
-            ("start", gymclaw.json_util.i64_val(local_minutes(start_at, tz))),
-            ("status", gymclaw.json_util.str_val(status)),
-            ("name", json_template_name(plan_json)),
-        ]))
+        out.push(CrowdSessionDto {
+            start: local_minutes(start_at, tz),
+            status,
+            name: json_template_name(plan_json),
+        })
     }
     out
 }
@@ -705,15 +1092,8 @@ priv fn present_opt(s: Option<str>) -> Option<str> {
     }
 }
 
-priv fn buttons_to_json(btns: Vec<gymclaw.domain.view.Button>) -> std.json.Value {
-    let out: Vec<std.json.Value> = []
-    for i in 0..btns.len() {
-        out.push(gymclaw.json_util.obj_val([
-            ("text", gymclaw.json_util.str_val(btns[i].text)),
-            ("data", gymclaw.json_util.str_val(btns[i].data)),
-        ]))
-    }
-    gymclaw.json_util.list_val(move out)
+priv fn buttons_to_dtos(btns: Vec<gymclaw.domain.view.Button>) -> Vec<ButtonDto> {
+    [ButtonDto { text: b.text.clone(), data: b.data.clone() } for b in btns]
 }
 
 /// Finished workouts, newest first, with every working set. PRs: a heavier top set than any earlier
@@ -724,6 +1104,20 @@ pub fn history(
     unit: gymclaw.db.models.WeightUnit,
     cat: gymclaw.domain.illustrations.Catalog,
 ) -> Vec<std.json.Value> needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
+    let dtos = history_dtos(db, tz, unit, cat)?
+    let out: Vec<std.json.Value> = []
+    for d in move dtos {
+        out.push(gymclaw.json_util.to_value(d))
+    }
+    out
+}
+
+priv fn history_dtos(
+    db: gymclaw.db.sqlite.Connection,
+    tz: time.TimeZone,
+    unit: gymclaw.db.models.WeightUnit,
+    cat: gymclaw.domain.illustrations.Catalog,
+) -> Vec<HistoryWorkoutDto> needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let w_rows = db.query(
         "SELECT id, started_at, completed_at, actual_duration_seconds, template_snapshot FROM workout_session WHERE status = 'PLAN_UPDATED' AND completed_at IS NOT NULL ORDER BY completed_at",
         [],
@@ -815,7 +1209,7 @@ pub fn history(
         logs_by_exercise.insert(move ex_row_id, move list)
     }
     let best: Map<str, f64> = Map.new()
-    let result: Vec<std.json.Value> = []
+    let result: Vec<HistoryWorkoutDto> = []
     for wi in 0..w_rows.len() {
         let wr = w_rows[wi]
         let w_id = wr.get_str(0)?
@@ -823,10 +1217,10 @@ pub fn history(
         let w_completed = wr.get_opt_ts(2)?
         let w_duration = wr.get_opt_i64(3)?
         let w_snap = wr.get_json(4)?
-        let exercises: Vec<std.json.Value> = []
+        let exercises: Vec<HistoryExerciseDto> = []
         let volume = 0.0
         let sets_count: i64 = 0
-        let prs: Vec<std.json.Value> = []
+        let prs: Vec<str> = []
         let last_log: Option<gymclaw.time.Ts> = .None
         let abandoned = false
         let w_ex_list = match exercises_by_workout.remove(w_id) {
@@ -864,7 +1258,7 @@ pub fn history(
             if meas == .Reps {
                 if best.lookup(row.exercise_id) is .Some(b) {
                     if top > b {
-                        prs.push(gymclaw.json_util.str_val(name))
+                        prs.push(name.clone())
                     }
                     if top > b {
                         best.insert(row.exercise_id.clone(), top)
@@ -892,7 +1286,7 @@ pub fn history(
                 .Some(g) => g
                 .None => match tpl_guide {
                     .Some(g) => g
-                    .None => row.exercise_id
+                    .None => row.exercise_id.clone()
                 }
             }
             let muscle: Option<str> = match cat.primary_muscle(.Some(guide.clone())) {
@@ -901,34 +1295,34 @@ pub fn history(
             }
             let guide_for_svg: Option<str> = if cat.contains(guide) { .Some(guide.clone()) } else { .None }
             let equipment: Option<str> = match cat.get(guide) {
-                .Some(item) => .Some(item.equipment)
+                .Some(item) => .Some(item.equipment.clone())
                 .None => .None
             }
-            let set_vals: Vec<std.json.Value> = []
+            let set_vals: Vec<HistorySetDto> = []
             for si in 0..done.len() {
                 let s = done[si]
-                set_vals.push(gymclaw.json_util.obj_val([
-                    ("id", gymclaw.json_util.str_val(s.id)),
-                    ("weight", gymclaw.json_util.f64_val(s.weight)),
-                    ("reps", gymclaw.json_util.i64_val(s.reps)),
-                    ("seconds", gymclaw.json_util.opt_i64_val(s.seconds)),
-                    ("meters", gymclaw.json_util.opt_f64_val(s.meters)),
-                    ("text", gymclaw.json_util.str_val(kind.set(s.weight, s.reps, s.seconds, s.meters))),
-                    ("rank", gymclaw.json_util.f64_val(kind.signed(s.weight))),
-                ]))
+                set_vals.push(HistorySetDto {
+                    id: s.id.clone(),
+                    weight: s.weight,
+                    reps: s.reps,
+                    seconds: s.seconds,
+                    meters: s.meters,
+                    text: kind.set(s.weight, s.reps, s.seconds, s.meters),
+                    rank: kind.signed(s.weight),
+                })
             }
-            exercises.push(gymclaw.json_util.obj_val([
-                ("id", gymclaw.json_util.str_val(row.exercise_id)),
-                ("name", gymclaw.json_util.str_val(name)),
-                ("muscle", gymclaw.json_util.opt_str_val(muscle)),
-                ("svg_url", gymclaw.json_util.opt_str_val(svg_url(cat, name, guide_for_svg))),
-                ("lifted", gymclaw.json_util.bool_val(lifted)),
-                ("unit", gymclaw.json_util.str_val(kind.unit_label())),
-                ("added", gymclaw.json_util.bool_val(kind.load == .Added)),
-                ("per_side", gymclaw.json_util.bool_val(kind.per_side)),
-                ("equipment", gymclaw.json_util.opt_str_val(equipment)),
-                ("sets", gymclaw.json_util.list_val(move set_vals)),
-            ]))
+            exercises.push(HistoryExerciseDto {
+                id: row.exercise_id.clone(),
+                name: name.clone(),
+                muscle,
+                svg_url: svg_url(cat, name, guide_for_svg),
+                lifted,
+                unit: kind.unit_label(),
+                added: kind.load == .Added,
+                per_side: kind.per_side,
+                equipment,
+                sets: move set_vals,
+            })
         }
         let started_at = match w_started {
             .Some(ts) => ts
@@ -943,46 +1337,48 @@ pub fn history(
                 seconds = last.diff_secs(started_at)
             }
         }
-        let crowd_val = match ratings.lookup(w_id) {
+        let crowd_opt: Option<str> = match ratings.lookup(w_id) {
             .Some(r) => crowd_rating_label(r)
-            .None => gymclaw.json_util.null_val()
+            .None => .None
         }
-        let rate_val = if !ask_crowd || ratings.contains(w_id) {
-            gymclaw.json_util.list_val([])
+        let rate_btns: Vec<ButtonDto> = if !ask_crowd || ratings.contains(w_id) {
+            []
         } else {
-            buttons_to_json(gymclaw.domain.coach.crowd_buttons(w_id)?)
+            buttons_to_dtos(gymclaw.domain.coach.crowd_buttons(w_id)?)
         }
-        let finished_val = match w_completed {
-            .Some(ts) => gymclaw.json_util.str_val(ts.iso())
-            .None => gymclaw.json_util.null_val()
+        let finished_opt: Option<str> = match w_completed {
+            .Some(ts) => .Some(ts.iso())
+            .None => .None
         }
         let tpl_name = json_field_or_null(w_snap, "name")
-        let tpl_val = if tpl_name.is_null() { gymclaw.json_util.str_val("Workout") } else { tpl_name }
+        let tpl_val = if tpl_name.is_null() { std.json.Value.Str { value: "Workout" } } else { tpl_name }
         let is_newest = wi + 1 == w_rows.len()
-        let pairs: Vec<(str, std.json.Value)> = [
-            ("id", gymclaw.json_util.str_val(w_id)),
-            ("date", gymclaw.json_util.str_val(gymclaw.time.local_date_str(started_at, tz))),
-            ("label", gymclaw.json_util.str_val(fmt_date_label(started_at, tz))),
-            ("time", gymclaw.json_util.str_val(gymclaw.time.local_hm(started_at, tz))),
-            ("template", move tpl_val),
-            ("minutes", gymclaw.json_util.i64_val(div_euclid(seconds, 60))),
-            ("sets", gymclaw.json_util.i64_val(sets_count)),
-            ("volume", gymclaw.json_util.i64_val(round_digits(volume, 0).to_i64())),
-            ("prs", gymclaw.json_util.list_val(move prs)),
-            ("crowd", move crowd_val),
-            ("exercises", gymclaw.json_util.list_val(move exercises)),
-            ("finished_at", move finished_val),
-            ("rate", move rate_val),
-        ]
-        if is_newest {
-            pairs.push(("last", gymclaw.domain.coach.app.app_last(db, w_id)?))
+        let last_opt: Option<std.json.Value> = if is_newest {
+            .Some(gymclaw.domain.coach.app.app_last(db, w_id)?)
+        } else {
+            .None
         }
-        result.push(gymclaw.json_util.obj_val(move pairs))
+        result.push(HistoryWorkoutDto {
+            id: w_id,
+            date: gymclaw.time.local_date_str(started_at, tz),
+            label: fmt_date_label(started_at, tz),
+            time: gymclaw.time.local_hm(started_at, tz),
+            template: move tpl_val,
+            minutes: div_euclid(seconds, 60),
+            sets: sets_count,
+            volume: round_digits(volume, 0).to_i64(),
+            prs: move prs,
+            crowd: crowd_opt,
+            exercises: move exercises,
+            finished_at: finished_opt,
+            rate: move rate_btns,
+            last: move last_opt,
+        })
     }
     // Reverse to newest first.
-    let reversed: Vec<std.json.Value> = []
+    let reversed: Vec<HistoryWorkoutDto> = []
     while !result.is_empty() {
-        let popped: Option<std.json.Value> = try { .Some(result.pop()?) } catch { _ => .None }
+        let popped: Option<HistoryWorkoutDto> = try { .Some(result.pop()?) } catch { _ => .None }
         if popped is .Some(item) {
             reversed.push(move item)
         }
@@ -995,8 +1391,7 @@ priv fn one_rep_max(weight: f64, reps: i64) -> f64 {
     round_digits(gymclaw.domain.trends.e1rm(weight, reps) * 2.0, 0) / 2.0
 }
 
-priv fn parse_workout_date(w: std.json.Value) -> Option<std.time.Date> {
-    let s = gymclaw.json_util.get_str(w, "date") ?? ""
+priv fn parse_date_opt(s: str) -> Option<std.time.Date> {
     try { .Some(std.time.parse_date(s)?) } catch { _ => .None }
 }
 
@@ -1006,23 +1401,17 @@ priv struct MuscleStat {
     sets: i64
 }
 
-priv struct ProgressEntry {
-    id: str
-    name: str
-    points: Vec<std.json.Value>
-}
-
 /// Numbers that answer: am I consistent, am I progressing, what am I training, when is it quiet.
 priv fn insights(
     db: gymclaw.db.sqlite.Connection,
     tz: time.TimeZone,
     now: gymclaw.time.Ts,
     profile: gymclaw.domain.profile.Profile,
-    done: [std.json.Value],
-) -> std.json.Value needs { gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
+    done: [HistoryWorkoutDto],
+) -> InsightsDto needs { gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let today = gymclaw.time.local_datetime(now, tz).date
     let monday = std.time.add_days(today, -weekday_zero_monday(std.time.weekday(today)))
-    let weeks: Vec<std.json.Value> = []
+    let weeks: Vec<InsightWeekDto> = []
     let last_week_count: i64 = 0
     let back: i64 = 7
     while back >= 0 {
@@ -1032,7 +1421,7 @@ priv fn insights(
         let end_days = std.time.days_from_civil(end)
         let count: i64 = 0
         for i in 0..done.len() {
-            if parse_workout_date(done[i]) is .Some(d) {
+            if parse_date_opt(done[i].date) is .Some(d) {
                 let dd = std.time.days_from_civil(d)
                 if dd >= start_days && dd < end_days {
                     count += 1
@@ -1040,11 +1429,11 @@ priv fn insights(
             }
         }
         last_week_count = count
-        weeks.push(gymclaw.json_util.obj_val([
-            ("label", gymclaw.json_util.str_val(fmt_d_b(start))),
-            ("start", gymclaw.json_util.str_val(std.time.format_date(start))),
-            ("count", gymclaw.json_util.i64_val(count)),
-        ]))
+        weeks.push(InsightWeekDto {
+            label: fmt_d_b(start),
+            start: std.time.format_date(start),
+            count,
+        })
         back -= 1
     }
     let vol_7d_start = std.time.days_from_civil(std.time.add_days(today, -6))
@@ -1056,9 +1445,9 @@ priv fn insights(
     let workouts_30d: i64 = 0
     let prs_30d: i64 = 0
     for i in 0..done.len() {
-        if parse_workout_date(done[i]) is .Some(d) {
+        if parse_date_opt(done[i].date) is .Some(d) {
             let dd = std.time.days_from_civil(d)
-            let v = gymclaw.json_util.get_i64(done[i], "volume") ?? 0
+            let v = done[i].volume
             if dd >= vol_7d_start && dd < vol_7d_end {
                 vol_7d += v
             }
@@ -1067,85 +1456,60 @@ priv fn insights(
             }
             if dd >= recent_cut {
                 workouts_30d += 1
-                let prs_arr = json_field_or_null(done[i], "prs")
-                if prs_arr.is_array() {
-                    prs_30d += prs_arr.len().to_i64()
-                }
+                prs_30d += done[i].prs.len().to_i64()
             }
         }
     }
     // Exercise e1rm progress (oldest to newest).
     let order: Vec<str> = []
-    let progress: Map<str, ProgressEntry> = Map.new()
+    let progress: Map<str, ProgressEntryDto> = Map.new()
     let di = done.len()
     while di > 0 {
         di -= 1
         let w = done[di]
-        let ex_arr = json_field_or_null(w, "exercises")
-        match ex_arr {
-            .List { items } => {
-                for ei in 0..items.len() {
-                    let ex = items[ei]
-                    if gymclaw.json_util.get_bool(ex, "lifted") == .Some(false) {
-                        continue
-                    }
-                    let sets_val = json_field_or_null(ex, "sets")
-                    match sets_val {
-                        .List { items: sets } => {
-                            if sets.len() == 0 {
-                                continue
-                            }
-                            let best_idx: u64 = 0
-                            let best_e1rm = one_rep_max(
-                                gymclaw.json_util.get_f64(sets[0], "weight") ?? 0.0,
-                                gymclaw.json_util.get_i64(sets[0], "reps") ?? 0,
-                            )
-                            let best_reps = gymclaw.json_util.get_i64(sets[0], "reps") ?? 0
-                            for si in 1..sets.len() {
-                                let sw = gymclaw.json_util.get_f64(sets[si], "weight") ?? 0.0
-                                let sr = gymclaw.json_util.get_i64(sets[si], "reps") ?? 0
-                                let se = one_rep_max(sw, sr)
-                                if se > best_e1rm || (se == best_e1rm && sr > best_reps) {
-                                    best_idx = si
-                                    best_e1rm = se
-                                    best_reps = sr
-                                }
-                            }
-                            let top = sets[best_idx]
-                            let id = gymclaw.json_util.get_str(ex, "id") ?? ""
-                            let ex_name = gymclaw.json_util.get_str(ex, "name") ?? ""
-                            let pt = gymclaw.json_util.obj_val([
-                                ("date", json_field_or_null(w, "date")),
-                                ("label", json_field_or_null(w, "label")),
-                                ("weight", json_field_or_null(top, "weight")),
-                                ("reps", json_field_or_null(top, "reps")),
-                                ("e1rm", gymclaw.json_util.f64_val(best_e1rm)),
-                            ])
-                            if progress.remove(id) is .Some(entry) {
-                                entry.points.push(move pt)
-                                progress.insert(move id, move entry)
-                            } else {
-                                order.push(id.clone())
-                                let pts: Vec<std.json.Value> = []
-                                pts.push(move pt)
-                                progress.insert(id.clone(), ProgressEntry { id: move id, name: move ex_name, points: move pts })
-                            }
-                        }
-                        _ => {}
-                    }
+        for ei in 0..w.exercises.len() {
+            let ex = w.exercises[ei]
+            if !ex.lifted || ex.sets.is_empty() {
+                continue
+            }
+            let best_idx: u64 = 0
+            let best_e1rm = one_rep_max(ex.sets[0].weight, ex.sets[0].reps)
+            let best_reps = ex.sets[0].reps
+            for si in 1..ex.sets.len() {
+                let sw = ex.sets[si].weight
+                let sr = ex.sets[si].reps
+                let se = one_rep_max(sw, sr)
+                if se > best_e1rm || (se == best_e1rm && sr > best_reps) {
+                    best_idx = si
+                    best_e1rm = se
+                    best_reps = sr
                 }
             }
-            _ => {}
+            let top = ex.sets[best_idx]
+            let id = ex.id.clone()
+            let ex_name = ex.name.clone()
+            let pt = ProgressPointDto {
+                date: w.date.clone(),
+                label: w.label.clone(),
+                weight: top.weight,
+                reps: top.reps,
+                e1rm: best_e1rm,
+            }
+            if progress.remove(id) is .Some(entry) {
+                entry.points.push(move pt)
+                progress.insert(move id, move entry)
+            } else {
+                order.push(id.clone())
+                let pts: Vec<ProgressPointDto> = []
+                pts.push(move pt)
+                progress.insert(id.clone(), ProgressEntryDto { id: move id, name: move ex_name, points: move pts })
+            }
         }
     }
-    let progress_list: Vec<std.json.Value> = []
+    let progress_list: Vec<ProgressEntryDto> = []
     for i in 0..order.len() {
         if progress.remove(order[i]) is .Some(entry) {
-            progress_list.push(gymclaw.json_util.obj_val([
-                ("id", gymclaw.json_util.str_val(entry.id)),
-                ("name", gymclaw.json_util.str_val(entry.name)),
-                ("points", gymclaw.json_util.list_val(move entry.points)),
-            ]))
+            progress_list.push(move entry)
         }
     }
     // Muscle breakdown over last 28 days.
@@ -1153,43 +1517,27 @@ priv fn insights(
     let muscles: Map<str, MuscleStat> = Map.new()
     let cutoff_28 = std.time.days_from_civil(std.time.add_days(today, -28))
     for i in 0..done.len() {
-        if parse_workout_date(done[i]) is .Some(d) {
+        if parse_date_opt(done[i].date) is .Some(d) {
             if std.time.days_from_civil(d) < cutoff_28 {
                 continue
             }
-            let ex_arr = json_field_or_null(done[i], "exercises")
-            match ex_arr {
-                .List { items } => {
-                    for ei in 0..items.len() {
-                        let ex = items[ei]
-                        let raw_m = gymclaw.json_util.get_str(ex, "muscle") ?? ""
-                        let mkey = if raw_m.is_empty() { "Other" } else { raw_m }
-                        let is_lifted = gymclaw.json_util.get_bool(ex, "lifted") != .Some(false)
-                        let add_vol = 0.0
-                        let add_sets: i64 = 0
-                        let sets_val = json_field_or_null(ex, "sets")
-                        match sets_val {
-                            .List { items: sets } => {
-                                add_sets = sets.len().to_i64()
-                                if is_lifted {
-                                    for si in 0..sets.len() {
-                                        let w = gymclaw.json_util.get_f64(sets[si], "weight") ?? 0.0
-                                        let r = gymclaw.json_util.get_f64(sets[si], "reps") ?? 0.0
-                                        add_vol += w * r
-                                    }
-                                }
-                            }
-                            _ => {}
-                        }
-                        if muscles.remove(mkey) is .Some(st) {
-                            muscles.insert(move mkey, MuscleStat { name: st.name, volume: st.volume + add_vol, sets: st.sets + add_sets })
-                        } else {
-                            muscle_order.push(mkey.clone())
-                            muscles.insert(mkey.clone(), MuscleStat { name: move mkey, volume: add_vol, sets: add_sets })
-                        }
+            for ei in 0..done[i].exercises.len() {
+                let ex = done[i].exercises[ei]
+                let raw_m = ex.muscle ?? ""
+                let mkey = if raw_m.is_empty() { "Other" } else { raw_m.clone() }
+                let add_vol = 0.0
+                let add_sets = ex.sets.len().to_i64()
+                if ex.lifted {
+                    for si in 0..ex.sets.len() {
+                        add_vol += ex.sets[si].weight * ex.sets[si].reps.to_f64()
                     }
                 }
-                _ => {}
+                if muscles.remove(mkey) is .Some(st) {
+                    muscles.insert(move mkey, MuscleStat { name: st.name, volume: st.volume + add_vol, sets: st.sets + add_sets })
+                } else {
+                    muscle_order.push(mkey.clone())
+                    muscles.insert(mkey.clone(), MuscleStat { name: move mkey, volume: add_vol, sets: add_sets })
+                }
             }
         }
     }
@@ -1208,14 +1556,11 @@ priv fn insights(
             .Equal
         }
     }
-    let muscle_json: Vec<std.json.Value> = []
-    for i in 0..muscle_stats.len() {
-        muscle_json.push(gymclaw.json_util.obj_val([
-            ("muscle", gymclaw.json_util.str_val(muscle_stats[i].name)),
-            ("volume", gymclaw.json_util.i64_val(round_digits(muscle_stats[i].volume, 0).to_i64())),
-            ("sets", gymclaw.json_util.i64_val(muscle_stats[i].sets)),
-        ]))
-    }
+    let muscle_list: Vec<MuscleVolumeDto> = [MuscleVolumeDto {
+        muscle: st.name.clone(),
+        volume: round_digits(st.volume, 0).to_i64(),
+        sets: st.sets,
+    } for st in muscle_stats]
     // Gym crowd heatmap by weekday (0..7) x hour (0..24) over last 90 days.
     let obs_rows = db.query(
         "SELECT observed_at, raw_value FROM crowd_observation WHERE source = 'GYM_API' AND observed_at >= ?1",
@@ -1241,7 +1586,7 @@ priv fn insights(
         by_date.insert(day_num, move vals)
         cells.insert(cell_key, move by_date)
     }
-    let heatmap: Vec<std.json.Value> = []
+    let heatmap: Vec<HeatmapCellDto> = []
     for wd in 0..7 {
         for hr in 0..24 {
             let cell_key = wd.to_i64() * 24 + hr.to_i64()
@@ -1260,32 +1605,32 @@ priv fn insights(
                     }
                 }
                 if gymclaw.domain.crowd.weighted_daily_mean(pairs, today) is .Some((avg, days_n)) {
-                    heatmap.push(gymclaw.json_util.obj_val([
-                        ("weekday", gymclaw.json_util.i64_val(wd.to_i64())),
-                        ("hour", gymclaw.json_util.i64_val(hr.to_i64())),
-                        ("count", gymclaw.json_util.f64_val(round_digits(avg, 1))),
-                        ("days", gymclaw.json_util.i64_val(days_n.to_i64())),
-                    ]))
+                    heatmap.push(HeatmapCellDto {
+                        weekday: wd.to_i64(),
+                        hour: hr.to_i64(),
+                        count: round_digits(avg, 1),
+                        days: days_n.to_i64(),
+                    })
                 }
             }
         }
     }
     let weight_list = body_weight(db, tz, now)?
-    gymclaw.json_util.obj_val([
-        ("target", gymclaw.json_util.i64_val(profile.weekly_target_sessions)),
-        ("weeks", gymclaw.json_util.list_val(move weeks)),
-        ("kpis", gymclaw.json_util.obj_val([
-            ("workouts_30d", gymclaw.json_util.i64_val(workouts_30d)),
-            ("this_week", gymclaw.json_util.i64_val(last_week_count)),
-            ("volume_7d", gymclaw.json_util.i64_val(vol_7d)),
-            ("volume_prev_7d", gymclaw.json_util.i64_val(vol_prev_7d)),
-            ("prs_30d", gymclaw.json_util.i64_val(prs_30d)),
-        ])),
-        ("progress", gymclaw.json_util.list_val(move progress_list)),
-        ("muscles", gymclaw.json_util.list_val(move muscle_json)),
-        ("heatmap", gymclaw.json_util.list_val(move heatmap)),
-        ("weight", gymclaw.json_util.list_val(move weight_list)),
-    ])
+    InsightsDto {
+        target: profile.weekly_target_sessions,
+        weeks: move weeks,
+        kpis: InsightKpisDto {
+            workouts_30d,
+            this_week: last_week_count,
+            volume_7d: vol_7d,
+            volume_prev_7d: vol_prev_7d,
+            prs_30d,
+        },
+        progress: move progress_list,
+        muscles: move muscle_list,
+        heatmap: move heatmap,
+        weight: move weight_list,
+    }
 }
 
 /// Every weigh-in, oldest first, with the average of the 7 days up to it (the trend line).
@@ -1293,7 +1638,7 @@ priv fn body_weight(
     db: gymclaw.db.sqlite.Connection,
     tz: time.TimeZone,
     now: gymclaw.time.Ts,
-) -> Vec<std.json.Value> needs { gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
+) -> Vec<BodyWeightDto> needs { gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let rows = db.query(
         "SELECT measured_at, kg FROM body_weight WHERE measured_at <= ?1 ORDER BY measured_at",
         [gymclaw.db.sqlite.val_ts(now)],
@@ -1302,7 +1647,7 @@ priv fn body_weight(
     for i in 0..rows.len() {
         entries.push((rows[i].get_ts(0)?, rows[i].get_f64(1)?))
     }
-    let out: Vec<std.json.Value> = []
+    let out: Vec<BodyWeightDto> = []
     for i in 0..entries.len() {
         let (m_at, kg) = entries[i]
         let cutoff = m_at.hours(-24 * 7)
@@ -1313,30 +1658,30 @@ priv fn body_weight(
                 week_vals.push(other_kg)
             }
         }
-        out.push(gymclaw.json_util.obj_val([
-            ("date", gymclaw.json_util.str_val(gymclaw.time.local_date_str(m_at, tz))),
-            ("label", gymclaw.json_util.str_val(fmt_date_year_label(m_at, tz))),
-            ("kg", gymclaw.json_util.f64_val(kg)),
-            ("avg", gymclaw.json_util.f64_val(round_digits(gymclaw.domain.crowd.mean(week_vals), 1))),
-        ]))
+        out.push(BodyWeightDto {
+            date: gymclaw.time.local_date_str(m_at, tz),
+            label: fmt_date_year_label(m_at, tz),
+            kg,
+            avg: round_digits(gymclaw.domain.crowd.mean(week_vals), 1),
+        })
     }
     out
 }
 
 /// What the agent remembers: what the owner told it and what it learned from their behaviour, each oldest first, and how much of
 /// each budget they use.
-priv fn memory(db: gymclaw.db.sqlite.Connection, now: gymclaw.time.Ts) -> std.json.Value needs { std.sys.Fs, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
+priv fn memory(db: gymclaw.db.sqlite.Connection, now: gymclaw.time.Ts) -> MemoryDto needs { std.sys.Fs, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let notes = gymclaw.tools.meta.active_notes(db, now)?
-    let owner_list: Vec<std.json.Value> = []
-    let learned_list: Vec<std.json.Value> = []
+    let owner_list: Vec<MemoryNoteDto> = []
+    let learned_list: Vec<MemoryNoteDto> = []
     for i in 0..notes.len() {
         let n = notes[i]
-        let item = gymclaw.json_util.obj_val([
-            ("id", gymclaw.json_util.opt_i64_val(n.id)),
-            ("text", gymclaw.json_util.str_val(n.text)),
-            ("expires_at", gymclaw.json_util.opt_str_val(n.expires_at)),
-            ("updated_at", gymclaw.json_util.str_val(n.updated_at.iso())),
-        ])
+        let item = MemoryNoteDto {
+            id: n.id,
+            text: n.text.clone(),
+            expires_at: n.expires_at.clone(),
+            updated_at: n.updated_at.iso(),
+        }
         match n.kind {
             .Owner => owner_list.push(move item)
             .Learned => learned_list.push(move item)
@@ -1344,29 +1689,29 @@ priv fn memory(db: gymclaw.db.sqlite.Connection, now: gymclaw.time.Ts) -> std.js
     }
     let owner_used = gymclaw.tools.meta.used_at(db, .Owner, now)?
     let learned_used = gymclaw.tools.meta.used_at(db, .Learned, now)?
-    gymclaw.json_util.obj_val([
-        ("owner", gymclaw.json_util.list_val(move owner_list)),
-        ("learned", gymclaw.json_util.list_val(move learned_list)),
-        ("usage", gymclaw.json_util.obj_val([
-            ("owner", gymclaw.json_util.obj_val([
-                ("used", gymclaw.json_util.i64_val(owner_used.to_i64())),
-                ("limit", gymclaw.json_util.i64_val(gymclaw.tools.meta.budget(.Owner).to_i64())),
-            ])),
-            ("learned", gymclaw.json_util.obj_val([
-                ("used", gymclaw.json_util.i64_val(learned_used.to_i64())),
-                ("limit", gymclaw.json_util.i64_val(gymclaw.tools.meta.budget(.Learned).to_i64())),
-            ])),
-        ])),
-    ])
+    MemoryDto {
+        owner: move owner_list,
+        learned: move learned_list,
+        usage: MemoryUsageDto {
+            owner: MemoryBudgetDto {
+                used: owner_used.to_i64(),
+                limit: gymclaw.tools.meta.budget(.Owner).to_i64(),
+            },
+            learned: MemoryBudgetDto {
+                used: learned_used.to_i64(),
+                limit: gymclaw.tools.meta.budget(.Learned).to_i64(),
+            },
+        },
+    }
 }
 
 /// What the agent built, on or off, each with its versions newest first, and the latest capability gaps.
-priv fn extensions(db: gymclaw.db.sqlite.Connection, tz: time.TimeZone) -> std.json.Value needs { gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
+priv fn extensions(db: gymclaw.db.sqlite.Connection, tz: time.TimeZone) -> ExtensionsDto needs { gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let ext_rows = db.query(
         "SELECT id, kind, name, spec_json, enabled FROM extension ORDER BY enabled DESC, kind, name",
         [],
     )?
-    let items: Vec<std.json.Value> = []
+    let items: Vec<ExtensionItemDto> = []
     for i in 0..ext_rows.len() {
         let r = ext_rows[i]
         let eid = r.get_i64(0)?
@@ -1379,7 +1724,7 @@ priv fn extensions(db: gymclaw.db.sqlite.Connection, tz: time.TimeZone) -> std.j
             "SELECT version, author, enabled, spec_json, created_at FROM extension_version WHERE extension_id = ?1 ORDER BY version DESC",
             [gymclaw.db.sqlite.val_int(eid)],
         )?
-        let versions: Vec<std.json.Value> = []
+        let versions: Vec<ExtensionVersionDto> = []
         for vi in 0..v_rows.len() {
             let vr = v_rows[vi]
             let ver = vr.get_i64(0)?
@@ -1388,63 +1733,63 @@ priv fn extensions(db: gymclaw.db.sqlite.Connection, tz: time.TimeZone) -> std.j
             let v_spec_json = vr.get_json(3)?
             let created_at = vr.get_ts(4)?
             let v_spec = gymclaw.domain.extensions.Spec.from_json(v_spec_json)?
-            versions.push(gymclaw.json_util.obj_val([
-                ("version", gymclaw.json_util.i64_val(ver)),
-                ("author", gymclaw.json_util.str_val(author)),
-                ("enabled", gymclaw.json_util.bool_val(v_enabled)),
-                ("summary", gymclaw.json_util.str_val(v_spec.summary())),
-                ("same", gymclaw.json_util.bool_val(v_spec == e_spec)),
-                ("when", gymclaw.json_util.str_val(fmt_day_hm_full(created_at, tz))),
-            ]))
+            versions.push(ExtensionVersionDto {
+                version: ver,
+                author,
+                enabled: v_enabled,
+                summary: v_spec.summary(),
+                same: v_spec == e_spec,
+                when: fmt_day_hm_full(created_at, tz),
+            })
         }
-        items.push(gymclaw.json_util.obj_val([
-            ("id", gymclaw.json_util.i64_val(eid)),
-            ("kind", gymclaw.json_util.str_val(kind)),
-            ("name", gymclaw.json_util.str_val(name)),
-            ("enabled", gymclaw.json_util.bool_val(enabled)),
-            ("summary", gymclaw.json_util.str_val(e_spec.summary())),
-            ("spec", move spec_json),
-            ("versions", gymclaw.json_util.list_val(move versions)),
-        ]))
+        items.push(ExtensionItemDto {
+            id: eid,
+            kind,
+            name,
+            enabled,
+            summary: e_spec.summary(),
+            spec: move spec_json,
+            versions: move versions,
+        })
     }
     let gap_rows = db.query(
         "SELECT at, source, asked, tried, why FROM capability_gap ORDER BY id DESC LIMIT 20",
         [],
     )?
-    let gaps: Vec<std.json.Value> = []
+    let gaps: Vec<CapabilityGapDto> = []
     for i in 0..gap_rows.len() {
         let gr = gap_rows[i]
         let at = gr.get_ts(0)?
-        gaps.push(gymclaw.json_util.obj_val([
-            ("when", gymclaw.json_util.str_val(fmt_day_hm_full(at, tz))),
-            ("source", gymclaw.json_util.str_val(gr.get_str(1)?)),
-            ("asked", gymclaw.json_util.str_val(gr.get_str(2)?)),
-            ("tried", gymclaw.json_util.str_val(gr.get_str(3)?)),
-            ("why", gymclaw.json_util.str_val(gr.get_str(4)?)),
-        ]))
+        gaps.push(CapabilityGapDto {
+            when: fmt_day_hm_full(at, tz),
+            source: gr.get_str(1)?,
+            asked: gr.get_str(2)?,
+            tried: gr.get_str(3)?,
+            why: gr.get_str(4)?,
+        })
     }
-    gymclaw.json_util.obj_val([
-        ("items", gymclaw.json_util.list_val(move items)),
-        ("gaps", gymclaw.json_util.list_val(move gaps)),
-    ])
+    ExtensionsDto {
+        items: move items,
+        gaps: move gaps,
+    }
 }
 
-priv fn recent_activity(db: gymclaw.db.sqlite.Connection, tz: time.TimeZone) -> Vec<std.json.Value> needs { gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
+priv fn recent_activity(db: gymclaw.db.sqlite.Connection, tz: time.TimeZone) -> Vec<ActivityItemDto> needs { gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let rows = db.query(
         "SELECT type, created_at FROM agent_event WHERE type IN ('workout.started', 'workout.completed', 'workout.discarded', 'workout.set_logged', 'workout.substituted', 'planning.week_planned', 'planning.rotation_assigned', 'notifications.sent', 'crowd.feedback_received') ORDER BY created_at DESC LIMIT 12",
         [],
     )?
-    let out: Vec<std.json.Value> = []
+    let out: Vec<ActivityItemDto> = []
     for i in 0..rows.len() {
         let kind = rows[i].get_str(0)?
         let created_at = rows[i].get_ts(1)?
         let dt = gymclaw.time.local_datetime(created_at, tz)
         let day = std.time.weekday_short(std.time.weekday(dt.date))
-        out.push(gymclaw.json_util.obj_val([
-            ("time", gymclaw.json_util.str_val(gymclaw.time.local_hm(created_at, tz))),
-            ("day", gymclaw.json_util.str_val(day)),
-            ("text", gymclaw.json_util.opt_str_val(activity_label(kind))),
-        ]))
+        out.push(ActivityItemDto {
+            time: gymclaw.time.local_hm(created_at, tz),
+            day,
+            text: activity_label(kind),
+        })
     }
     out
 }
@@ -1455,16 +1800,13 @@ priv fn week_range(today: std.time.Date) -> str {
 }
 
 /// Lightweight `{id, name}` list of the owner's workout templates for the Today quick-start picker.
-priv fn start_templates(db: gymclaw.db.sqlite.Connection) -> Vec<std.json.Value> needs { gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
+priv fn start_templates(db: gymclaw.db.sqlite.Connection) -> Vec<StartTemplateDto> needs { gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let templates = load_filtered_templates(db)?
-    let out: Vec<std.json.Value> = []
+    let out: Vec<StartTemplateDto> = []
     for i in 0..templates.len() {
         let (id, def) = templates[i]
-        let name = gymclaw.json_util.get_str(def, "name") ?? id
-        out.push(gymclaw.json_util.obj_val([
-            ("id", gymclaw.json_util.str_val(id)),
-            ("name", gymclaw.json_util.str_val(name)),
-        ]))
+        let name = gymclaw.json_util.get_str(def, "name") ?? id.clone()
+        out.push(StartTemplateDto { id: id.clone(), name })
     }
     out
 }
@@ -1571,15 +1913,18 @@ priv fn compute_heavy(
     profile: gymclaw.domain.profile.Profile,
     cat: gymclaw.domain.illustrations.Catalog,
 ) -> HeavyParts needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
-    let done = history(db, tz, profile.weight_unit, cat)?
+    let done = history_dtos(db, tz, profile.weight_unit, cat)?
     let ins = insights(db, tz, now, profile, done)?
-    let hist_val = gymclaw.json_util.list_val(move done)
     let previews: Map<str, str> = Map.new()
-    walk_previews(hist_val, cat, mut previews)
+    for wi in 0..done.len() {
+        for ei in 0..done[wi].exercises.len() {
+            collect_preview_url(done[wi].exercises[ei].svg_url, cat, mut previews)
+        }
+    }
     let series_val = crowd_series(db, tz, now, CROWD_DAYS)?
     HeavyParts {
-        history_json: hist_val.encode()
-        insights_json: ins.encode()
+        history_json: std.json.encode(done)
+        insights_json: std.json.encode(ins)
         series_json: series_val.encode()
         previews: move previews
     }
@@ -1643,14 +1988,16 @@ priv fn assemble_snapshot(
         .None => false
     }
     let crowd_head = crowd_state(db, tz, now, polling, CROWD_DAYS)?
-    let sessions_val = gymclaw.json_util.list_val(crowd_sessions_window(db, tz, now, 400, 42)?)
-    let crowd_with_sessions = gymclaw.json_util.merge_objects(
-        crowd_head,
-        gymclaw.json_util.obj_val([("sessions", move sessions_val)]),
-    )
+    let crowd_with_sessions = CrowdWithSessionsDto {
+        now: crowd_head.now,
+        local_now: crowd_head.local_now,
+        polling: crowd_head.polling,
+        health: crowd_head.health,
+        sessions: crowd_sessions_window(db, tz, now, 400, 42)?,
+    }
     let next = next_session(db, tz, now, profile.weight_unit, cat)?
     let workout = active_workout(db, tz, now, cat)?
-    let plans_val = gymclaw.json_util.list_val(plans(db, profile.weight_unit, cat)?)
+    let plans_list = plans(db, profile.weight_unit, cat)?
     let previews: Map<str, str> = Map.new()
     let hk = heavy.previews.keys_view()
     for i in 0..hk.len() {
@@ -1661,39 +2008,41 @@ priv fn assemble_snapshot(
     }
     walk_previews(next, cat, mut previews)
     walk_previews(workout, cat, mut previews)
-    walk_previews(plans_val, cat, mut previews)
+    for pi in 0..plans_list.len() {
+        for ei in 0..plans_list[pi].exercises.len() {
+            collect_preview_url(plans_list[pi].exercises[ei].svg_url, cat, mut previews)
+        }
+    }
     let ics_path: Option<str> = match gymclaw.domain.profile.ics_token(db)? {
         .Some(t) => .Some("/calendar/$t.ics")
         .None => .None
     }
-    let head = gymclaw.json_util.obj_val([
-        ("captured_at", gymclaw.json_util.str_val(now.iso())),
-        ("timezone", gymclaw.json_util.str_val(profile.timezone)),
-        ("unit", gymclaw.json_util.str_val(profile.weight_unit.as_str())),
-        ("setup_done", gymclaw.json_util.bool_val(gymclaw.domain.onboarding.finished(db)?)),
-        ("ics_path", gymclaw.json_util.opt_str_val(ics_path)),
-        ("profile", gymclaw.json_util.obj_val([
-            ("weekly_target_sessions", gymclaw.json_util.i64_val(profile.weekly_target_sessions)),
-            ("rest_seconds", gymclaw.json_util.i64_val(profile.rest_seconds)),
-            ("earliest_workout_start", gymclaw.json_util.str_val(gymclaw.domain.profile.format_local_time(profile.earliest_workout_start))),
-            ("latest_workout_finish", gymclaw.json_util.str_val(gymclaw.domain.profile.format_local_time(profile.latest_workout_finish))),
-            ("weight_unit", gymclaw.json_util.str_val(profile.weight_unit.as_str())),
-        ])),
-        ("runtime", gymclaw.json_util.obj_val([
-            ("enabled", gymclaw.json_util.bool_val(runtime_enabled)),
-        ])),
-        ("range", gymclaw.json_util.str_val(week_range(today))),
-        ("days", gymclaw.json_util.list_val(days(db, tz, today)?)),
-        ("next", move next),
-        ("workout", move workout),
-        ("memory", memory(db, now)?),
-        ("extensions", extensions(db, tz)?),
-        ("plans", move plans_val),
-        ("previews", previews_to_json(previews)),
-        ("activity", gymclaw.json_util.list_val(recent_activity(db, tz)?)),
-    ])
-    let head_str = head.encode()
-    let crowd_str = crowd_with_sessions.encode()
+    let head = SnapshotHeadDto {
+        captured_at: now.iso(),
+        timezone: profile.timezone.clone(),
+        unit: profile.weight_unit.as_str(),
+        setup_done: gymclaw.domain.onboarding.finished(db)?,
+        ics_path,
+        profile: ProfileSnapshotDto {
+            weekly_target_sessions: profile.weekly_target_sessions,
+            rest_seconds: profile.rest_seconds,
+            earliest_workout_start: gymclaw.domain.profile.format_local_time(profile.earliest_workout_start),
+            latest_workout_finish: gymclaw.domain.profile.format_local_time(profile.latest_workout_finish),
+            weight_unit: profile.weight_unit.as_str(),
+        },
+        runtime: RuntimeSnapshotDto { enabled: runtime_enabled },
+        range: week_range(today),
+        days: days(db, tz, today)?,
+        next: move next,
+        workout: move workout,
+        memory: memory(db, now)?,
+        extensions: extensions(db, tz)?,
+        plans: move plans_list,
+        previews: previews_to_json(previews),
+        activity: recent_activity(db, tz)?,
+    }
+    let head_str = std.json.encode(head)
+    let crowd_str = std.json.encode(crowd_with_sessions)
     let head_prefix = head_str[0..head_str.len() - 1]
     let crowd_prefix = crowd_str[0..crowd_str.len() - 1]
     let out = std.bytes.Bytes.with_capacity(
@@ -1768,33 +2117,34 @@ pub fn today_snapshot(
     }
     let cat = load_catalog()
     let crowd_base = crowd_state(db, tz, now, polling, 2)?
-    let crowd = gymclaw.json_util.merge_objects(
-        crowd_base,
-        gymclaw.json_util.obj_val([
-            ("series", crowd_series(db, tz, now, 2)?),
-            ("typical", gymclaw.json_util.list_val(crowd_typical_today(db, tz, now)?)),
-            ("sessions", gymclaw.json_util.list_val(crowd_sessions_window(db, tz, now, 2, 7)?)),
-        ]),
-    )
+    let crowd = CrowdTodayDto {
+        now: crowd_base.now,
+        local_now: crowd_base.local_now,
+        polling: crowd_base.polling,
+        health: crowd_base.health,
+        series: crowd_series(db, tz, now, 2)?,
+        typical: crowd_typical_today(db, tz, now)?,
+        sessions: crowd_sessions_window(db, tz, now, 2, 7)?,
+    }
     let next = next_session(db, tz, now, profile.weight_unit, cat)?
     let workout = active_workout(db, tz, now, cat)?
     let previews: Map<str, str> = Map.new()
     walk_previews(next, cat, mut previews)
     walk_previews(workout, cat, mut previews)
-    gymclaw.json_util.obj_val([
-        ("captured_at", gymclaw.json_util.str_val(now.iso())),
-        ("timezone", gymclaw.json_util.str_val(profile.timezone)),
-        ("unit", gymclaw.json_util.str_val(profile.weight_unit.as_str())),
-        ("setup_done", gymclaw.json_util.bool_val(gymclaw.domain.onboarding.finished(db)?)),
-        ("range", gymclaw.json_util.str_val(week_range(today))),
-        ("days", gymclaw.json_util.list_val(days(db, tz, today)?)),
-        ("next", move next),
-        ("workout", move workout),
-        ("start_templates", gymclaw.json_util.list_val(start_templates(db)?)),
-        ("crowd", move crowd),
-        ("previews", previews_to_json(previews)),
-        ("activity", gymclaw.json_util.list_val(recent_activity(db, tz)?)),
-    ])
+    gymclaw.json_util.to_value(TodaySnapshotDto {
+        captured_at: now.iso(),
+        timezone: profile.timezone,
+        unit: profile.weight_unit.as_str(),
+        setup_done: gymclaw.domain.onboarding.finished(db)?,
+        range: week_range(today),
+        days: days(db, tz, today)?,
+        next: move next,
+        workout: move workout,
+        start_templates: start_templates(db)?,
+        crowd: move crowd,
+        previews: previews_to_json(previews),
+        activity: recent_activity(db, tz)?,
+    })
 }
 
 /// Lightweight snapshot for the 3 s live-workout poll: skips 400-day crowd series and full history.
@@ -1805,14 +2155,14 @@ pub fn live_snapshot(
     let profile = load_profile(db)?
     let tz = profile.tz()
     let cat = load_catalog()
-    gymclaw.json_util.obj_val([
-        ("captured_at", gymclaw.json_util.str_val(now.iso())),
-        ("timezone", gymclaw.json_util.str_val(profile.timezone)),
-        ("unit", gymclaw.json_util.str_val(profile.weight_unit.as_str())),
-        ("setup_done", gymclaw.json_util.bool_val(gymclaw.domain.onboarding.finished(db)?)),
-        ("workout", active_workout(db, tz, now, cat)?),
-        ("next", next_session(db, tz, now, profile.weight_unit, cat)?),
-    ])
+    gymclaw.json_util.to_value(LiveSnapshotDto {
+        captured_at: now.iso(),
+        timezone: profile.timezone,
+        unit: profile.weight_unit.as_str(),
+        setup_done: gymclaw.domain.onboarding.finished(db)?,
+        workout: active_workout(db, tz, now, cat)?,
+        next: next_session(db, tz, now, profile.weight_unit, cat)?,
+    })
 }
 
 priv fn insert_short_template(db: gymclaw.db.sqlite.Connection) needs { std.sys.Clock, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {

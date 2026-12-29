@@ -130,6 +130,136 @@ priv fn workout_from_row(row: gymclaw.db.sqlite.Row) -> gymclaw.db.models.Workou
     }
 }
 
+@derive(std.Json)
+priv struct WorkoutOutcomeDto {
+    pub workout: str
+    pub outcome: str
+}
+
+@derive(std.Json)
+priv struct AuditWeekDto {
+    pub week_start: str
+    pub completed_workouts: i64
+    pub target_sessions: i64
+    pub workouts: Vec<std.json.Value>
+    pub working_sets: i64
+    pub warmup_sets: i64
+    pub median_duration_seconds: std.json.Value
+    pub crowd_labels: i64
+}
+
+@derive(std.Json)
+priv struct WorkoutMissedPayloadDto {
+    pub session_id: str
+    pub reason: str
+}
+
+@derive(std.Json)
+priv struct NoShowPayloadDto {
+    pub session_id: str
+    pub start: str
+    pub message: str
+}
+
+@derive(std.Json)
+priv struct FirstPlanKeyMaterialDto {
+    pub profile: std.json.Value
+    pub template: str
+    pub day: str
+}
+
+@derive(std.Json)
+priv struct StaleWorkoutPayloadDto {
+    pub workout_id: str
+    pub last_action_at: Option<str>
+}
+
+@derive(std.Json)
+priv struct WorkoutLinkedPayloadDto {
+    pub session_id: str
+    pub workout_id: str
+}
+
+@derive(std.Json)
+priv struct CrowdCheckedPatchDto {
+    pub crowd_checked_at: str
+}
+
+@derive(std.Json)
+priv struct CrowdForecastPatchDto {
+    pub crowd_forecast: Option<std.json.Value>
+}
+
+@derive(std.Json)
+priv struct CrowdChangedDto {
+    pub session_id: str
+    pub forecast: Option<std.json.Value>
+}
+
+@derive(std.Json)
+priv struct RollingPlanResultDto {
+    pub missed: Vec<str>
+    pub closed_started: Vec<str>
+    pub created: Vec<str>
+    pub crowd: Vec<std.json.Value>
+    pub stale_workouts: Vec<str>
+    pub refreshed_plans: Vec<str>
+    pub warnings: Vec<str>
+}
+
+@derive(std.Json)
+priv struct WeeklyPlanResultDto {
+    pub week_start: str
+    pub plan: std.json.Value
+}
+
+@derive(std.Json)
+priv struct EventIdDto {
+    pub event_id: str
+}
+
+@derive(std.Json)
+priv struct WeeklyBriefingPayloadDto {
+    pub week_start: str
+    pub audit: std.json.Value
+    pub recent_sessions: Vec<str>
+    pub instruction: str
+    @std.Json(omit_empty)
+    pub next_week_busy: Option<Vec<str>> = .None
+    @std.Json(omit_empty)
+    pub trends: Option<Vec<str>> = .None
+}
+
+@derive(std.Json)
+priv struct WeeklyRecapPayloadDto {
+    pub week_start: str
+    pub effect: Option<str>
+}
+
+@derive(std.Json)
+priv struct CapabilityGapDto {
+    pub id: i64
+    pub at: str
+    pub asked: str
+    pub why: str
+}
+
+@derive(std.Json)
+priv struct MemoryReviewPayloadDto {
+    pub week_start: str
+    pub recent_sessions: Vec<str>
+    pub instruction: str
+    @std.Json(omit_empty)
+    pub recent_owner_messages: Option<Vec<str>> = .None
+    @std.Json(omit_empty)
+    pub capability_gaps: Option<Vec<CapabilityGapDto>> = .None
+}
+
+@derive(std.Json)
+priv struct WeekStartPayloadDto {
+    pub week_start: str
+}
+
 priv const WORKOUT_COLS: str = "id, planned_session_id, template_id, template_snapshot, last_action_at, started_at, started_by_button, completed_at, status, initial_eta, final_eta, actual_duration_seconds, crowd_feedback, waited_for_equipment_count"
 
 /// What became of each workout slot in the week, in order.
@@ -176,10 +306,10 @@ pub fn workout_outcomes(
     }
     let out: Vec<std.json.Value> = []
     for i in 0..outcomes.len() {
-        out.push(gymclaw.json_util.obj_val([
-            ("workout", gymclaw.json_util.str_val(outcomes[i].0)),
-            ("outcome", gymclaw.json_util.str_val(outcomes[i].1)),
-        ]))
+        out.push(gymclaw.json_util.to_value(WorkoutOutcomeDto {
+            workout: outcomes[i].0.clone(),
+            outcome: outcomes[i].1.clone(),
+        }))
     }
     out
 }
@@ -250,16 +380,16 @@ pub fn audit_week(
         .None => false
     }
 
-    gymclaw.json_util.obj_val([
-        ("week_start", gymclaw.json_util.str_val(std.time.format_date(week_start))),
-        ("completed_workouts", gymclaw.json_util.i64_val(completed.len().to_i64())),
-        ("target_sessions", gymclaw.json_util.i64_val(profile.weekly_target_sessions)),
-        ("workouts", gymclaw.json_util.list_val(workout_outcomes(plans.view_of(), completed.view_of(), rotates))),
-        ("working_sets", gymclaw.json_util.i64_val(working_sets)),
-        ("warmup_sets", gymclaw.json_util.i64_val(warmup_sets)),
-        ("median_duration_seconds", median_json(durations.view_of())),
-        ("crowd_labels", gymclaw.json_util.i64_val(crowd_labels)),
-    ])
+    gymclaw.json_util.to_value(AuditWeekDto {
+        week_start: std.time.format_date(week_start),
+        completed_workouts: completed.len().to_i64(),
+        target_sessions: profile.weekly_target_sessions,
+        workouts: workout_outcomes(plans.view_of(), completed.view_of(), rotates),
+        working_sets,
+        warmup_sets,
+        median_duration_seconds: median_json(durations.view_of()),
+        crowd_labels,
+    })
 }
 
 /// Unstarted slot is missed once its local day is over (and its planned window has ended); never
@@ -282,10 +412,10 @@ pub fn mark_missed(
             db,
             "workout.missed",
             now,
-            gymclaw.json_util.obj_val([
-                ("session_id", gymclaw.json_util.str_val(plan.id)),
-                ("reason", gymclaw.json_util.str_val("planned_window_elapsed_without_start")),
-            ]),
+            gymclaw.json_util.to_value(WorkoutMissedPayloadDto {
+                session_id: plan.id.clone(),
+                reason: "planned_window_elapsed_without_start",
+            }),
         )?
         ids.push(plan.id)
     }
@@ -298,12 +428,12 @@ pub fn no_show_nudges(
     now: gymclaw.time.Ts,
 ) -> Vec<(str, str, str)> needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let profile = gymclaw.domain.profile.get_profile(db)?
-    let enabled = false
-    for i in 0..profile.session_reminders.len() {
+    let enabled = for i in 0..profile.session_reminders.len() {
         if profile.session_reminders[i] == gymclaw.db.models.SessionReminder.NoShow {
-            enabled = true
-            break
+            break true
         }
+    } else {
+        false
     }
     if !enabled {
         return []
@@ -343,11 +473,11 @@ pub fn no_show_nudges(
             db,
             "planning.no_show",
             now,
-            gymclaw.json_util.obj_val([
-                ("session_id", gymclaw.json_util.str_val(session.id)),
-                ("start", gymclaw.json_util.str_val(session.planned_start_at.iso())),
-                ("message", gymclaw.json_util.str_val(message)),
-            ]),
+            gymclaw.json_util.to_value(NoShowPayloadDto {
+                session_id: session.id.clone(),
+                start: session.planned_start_at.iso(),
+                message: message.clone(),
+            }),
         )?
         gymclaw.domain.events.set_correlation_id(db, ev.id, key)?
         nudges.push((ev.id, session.id, message))
@@ -363,12 +493,12 @@ priv fn first_plan_key(
 ) -> str needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let profile = gymclaw.domain.profile.get_profile(db)?
     let day_str = gymclaw.time.local_date_str(now, profile.tz())
-    let material = gymclaw.json_util.obj_val([
-        ("profile", profile.to_json()),
-        ("template", gymclaw.json_util.str_val(template_id)),
-        ("day", gymclaw.json_util.str_val(day_str)),
-    ])
-    let digest = gymclaw.domain.events.sha256_hex(material.encode())
+    let material_str = std.json.encode(FirstPlanKeyMaterialDto {
+        profile: profile.to_json(),
+        template: template_id.clone(),
+        day: day_str,
+    })
+    let digest = gymclaw.domain.events.sha256_hex(material_str)
     let prefix = if digest.len() >= 32 { digest[0..32].clone() } else { digest }
     "rolling:${std.time.format_date(week)}:$prefix"
 }
@@ -392,10 +522,10 @@ pub fn detect_stale_workouts(
         gymclaw.domain.events.request(
             db,
             "workout.stale",
-            gymclaw.json_util.obj_val([
-                ("workout_id", gymclaw.json_util.str_val(wid)),
-                ("last_action_at", gymclaw.json_util.opt_str_val(last_s)),
-            ]),
+            gymclaw.json_util.to_value(StaleWorkoutPayloadDto {
+                workout_id: wid.clone(),
+                last_action_at: last_s,
+            }),
             now,
         )?
         ids.push(wid)
@@ -453,10 +583,10 @@ pub fn close_started_slots(
                 db,
                 "workout.linked",
                 now,
-                gymclaw.json_util.obj_val([
-                    ("session_id", gymclaw.json_util.str_val(plan.id)),
-                    ("workout_id", gymclaw.json_util.str_val(wid)),
-                ]),
+                gymclaw.json_util.to_value(WorkoutLinkedPayloadDto {
+                    session_id: plan.id.clone(),
+                    workout_id: wid.clone(),
+                }),
             )?
         } else {
             gymclaw.domain.replanning.retire_session(db, mut plan, gymclaw.db.models.SessionStatus.Missed, now)?
@@ -464,10 +594,10 @@ pub fn close_started_slots(
                 db,
                 "workout.missed",
                 now,
-                gymclaw.json_util.obj_val([
-                    ("session_id", gymclaw.json_util.str_val(plan.id)),
-                    ("reason", gymclaw.json_util.str_val("started_without_workout")),
-                ]),
+                gymclaw.json_util.to_value(WorkoutMissedPayloadDto {
+                    session_id: plan.id.clone(),
+                    reason: "started_without_workout",
+                }),
             )?
         }
         closed.push(plan.id)
@@ -531,25 +661,24 @@ pub fn refresh_crowd(
             continue
         }
         let new_f = model.forecast(session.planned_start_at)
-        let do_update = significant(old, new_f.clone())
+        let do_update = significant(old, new_f)
         session.workout_plan_json = gymclaw.json_util.merge_objects(
             session.workout_plan_json,
-            gymclaw.json_util.obj_val([("crowd_checked_at", gymclaw.json_util.str_val(now.iso()))]),
+            gymclaw.json_util.to_value(CrowdCheckedPatchDto { crowd_checked_at: now.iso() }),
         )
         if do_update {
-            let f_val = new_f.clone() ?? gymclaw.json_util.null_val()
             session.workout_plan_json = gymclaw.json_util.merge_objects(
                 session.workout_plan_json,
-                gymclaw.json_util.obj_val([("crowd_forecast", f_val)]),
+                gymclaw.json_util.to_value(CrowdForecastPatchDto { crowd_forecast: new_f.clone() }),
             )
             session.source_revision += 1
         }
         gymclaw.domain.scheduling.save_planned_session(db, session)?
         if do_update {
-            changed.push(gymclaw.json_util.obj_val([
-                ("session_id", gymclaw.json_util.str_val(session.id)),
-                ("forecast", new_f ?? gymclaw.json_util.null_val()),
-            ]))
+            changed.push(gymclaw.json_util.to_value(CrowdChangedDto {
+                session_id: session.id.clone(),
+                forecast: new_f,
+            }))
         }
     }
     changed
@@ -631,14 +760,6 @@ pub fn draft_first_week(
     gymclaw.domain.calendar.get_week(db, week)?
 }
 
-priv fn str_vec_to_json(xs: [str]) -> std.json.Value {
-    let items: Vec<std.json.Value> = []
-    for i in 0..xs.len() {
-        items.push(gymclaw.json_util.str_val(xs[i]))
-    }
-    gymclaw.json_util.list_val(move items)
-}
-
 /// Deterministic upkeep: mark elapsed slots missed, close elapsed STARTED slots, inspect conflicts,
 /// draft the current week when it is empty, refresh unlocked plan snapshots/crowd, and reconcile reminder jobs.
 pub fn rolling_plan(
@@ -666,15 +787,15 @@ pub fn rolling_plan(
     let plans = refresh_plans(db)?
     let crowd = refresh_crowd(db, now)?
     gymclaw.domain.replanning.commit_upcoming(db, now)?
-    gymclaw.json_util.obj_val([
-        ("missed", str_vec_to_json(missed.view_of())),
-        ("closed_started", str_vec_to_json(closed.view_of())),
-        ("created", str_vec_to_json(created.view_of())),
-        ("crowd", gymclaw.json_util.list_val(move crowd)),
-        ("stale_workouts", str_vec_to_json(stale.view_of())),
-        ("refreshed_plans", str_vec_to_json(plans.view_of())),
-        ("warnings", str_vec_to_json(warnings.view_of())),
-    ])
+    gymclaw.json_util.to_value(RollingPlanResultDto {
+        missed: move missed,
+        closed_started: move closed,
+        created: move created,
+        crowd: move crowd,
+        stale_workouts: move stale,
+        refreshed_plans: move plans,
+        warnings: move warnings,
+    })
 }
 
 /// Delete notes whose `expires_at` is strictly before today's local date. Returns count removed.
@@ -739,10 +860,10 @@ pub fn weekly_plan(
         let key = "weekly-plan:$nw_str:$template_id"
         let _ = gymclaw.domain.scheduling.draft_week(db, next_week, now, .None, .Some(key), .Some(template_id.clone()), true, [])?
     }
-    gymclaw.json_util.obj_val([
-        ("week_start", gymclaw.json_util.str_val(nw_str)),
-        ("plan", gymclaw.domain.calendar.get_week(db, next_week)?),
-    ])
+    gymclaw.json_util.to_value(WeeklyPlanResultDto {
+        week_start: nw_str,
+        plan: gymclaw.domain.calendar.get_week(db, next_week)?,
+    })
 }
 
 priv fn format_short_dt(ts: gymclaw.time.Ts, tz: time.TimeZone) -> str {
@@ -878,7 +999,7 @@ pub fn announce(
     let nw_str = std.time.format_date(next_week)
     let key = "weekly-brief:$nw_str"
     if db.query_opt("SELECT id FROM agent_event WHERE correlation_id = ?1 LIMIT 1", [gymclaw.db.sqlite.val_text(key)])? is .Some(r) {
-        return gymclaw.json_util.obj_val([("event_id", gymclaw.json_util.str_val(r.get_str(0)?))])
+        return gymclaw.json_util.to_value(EventIdDto { event_id: r.get_str(0)? })
     }
     let previous = std.time.add_days(next_week, -7)
     let recent = recent_sessions(db, std.time.add_days(previous, 0 - 7 * (REVIEW_WEEKS - 1)), next_week, tz)?
@@ -890,22 +1011,22 @@ pub fn announce(
         busy.push(format_busy_range(busy_raw[i], tz))
     }
 
-    let pairs: Vec<(str, std.json.Value)> = [
-        ("week_start", gymclaw.json_util.str_val(nw_str)),
-        ("audit", audit_week(db, previous, now)?),
-        ("recent_sessions", str_vec_to_json(recent.view_of())),
-        ("instruction", gymclaw.json_util.str_val(WEEKLY_REVIEW)),
-    ]
-    if !busy.is_empty() {
-        pairs.push(("next_week_busy", str_vec_to_json(busy.view_of())))
-    }
     let lift_trends = gymclaw.domain.trends.weekly(db, previous, tz)?
-    if !lift_trends.is_empty() {
-        pairs.push(("trends", str_vec_to_json(lift_trends.view_of())))
-    }
-    let ev = gymclaw.domain.events.emit(db, "planning.weekly_briefing", now, gymclaw.json_util.obj_val(move pairs))?
+    let ev = gymclaw.domain.events.emit(
+        db,
+        "planning.weekly_briefing",
+        now,
+        gymclaw.json_util.to_value(WeeklyBriefingPayloadDto {
+            week_start: nw_str,
+            audit: audit_week(db, previous, now)?,
+            recent_sessions: move recent,
+            instruction: WEEKLY_REVIEW,
+            next_week_busy: if busy.is_empty() { .None } else { .Some(move busy) },
+            trends: if lift_trends.is_empty() { .None } else { .Some(move lift_trends) },
+        }),
+    )?
     gymclaw.domain.events.set_correlation_id(db, ev.id, key)?
-    gymclaw.json_util.obj_val([("event_id", gymclaw.json_util.str_val(ev.id))])
+    gymclaw.json_util.to_value(EventIdDto { event_id: ev.id })
 }
 
 priv fn parse_date_str(s: str) -> std.time.Date fails { gymclaw.error.Error } {
@@ -985,10 +1106,10 @@ pub fn release_recap(
         db,
         "planning.weekly_recap",
         now,
-        gymclaw.json_util.obj_val([
-            ("week_start", gymclaw.json_util.str_val(week)),
-            ("effect", gymclaw.json_util.opt_str_val(effect)),
-        ]),
+        gymclaw.json_util.to_value(WeeklyRecapPayloadDto {
+            week_start: week,
+            effect,
+        }),
     )?
     let deliv_id = prepare_event_delivery(db, source.id, message, now, recipient)?
     .Some(deliv_id)
@@ -1029,28 +1150,28 @@ pub fn announce_memory_review(
     let recent = recent_sessions(db, std.time.add_days(previous, 0 - 7 * (REVIEW_WEEKS - 1)), next_week, tz)?
     let owner_msgs = recent_owner_messages(db, std.time.add_days(previous, -7), next_week, tz)?
     let gap_rows = db.query("SELECT id, at, asked, why FROM capability_gap ORDER BY id", [])?
-    let gaps: Vec<std.json.Value> = []
+    let gaps: Vec<CapabilityGapDto> = []
     for i in 0..gap_rows.len() {
-        gaps.push(gymclaw.json_util.obj_val([
-            ("id", gymclaw.json_util.i64_val(gap_rows[i].get_i64(0)?)),
-            ("at", gymclaw.json_util.str_val(gap_rows[i].get_ts(1)?.iso())),
-            ("asked", gymclaw.json_util.str_val(gap_rows[i].get_str(2)?)),
-            ("why", gymclaw.json_util.str_val(gap_rows[i].get_str(3)?)),
-        ]))
+        gaps.push(CapabilityGapDto {
+            id: gap_rows[i].get_i64(0)?,
+            at: gap_rows[i].get_ts(1)?.iso(),
+            asked: gap_rows[i].get_str(2)?,
+            why: gap_rows[i].get_str(3)?,
+        })
     }
 
-    let pairs: Vec<(str, std.json.Value)> = [
-        ("week_start", gymclaw.json_util.str_val(week)),
-        ("recent_sessions", str_vec_to_json(recent.view_of())),
-        ("instruction", gymclaw.json_util.str_val(MEMORY_REVIEW)),
-    ]
-    if !owner_msgs.is_empty() {
-        pairs.push(("recent_owner_messages", str_vec_to_json(owner_msgs.view_of())))
-    }
-    if !gaps.is_empty() {
-        pairs.push(("capability_gaps", gymclaw.json_util.list_val(move gaps)))
-    }
-    let ev = gymclaw.domain.events.emit(db, "planning.memory_review", now, gymclaw.json_util.obj_val(move pairs))?
+    let ev = gymclaw.domain.events.emit(
+        db,
+        "planning.memory_review",
+        now,
+        gymclaw.json_util.to_value(MemoryReviewPayloadDto {
+            week_start: week,
+            recent_sessions: move recent,
+            instruction: MEMORY_REVIEW,
+            recent_owner_messages: if owner_msgs.is_empty() { .None } else { .Some(move owner_msgs) },
+            capability_gaps: if gaps.is_empty() { .None } else { .Some(move gaps) },
+        }),
+    )?
     gymclaw.domain.events.set_correlation_id(db, ev.id, key)?
     .Some(ev.id)
 }
@@ -1250,13 +1371,13 @@ pub fn recap(
         let h = gymclaw.domain.highlights.workout(db, workouts[i].id)?
         for ti in 0..h.timed.len() {
             let (tname, tsecs) = h.timed[ti]
-            let found = false
-            for tj in 0..timed.len() {
+            let found = for tj in 0..timed.len() {
                 if timed[tj].0 == tname {
                     timed[tj].1 += tsecs
-                    found = true
-                    break
+                    break true
                 }
+            } else {
+                false
             }
             if !found {
                 timed.push((tname.clone(), tsecs))
@@ -1544,7 +1665,7 @@ test "announce_memory_review gates and filters owner messages" {
             db,
             "planning.weekly_briefing",
             now.mins(-5),
-            gymclaw.json_util.obj_val([("week_start", gymclaw.json_util.str_val("2026-12-21"))]),
+            gymclaw.json_util.to_value(WeekStartPayloadDto { week_start: "2026-12-21" }),
         )?
         assert announce_memory_review(db, now)? is .None
         let _ = gymclaw.domain.events.ack(db, briefing.id, now.mins(-4))?
@@ -1553,7 +1674,7 @@ test "announce_memory_review gates and filters owner messages" {
             db,
             "planning.weekly_recap",
             now.mins(-3),
-            gymclaw.json_util.obj_val([("week_start", gymclaw.json_util.str_val("2026-12-21"))]),
+            gymclaw.json_util.to_value(WeekStartPayloadDto { week_start: "2026-12-21" }),
         )?
 
         let at = gymclaw.time.Ts.parse("2026-12-17T12:00:00Z", .None)?

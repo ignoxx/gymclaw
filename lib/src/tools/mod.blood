@@ -81,16 +81,21 @@ pub fn Ctx.local_opt(
     }
 }
 
-/// Resolve a user-supplied path confined to `data_dir/<subdir>`.
+/// Target directory and error context for `Ctx.confined_path`.
+pub struct ConfinedDir {
+    pub subdir: str
+    pub code: str
+    pub kind: str
+}
+
+/// Resolve a user-supplied path confined to `data_dir/<dir.subdir>`.
 pub fn Ctx.confined_path(
     cx: Ctx,
-    subdir: str,
+    dir: ConfinedDir,
     path: str,
-    code: str,
-    kind: str,
 ) -> str needs { std.sys.Fs } fails { gymclaw.error.Error } {
     let dir_opt: Option<str> = try {
-        Option<str>.Some(std.path.resolve(std.path.join(cx.data_dir, subdir))?)
+        Option<str>.Some(std.path.resolve(std.path.join(cx.data_dir, dir.subdir))?)
     } catch {
         _ => Option<str>.None
     }
@@ -106,7 +111,7 @@ pub fn Ctx.confined_path(
             }
         }
     }
-    fail gymclaw.error.domain(code, "Pass the path of a $kind the owner sent (${cx.data_dir}/$subdir/…)")
+    fail gymclaw.error.domain(dir.code, "Pass the path of a ${dir.kind} the owner sent (${cx.data_dir}/${dir.subdir}/…)")
 }
 
 /// A `YYYY-MM-DD` date argument.
@@ -143,12 +148,12 @@ pub fn deny_unknown_fields(
         .Object { keys, .. } => {
             for i in 0..keys.len() {
                 let k = keys[i]
-                let ok = false
-                for j in 0..allowed.len() {
+                let ok = for j in 0..allowed.len() {
                     if k == allowed[j] {
-                        ok = true
-                        break
+                        break true
                     }
+                } else {
+                    false
                 }
                 if !ok {
                     fail gymclaw.error.domain("INVALID_ARGUMENTS", "$tool: unknown field '$k'")
@@ -233,15 +238,33 @@ pub struct ToolDef {
     pub schema: std.json.Value
 }
 
+@derive(std.Json)
+priv struct OpenAiFunction {
+    pub name: str
+    pub description: str
+    pub parameters: std.json.Value
+}
+
+@derive(std.Json)
+priv struct OpenAiToolSpec {
+    pub r#type: str
+    pub function: OpenAiFunction
+}
+
+@derive(std.Json)
+priv struct SchemaDescOnly {
+    pub description: Option<str> = .None
+}
+
 pub fn openai_spec(t: ToolDef) -> std.json.Value {
-    gymclaw.json_util.obj_val([
-        ("type", gymclaw.json_util.str_val("function")),
-        ("function", gymclaw.json_util.obj_val([
-            ("name", gymclaw.json_util.str_val(t.name.clone())),
-            ("description", gymclaw.json_util.str_val(t.description.clone())),
-            ("parameters", t.schema.clone()),
-        ])),
-    ])
+    gymclaw.json_util.to_value(OpenAiToolSpec {
+        r#type: "function",
+        function: OpenAiFunction {
+            name: t.name.clone(),
+            description: t.description.clone(),
+            parameters: t.schema.clone(),
+        },
+    })
 }
 
 pub fn all() -> Vec<ToolDef> {
@@ -432,7 +455,8 @@ priv fn usage(schema: std.json.Value, depth: u64) -> str {
                 let field = keys[i]
                 let spec = values[i]
                 let need = if req.contains(field) { "required" } else { "optional" }
-                let desc = match gymclaw.json_util.get_str(spec, "description") {
+                let desc_opt = try { std.json.decode<SchemaDescOnly>(spec.encode())?.description } catch { _ => .None }
+                let desc = match desc_opt {
                     .Some(d) => ": ${d.replace("\n", " ")}"
                     .None => ""
                 }

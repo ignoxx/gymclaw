@@ -52,12 +52,12 @@ pub struct ModelReply {
 
 pub fn ModelReply.default() -> ModelReply {
     ModelReply {
-        message: gymclaw.json_util.null_val(),
+        message: std.json.Value.Null,
         finish_reason: .None,
         usage: Usage.default(),
         provider: .None,
         generation_id: .None,
-        settings: gymclaw.json_util.null_val(),
+        settings: std.json.Value.Null,
         ms: 0,
         ttfb_ms: 0,
         req_bytes: 0,
@@ -84,6 +84,51 @@ pub fn OpenRouter.new(key: str, provider: Option<str>) -> OpenRouter {
     }
 }
 
+@derive(std.Json)
+priv struct CacheControlTtl {
+    pub r#type: str
+    pub ttl: str
+}
+
+@derive(std.Json)
+priv struct CacheControlPatch {
+    pub cache_control: CacheControlTtl
+}
+
+@derive(std.Json)
+priv struct ContentPartsPatch {
+    pub content: Vec<std.json.Value>
+}
+
+@derive(std.Json)
+priv struct TextRoleMessage {
+    pub role: str
+    pub content: str
+}
+
+@derive(std.Json)
+priv struct InputAudioPayload {
+    pub data: str
+    pub format: str
+}
+
+@derive(std.Json)
+priv struct InputAudioPart {
+    pub r#type: str
+    pub input_audio: InputAudioPayload
+}
+
+@derive(std.Json)
+priv struct AudioUserMessage {
+    pub role: str
+    pub content: Vec<InputAudioPart>
+}
+
+@derive(std.Json)
+priv struct ToolStubDto {
+    pub r#type: str
+}
+
 priv fn with_anthropic_cache(messages: [std.json.Value]) -> Vec<std.json.Value> {
     let out: Vec<std.json.Value> = Vec.with_capacity(messages.len())
     for i in 0..messages.len() {
@@ -94,12 +139,9 @@ priv fn with_anthropic_cache(messages: [std.json.Value]) -> Vec<std.json.Value> 
                     let parts: Vec<std.json.Value> = Vec.with_capacity(items.len())
                     let first = gymclaw.json_util.merge_objects(
                         items[0],
-                        gymclaw.json_util.obj_val([
-                            ("cache_control", gymclaw.json_util.obj_val([
-                                ("type", gymclaw.json_util.str_val("ephemeral")),
-                                ("ttl", gymclaw.json_util.str_val("1h")),
-                            ])),
-                        ]),
+                        gymclaw.json_util.to_value(CacheControlPatch {
+                            cache_control: CacheControlTtl { r#type: "ephemeral", ttl: "1h" },
+                        }),
                     )
                     parts.push(move first)
                     for j in 1..items.len() {
@@ -107,7 +149,7 @@ priv fn with_anthropic_cache(messages: [std.json.Value]) -> Vec<std.json.Value> 
                     }
                     gymclaw.json_util.merge_objects(
                         m0,
-                        gymclaw.json_util.obj_val([("content", gymclaw.json_util.list_val(move parts))]),
+                        gymclaw.json_util.to_value(ContentPartsPatch { content: move parts }),
                     )
                 }
                 _ => m0.clone()
@@ -125,7 +167,7 @@ priv struct ReasoningOpt {
     pub effort: str
 }
 
-@derive(std.Json)
+@derive(Copy, std.Json)
 priv struct UsageOpt {
     pub include: bool
 }
@@ -158,12 +200,12 @@ priv struct ChatRequest {
     pub cache_control: Option<CacheControl> = .None
 }
 
-@derive(std.Json)
+@derive(Copy, std.Json)
 priv struct PromptTokensDetails {
     pub cached_tokens: Option<u64>
 }
 
-@derive(std.Json)
+@derive(Copy, std.Json)
 priv struct CompletionTokensDetails {
     pub reasoning_tokens: Option<u64>
 }
@@ -341,7 +383,7 @@ pub fn OpenRouter.complete(
     let attempt: u64 = 0
     let ttfb_ms: u64 = 0
     let res_bytes: u64 = 0
-    let parsed = gymclaw.json_util.null_val()
+    let parsed = std.json.Value.Null
 
     loop {
         let attempt_started = std.time.Timer.start()
@@ -361,7 +403,7 @@ pub fn OpenRouter.complete(
         parsed = try {
             std.json.Value.parse(text)?
         } catch {
-            _ => gymclaw.json_util.null_val()
+            _ => std.json.Value.Null
         }
         let is_success = status >= 200u16 && status < 300u16
         let has_err = match parsed.get_view("error") {
@@ -395,11 +437,11 @@ pub fn OpenRouter.complete(
     let choice = parse_choice(parsed)?
     let usage_val = match parsed.get_view("usage") {
         .Some(u) => u.to_owned()
-        .None => gymclaw.json_util.null_val()
+        .None => std.json.Value.Null
     }
     let message = match choice.get_view("message") {
         .Some(m) => m.to_owned()
-        .None => gymclaw.json_util.null_val()
+        .None => std.json.Value.Null
     }
     ModelReply {
         message,
@@ -450,22 +492,19 @@ pub fn transcribe(
 ) -> str needs { gymclaw.agent.ChatModel } fails { gymclaw.error.Error } {
     let data = std.enc.base64_str(audio, std.enc.Base64.Standard)
     let messages: Vec<std.json.Value> = [
-        gymclaw.json_util.obj_val([
-            ("role", gymclaw.json_util.str_val("system")),
-            ("content", gymclaw.json_util.str_val(TRANSCRIBE)),
-        ]),
-        gymclaw.json_util.obj_val([
-            ("role", gymclaw.json_util.str_val("user")),
-            ("content", gymclaw.json_util.list_val([
-                gymclaw.json_util.obj_val([
-                    ("type", gymclaw.json_util.str_val("input_audio")),
-                    ("input_audio", gymclaw.json_util.obj_val([
-                        ("data", gymclaw.json_util.str_val(data)),
-                        ("format", gymclaw.json_util.str_val(format)),
-                    ])),
-                ]),
-            ])),
-        ]),
+        gymclaw.json_util.to_value(TextRoleMessage {
+            role: "system",
+            content: TRANSCRIBE,
+        }),
+        gymclaw.json_util.to_value(AudioUserMessage {
+            role: "user",
+            content: [
+                InputAudioPart {
+                    r#type: "input_audio",
+                    input_audio: InputAudioPayload { data, format: format.clone() },
+                },
+            ],
+        }),
     ]
     let empty_tools: Vec<std.json.Value> = []
     let reply = gymclaw.agent.ChatModel.complete(model, messages.view_of(), empty_tools.view_of(), false)?
@@ -561,7 +600,7 @@ test "parse_choice surfaces mid-generation errors" {
 }
 
 test "body provider pin, tool_choice and audio_format" {
-    let tool = gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("function"))])
+    let tool = gymclaw.json_util.to_value(ToolStubDto { r#type: "function" })
     let req_auto = body("openai/gpt-5", [], [tool.clone()], false, .Some("inference-net/fp4"))
     assert gymclaw.json_util.get_str(req_auto, "tool_choice") == .Some("auto")
     assert req_auto.get_view("provider") is .Some(_)
@@ -586,10 +625,10 @@ test "complete over http stub extracts reply and strips messages from settings" 
             )
             let client = OpenRouter.new("sk-test-key", .Some("auto"))
             assert client.provider is .None
-            let msgs: Vec<std.json.Value> = [gymclaw.json_util.obj_val([
-                ("role", gymclaw.json_util.str_val("user")),
-                ("content", gymclaw.json_util.str_val("hi")),
-            ])]
+            let msgs: Vec<std.json.Value> = [gymclaw.json_util.to_value(TextRoleMessage {
+                role: "user",
+                content: "hi",
+            })]
             let reply = client.complete("openai/gpt-5", msgs.view_of(), [], false)?
             assert gymclaw.json_util.get_str(reply.message, "content") == .Some("hello")
             assert reply.finish_reason == .Some("stop")

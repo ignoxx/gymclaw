@@ -189,35 +189,53 @@ pub fn Profile.validate(p: Profile) needs { std.sys.Fs } fails { gymclaw.error.E
     }
 }
 
+@derive(std.Json)
+priv struct ProfileDto {
+    pub timezone: str
+    pub weekly_min_sessions: i64
+    pub weekly_target_sessions: i64
+    pub weekly_max_sessions: i64
+    pub weekdays_allowed: Vec<i64>
+    pub minimum_full_rest_days_between_sessions: i64
+    pub earliest_workout_start: str
+    pub latest_workout_finish: str
+    pub preferred_workout_minutes: i64
+    pub minimum_workout_minutes: i64
+    pub prep_minutes: i64
+    pub commute_to_gym_minutes: i64
+    pub commute_home_minutes: i64
+    pub rest_seconds: i64
+    pub crowd_preference_weight: f64
+    pub gym_address: Option<str>
+    pub weight_unit: str
+    pub session_reminders: Vec<str>
+}
+
 pub fn Profile.to_json(p: Profile) -> std.json.Value {
-    let days: Vec<std.json.Value> = []
-    for i in 0..p.weekdays_allowed.len() {
-        days.push(gymclaw.json_util.i64_val(p.weekdays_allowed[i]))
-    }
-    let rems: Vec<std.json.Value> = []
+    let rems: Vec<str> = []
     for i in 0..p.session_reminders.len() {
-        rems.push(gymclaw.json_util.str_val(p.session_reminders[i].as_str()))
+        rems.push(p.session_reminders[i].as_str())
     }
-    gymclaw.json_util.obj_val([
-        ("timezone", gymclaw.json_util.str_val(p.timezone)),
-        ("weekly_min_sessions", gymclaw.json_util.i64_val(p.weekly_min_sessions)),
-        ("weekly_target_sessions", gymclaw.json_util.i64_val(p.weekly_target_sessions)),
-        ("weekly_max_sessions", gymclaw.json_util.i64_val(p.weekly_max_sessions)),
-        ("weekdays_allowed", gymclaw.json_util.list_val(move days)),
-        ("minimum_full_rest_days_between_sessions", gymclaw.json_util.i64_val(p.minimum_full_rest_days_between_sessions)),
-        ("earliest_workout_start", gymclaw.json_util.str_val(format_local_time(p.earliest_workout_start))),
-        ("latest_workout_finish", gymclaw.json_util.str_val(format_local_time(p.latest_workout_finish))),
-        ("preferred_workout_minutes", gymclaw.json_util.i64_val(p.preferred_workout_minutes)),
-        ("minimum_workout_minutes", gymclaw.json_util.i64_val(p.minimum_workout_minutes)),
-        ("prep_minutes", gymclaw.json_util.i64_val(p.prep_minutes)),
-        ("commute_to_gym_minutes", gymclaw.json_util.i64_val(p.commute_to_gym_minutes)),
-        ("commute_home_minutes", gymclaw.json_util.i64_val(p.commute_home_minutes)),
-        ("rest_seconds", gymclaw.json_util.i64_val(p.rest_seconds)),
-        ("crowd_preference_weight", gymclaw.json_util.f64_val(p.crowd_preference_weight)),
-        ("gym_address", gymclaw.json_util.opt_str_val(p.gym_address)),
-        ("weight_unit", gymclaw.json_util.str_val(p.weight_unit.as_str())),
-        ("session_reminders", gymclaw.json_util.list_val(move rems)),
-    ])
+    gymclaw.json_util.to_value(ProfileDto {
+        timezone: p.timezone.clone(),
+        weekly_min_sessions: p.weekly_min_sessions,
+        weekly_target_sessions: p.weekly_target_sessions,
+        weekly_max_sessions: p.weekly_max_sessions,
+        weekdays_allowed: p.weekdays_allowed.clone(),
+        minimum_full_rest_days_between_sessions: p.minimum_full_rest_days_between_sessions,
+        earliest_workout_start: format_local_time(p.earliest_workout_start),
+        latest_workout_finish: format_local_time(p.latest_workout_finish),
+        preferred_workout_minutes: p.preferred_workout_minutes,
+        minimum_workout_minutes: p.minimum_workout_minutes,
+        prep_minutes: p.prep_minutes,
+        commute_to_gym_minutes: p.commute_to_gym_minutes,
+        commute_home_minutes: p.commute_home_minutes,
+        rest_seconds: p.rest_seconds,
+        crowd_preference_weight: p.crowd_preference_weight,
+        gym_address: p.gym_address.clone(),
+        weight_unit: p.weight_unit.as_str(),
+        session_reminders: move rems,
+    })
 }
 
 priv fn parse_weekdays_json(v: std.json.Value) -> Vec<i64> fails { gymclaw.error.Error } {
@@ -422,19 +440,19 @@ priv fn load_profile_row(db: gymclaw.db.sqlite.Connection) -> Option<Profile> ne
 }
 
 priv fn weekdays_json_str(days: [i64]) -> str {
-    let items: Vec<std.json.Value> = []
+    let items: Vec<i64> = []
     for i in 0..days.len() {
-        items.push(gymclaw.json_util.i64_val(days[i]))
+        items.push(days[i])
     }
-    gymclaw.json_util.list_val(move items).encode()
+    std.json.encode(items)
 }
 
 priv fn reminders_json_str(rems: [gymclaw.db.models.SessionReminder]) -> str {
-    let items: Vec<std.json.Value> = []
+    let items: Vec<str> = []
     for i in 0..rems.len() {
-        items.push(gymclaw.json_util.str_val(rems[i].as_str()))
+        items.push(rems[i].as_str())
     }
-    gymclaw.json_util.list_val(move items).encode()
+    std.json.encode(items)
 }
 
 /// The profile, created with defaults (timezone from `GYMCLAW_TIMEZONE`) on first use.
@@ -522,15 +540,25 @@ pub fn ics_token(db: gymclaw.db.sqlite.Connection) -> Option<str> needs { gymcla
     }
 }
 
+@derive(std.Json)
+priv struct TimezonePatchDto {
+    pub timezone: str
+}
+
+@derive(Copy, std.Json)
+priv struct MinWorkoutPatchDto {
+    pub minimum_workout_minutes: i64
+}
+
 test "update_profile trims valid timezone and rejects invalid" {
     provide { std.sys.Host, gymclaw.db.sqlite.Sqlite3 } {
         let db = gymclaw.db.test_db()?
         defer db.close()
-        let changes = gymclaw.json_util.obj_val([("timezone", gymclaw.json_util.str_val(" America/New_York "))])
+        let changes = gymclaw.json_util.to_value(TimezonePatchDto { timezone: " America/New_York " })
         let updated = update_profile(db, changes)?
         assert updated.timezone == "America/New_York"
 
-        let bad = gymclaw.json_util.obj_val([("timezone", gymclaw.json_util.str_val("UTC+2"))])
+        let bad = gymclaw.json_util.to_value(TimezonePatchDto { timezone: "UTC+2" })
         let code = try {
             let _ = update_profile(db, bad)?
             "OK"
@@ -554,7 +582,7 @@ test "profile validation catches bad bounds, duplicates, and unknown fields" {
         assert p.rest_seconds == 90
 
         // min > preferred
-        let bad_dur = gymclaw.json_util.obj_val([("minimum_workout_minutes", gymclaw.json_util.i64_val(90))])
+        let bad_dur = gymclaw.json_util.to_value(MinWorkoutPatchDto { minimum_workout_minutes: 90 })
         let c1 = try { let _ = update_profile(db, bad_dur)?; "OK" } catch { e => e.code() }
         assert c1 == "INVALID_PROFILE"
 

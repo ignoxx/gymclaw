@@ -2,23 +2,29 @@
 namespace gymclaw.domain.view
 
 /// Inline button whose callback data is `gc:<action>:<ref>` (<= 64 bytes), handled without the model.
-@derive(Eq, Show)
+@derive(Eq, Show, std.Json)
 pub struct Button {
     pub text: str
     pub data: str
 }
 
-pub fn Button.to_json(b: Button) -> std.json.Value {
-    gymclaw.json_util.obj_val([
-        ("text", gymclaw.json_util.str_val(b.text)),
-        ("data", gymclaw.json_util.str_val(b.data)),
-    ])
+@derive(std.Json)
+priv struct ButtonDecodeDto {
+    pub text: str = ""
+    pub data: str = ""
 }
 
-pub fn Button.from_json(v: std.json.Value) -> Button fails { gymclaw.error.Error } {
-    let text = gymclaw.json_util.get_str(v, "text") ?? ""
-    let data = gymclaw.json_util.get_str(v, "data") ?? ""
-    Button { text, data }
+pub fn Button.to_json(b: Button) -> std.json.Value {
+    gymclaw.json_util.to_value(b)
+}
+
+pub fn Button.from_json(v: std.json.Value) -> Button {
+    try {
+        let dto = std.json.decode<ButtonDecodeDto>(v.encode())?
+        Button { text: dto.text, data: dto.data }
+    } catch {
+        _ => Button { text: "", data: "" }
+    }
 }
 
 @derive(Copy, Eq, Hash, Show)
@@ -91,49 +97,58 @@ pub fn Card.default() -> Card {
     }
 }
 
+@derive(std.Json)
+priv struct CardMetaDto {
+    pub kind: str
+    pub card: str
+    @std.Json(omit_empty)
+    pub workout_id: Option<str> = .None
+    @std.Json(omit_empty)
+    pub exercise_id: Option<str> = .None
+}
+
+@derive(std.Json)
+priv struct CardDto {
+    pub text: str
+    pub photo: Option<str>
+    pub buttons: Vec<Vec<Button>>
+    pub rest_until: Option<str>
+    pub kind: str
+    pub effect: Option<str>
+    pub workout_id: Option<str>
+    pub exercise_id: Option<str>
+}
+
+priv fn card_to_dto(c: Card) -> CardDto {
+    let rest_until: Option<str> = match c.rest_until {
+        .Some(ts) => .Some(ts.iso())
+        .None => .None
+    }
+    CardDto {
+        text: c.text.clone(),
+        photo: c.photo.clone(),
+        buttons: c.buttons.clone(),
+        rest_until,
+        kind: c.kind.as_str(),
+        effect: c.effect.clone(),
+        workout_id: c.workout_id.clone(),
+        exercise_id: c.exercise_id.clone(),
+    }
+}
+
 /// `chat_message.meta_json` once the card is sent: its kind and the workout/exercise it is about,
 /// so a reply to it or a later correction finds the rows behind the Telegram message.
 pub fn Card.meta(c: Card) -> std.json.Value {
-    let pairs: Vec<(str, std.json.Value)> = [
-        ("kind", gymclaw.json_util.str_val("coach")),
-        ("card", gymclaw.json_util.str_val(c.kind.as_str())),
-    ]
-    if c.workout_id is .Some(id) {
-        pairs.push(("workout_id", gymclaw.json_util.str_val(id)))
-    }
-    if c.exercise_id is .Some(id) {
-        pairs.push(("exercise_id", gymclaw.json_util.str_val(id)))
-    }
-    gymclaw.json_util.obj_val(move pairs)
-}
-
-priv fn buttons_to_json(rows: Vec<Vec<Button>>) -> std.json.Value {
-    let out: Vec<std.json.Value> = []
-    for i in 0..rows.len() {
-        let row_vals: Vec<std.json.Value> = []
-        for j in 0..rows[i].len() {
-            row_vals.push(rows[i][j].to_json())
-        }
-        out.push(gymclaw.json_util.list_val(move row_vals))
-    }
-    gymclaw.json_util.list_val(move out)
+    gymclaw.json_util.to_value(CardMetaDto {
+        kind: "coach",
+        card: c.kind.as_str(),
+        workout_id: c.workout_id.clone(),
+        exercise_id: c.exercise_id.clone(),
+    })
 }
 
 pub fn Card.to_json(c: Card) -> std.json.Value {
-    let rest_val = match c.rest_until {
-        .Some(ts) => gymclaw.json_util.str_val(ts.iso())
-        .None => gymclaw.json_util.null_val()
-    }
-    gymclaw.json_util.obj_val([
-        ("text", gymclaw.json_util.str_val(c.text)),
-        ("photo", gymclaw.json_util.opt_str_val(c.photo)),
-        ("buttons", buttons_to_json(c.buttons)),
-        ("rest_until", rest_val),
-        ("kind", gymclaw.json_util.str_val(c.kind.as_str())),
-        ("effect", gymclaw.json_util.opt_str_val(c.effect)),
-        ("workout_id", gymclaw.json_util.opt_str_val(c.workout_id)),
-        ("exercise_id", gymclaw.json_util.opt_str_val(c.exercise_id)),
-    ])
+    gymclaw.json_util.to_value(card_to_dto(c))
 }
 
 /// An already-sent card shown anew in place (its workout's sets changed). Old messages can be gone;
@@ -144,11 +159,21 @@ pub struct Edit {
     pub card: Card
 }
 
+@derive(std.Json)
+priv struct EditDto {
+    pub message_id: i64
+    pub card: CardDto
+}
+
+priv fn edit_to_dto(e: Edit) -> EditDto {
+    EditDto {
+        message_id: e.message_id,
+        card: card_to_dto(e.card),
+    }
+}
+
 pub fn Edit.to_json(e: Edit) -> std.json.Value {
-    gymclaw.json_util.obj_val([
-        ("message_id", gymclaw.json_util.i64_val(e.message_id)),
-        ("card", e.card.to_json()),
-    ])
+    gymclaw.json_util.to_value(edit_to_dto(e))
 }
 
 /// One coach step (see `telegram.coach` for how each flag renders).
@@ -193,32 +218,43 @@ pub fn CoachView.default() -> CoachView {
     }
 }
 
+@derive(std.Json)
+priv struct CoachViewDto {
+    pub handled: bool
+    pub react: Option<str>
+    pub ack: Option<str>
+    pub cards: Vec<CardDto>
+    pub delete: bool
+    pub refresh: bool
+    pub keep: bool
+    pub restore: bool
+    pub standalone: bool
+    pub live_buttons: Option<Vec<Vec<Button>>>
+    pub edits: Vec<EditDto>
+}
+
 pub fn CoachView.to_json(v: CoachView) -> std.json.Value {
-    let cards_out: Vec<std.json.Value> = []
+    let cards_out: Vec<CardDto> = []
     for i in 0..v.cards.len() {
-        cards_out.push(v.cards[i].to_json())
+        cards_out.push(card_to_dto(v.cards[i]))
     }
-    let live_val = match v.live_buttons {
-        .Some(rows) => buttons_to_json(rows)
-        .None => gymclaw.json_util.null_val()
-    }
-    let edits_out: Vec<std.json.Value> = []
+    let edits_out: Vec<EditDto> = []
     for i in 0..v.edits.len() {
-        edits_out.push(v.edits[i].to_json())
+        edits_out.push(edit_to_dto(v.edits[i]))
     }
-    gymclaw.json_util.obj_val([
-        ("handled", gymclaw.json_util.bool_val(v.handled)),
-        ("react", gymclaw.json_util.opt_str_val(v.react)),
-        ("ack", gymclaw.json_util.opt_str_val(v.ack)),
-        ("cards", gymclaw.json_util.list_val(move cards_out)),
-        ("delete", gymclaw.json_util.bool_val(v.delete)),
-        ("refresh", gymclaw.json_util.bool_val(v.refresh)),
-        ("keep", gymclaw.json_util.bool_val(v.keep)),
-        ("restore", gymclaw.json_util.bool_val(v.restore)),
-        ("standalone", gymclaw.json_util.bool_val(v.standalone)),
-        ("live_buttons", live_val),
-        ("edits", gymclaw.json_util.list_val(move edits_out)),
-    ])
+    gymclaw.json_util.to_value(CoachViewDto {
+        handled: v.handled,
+        react: v.react.clone(),
+        ack: v.ack.clone(),
+        cards: move cards_out,
+        delete: v.delete,
+        refresh: v.refresh,
+        keep: v.keep,
+        restore: v.restore,
+        standalone: v.standalone,
+        live_buttons: v.live_buttons.clone(),
+        edits: move edits_out,
+    })
 }
 
 test "card kind and meta json" {

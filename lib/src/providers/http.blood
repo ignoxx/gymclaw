@@ -522,6 +522,21 @@ test "multipart encoding includes fields and files" {
     assert text.contains("Content-Type: image/jpeg")
 }
 
+@derive(Copy, std.Json)
+priv struct StubValueResp {
+    pub value: i64
+}
+
+@derive(Copy, std.Json)
+priv struct StubPostBody {
+    pub a: i64
+}
+
+@derive(Copy, std.Json)
+priv struct StubCreatedResp {
+    pub created: bool
+}
+
 test "get, post_json, post_form, post_multipart, fetch_bytes and ics_fetcher with Client.Stub" {
     let config = http.ClientStubConfig.empty()
     provide { http.Client.Stub(move config) } {
@@ -539,11 +554,11 @@ test "get, post_json, post_form, post_multipart, fetch_bytes and ics_fetcher wit
 
         let r1 = get("https://example.test/ok", [("Accept", "application/json")])?
         assert r1.status == 200u16
-        assert gymclaw.json_util.get_i64(r1.json()?, "value") == .Some(42)
+        assert std.json.decode<StubValueResp>(r1.json()?.encode())?.value == 42
 
-        let r2 = post_json("https://example.test/json", gymclaw.json_util.obj_val([("a", gymclaw.json_util.i64_val(1))]), [])?
+        let r2 = post_json("https://example.test/json", gymclaw.json_util.to_value(StubPostBody { a: 1 }), [])?
         assert r2.status == 201u16
-        assert gymclaw.json_util.get_bool(r2.json()?, "created") == .Some(true)
+        assert std.json.decode<StubCreatedResp>(r2.json()?.encode())?.created
 
         let r3 = post_form("https://example.test/form", [("k", "v")], [])?
         assert r3.status == 200u16

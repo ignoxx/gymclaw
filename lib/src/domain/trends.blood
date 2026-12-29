@@ -43,12 +43,12 @@ pub fn e1rm(weight: f64, reps: i64) -> f64 {
 /// Strength of a session: the best set's estimated 1-rep max, or the most reps when no weight is
 /// logged (bodyweight lifts).
 priv fn score(sets: [PerformanceSet]) -> f64 {
-    let all_bw = true
-    for i in 0..sets.len() {
+    let all_bw = for i in 0..sets.len() {
         if sets[i].weight != 0.0 {
-            all_bw = false
-            break
+            break false
         }
+    } else {
+        true
     }
     if all_bw {
         let best_reps: i64 = 0
@@ -350,12 +350,12 @@ priv fn lift_line(history: [Outing]) -> Option<str> {
     if !stalled && easy < 2 && !grinding {
         return .None
     }
-    let bodyweight = true
-    for i in 0..latest.sets.len() {
+    let bodyweight = for i in 0..latest.sets.len() {
         if latest.sets[i].weight != 0.0 {
-            bodyweight = false
-            break
+            break false
         }
+    } else {
+        true
     }
     let parts: Vec<str> = []
     if stalled {
@@ -600,12 +600,12 @@ test "effort sizes the jump" {
         progressed: false,
         reason: "threshold_achieved",
     }
-    assert sized(prog.clone(), .Some(Effort.Easy), 2.5).next_weight == 85.0
-    let held = sized(prog.clone(), .Some(Effort.Grind), 2.5)
+    assert sized(prog, .Some(Effort.Easy), 2.5).next_weight == 85.0
+    let held = sized(prog, .Some(Effort.Grind), 2.5)
     assert held.next_weight == 80.0
     assert !held.progressed
-    assert sized(prog.clone(), .Some(Effort.Normal), 2.5) == prog
-    assert sized(held_in.clone(), .Some(Effort.Easy), 2.5) == held_in
+    assert sized(prog, .Some(Effort.Normal), 2.5) == prog
+    assert sized(held_in, .Some(Effort.Easy), 2.5) == held_in
     assert sized(prog, .Some(Effort.Easy), 0.1).next_weight == 82.6
 }
 

@@ -54,9 +54,66 @@ priv fn title_case(text: str) -> str {
     out
 }
 
+@derive(std.Json)
+priv struct TemplateNameOnly {
+    pub name: Option<str> = .None
+}
+
+@derive(std.Json)
+priv struct AllocationErrorPlan {
+    pub template: std.json.Value
+    pub budget_seconds: i64
+    pub error: str
+}
+
+@derive(std.Json)
+priv struct SessionJson {
+    pub id: str
+    pub week_id: str
+    pub workout_template_id: Option<str>
+    pub workout_name: str
+    pub status: str
+    pub planned_start_at: str
+    pub planned_end_at: str
+    pub prep_start_at: str
+    pub leave_home_at: str
+    pub user_locked: bool
+    pub source_revision: i64
+    pub workout_plan: std.json.Value
+}
+
+@derive(std.Json)
+priv struct WeekJson {
+    pub week_start: str
+    pub sessions: Vec<std.json.Value>
+}
+
+@derive(std.Json)
+priv struct PlanExDesc {
+    pub id: str = ""
+    pub name: Option<str> = .None
+    pub working_sets: i64 = 0
+}
+
+@derive(std.Json)
+priv struct PlanTplDesc {
+    pub exercises: Vec<PlanExDesc> = []
+}
+
+@derive(std.Json)
+priv struct PlanForDesc {
+    pub template: Option<PlanTplDesc> = .None
+    pub sets: Option<Map<str, i64>> = .None
+}
+
 pub fn workout_name(session: gymclaw.db.models.PlannedSession) -> str {
     if session.workout_plan_json.get_view("template") is .Some(tpl) {
-        if gymclaw.json_util.get_str(tpl, "name") is .Some(name) {
+        let name_opt = try {
+            std.json.decode<TemplateNameOnly>(tpl.encode())?.name
+        } catch {
+            _ => .None
+        }
+        if name_opt is .Some(name) {
             if !name.is_empty() {
                 return name
             }
@@ -132,11 +189,11 @@ pub fn allocation(db: gymclaw.db.sqlite.Connection, mut session: gymclaw.db.mode
         e => {
             match e {
                 .Domain { code, .. } => {
-                    gymclaw.json_util.obj_val([
-                        ("template", tpl.to_json()),
-                        ("budget_seconds", gymclaw.json_util.i64_val(budget)),
-                        ("error", gymclaw.json_util.str_val(code)),
-                    ])
+                    gymclaw.json_util.to_value(AllocationErrorPlan {
+                        template: tpl.to_json(),
+                        budget_seconds: budget,
+                        error: code,
+                    })
                 }
                 other => fail other
             }
@@ -168,20 +225,20 @@ pub fn planned_session_from_row(row: gymclaw.db.sqlite.Row) -> gymclaw.db.models
 pub const PLANNED_SESSION_COLS: str = "id, week_id, workout_template_id, workout_plan_json, status, planned_start_at, planned_end_at, prep_start_at, leave_home_at, user_locked, source_revision, created_at, updated_at, follows_session_id"
 
 pub fn session_to_json(s: gymclaw.db.models.PlannedSession) -> std.json.Value {
-    gymclaw.json_util.obj_val([
-        ("id", gymclaw.json_util.str_val(s.id)),
-        ("week_id", gymclaw.json_util.str_val(s.week_id)),
-        ("workout_template_id", gymclaw.json_util.opt_str_val(s.workout_template_id)),
-        ("workout_name", gymclaw.json_util.str_val(workout_name(s))),
-        ("status", gymclaw.json_util.str_val(s.status.as_str())),
-        ("planned_start_at", gymclaw.json_util.str_val(s.planned_start_at.iso())),
-        ("planned_end_at", gymclaw.json_util.str_val(s.planned_end_at.iso())),
-        ("prep_start_at", gymclaw.json_util.str_val(s.prep_start_at.iso())),
-        ("leave_home_at", gymclaw.json_util.str_val(s.leave_home_at.iso())),
-        ("user_locked", gymclaw.json_util.bool_val(s.user_locked)),
-        ("source_revision", gymclaw.json_util.i64_val(s.source_revision)),
-        ("workout_plan", s.workout_plan_json.clone()),
-    ])
+    gymclaw.json_util.to_value(SessionJson {
+        id: s.id.clone(),
+        week_id: s.week_id.clone(),
+        workout_template_id: s.workout_template_id.clone(),
+        workout_name: workout_name(s),
+        status: s.status.as_str(),
+        planned_start_at: s.planned_start_at.iso(),
+        planned_end_at: s.planned_end_at.iso(),
+        prep_start_at: s.prep_start_at.iso(),
+        leave_home_at: s.leave_home_at.iso(),
+        user_locked: s.user_locked,
+        source_revision: s.source_revision,
+        workout_plan: s.workout_plan_json.clone(),
+    })
 }
 
 /// Every session of the week starting `week_start` (any status).
@@ -196,10 +253,10 @@ pub fn get_week(db: gymclaw.db.sqlite.Connection, week_start: std.time.Date) -> 
             sessions.push(session_to_json(s))
         }
     }
-    gymclaw.json_util.obj_val([
-        ("week_start", gymclaw.json_util.str_val(std.time.format_date(week_start))),
-        ("sessions", gymclaw.json_util.list_val(move sessions)),
-    ])
+    gymclaw.json_util.to_value(WeekJson {
+        week_start: std.time.format_date(week_start),
+        sessions: move sessions,
+    })
 }
 
 priv fn pad2(n: i64) -> str {
@@ -236,29 +293,23 @@ pub fn ics_escape(s: str) -> str {
 
 priv fn plan_description_lines(s: gymclaw.db.models.PlannedSession) -> Vec<str> {
     let out: Vec<str> = []
-    let Some(tpl_val) = s.workout_plan_json.get_view("template") else {
-        return out
+    let plan = try {
+        Option<PlanForDesc>.Some(std.json.decode<PlanForDesc>(s.workout_plan_json.encode())?)
+    } catch {
+        _ => .None
     }
-    let Some(exs_val) = tpl_val.get_view("exercises") else {
-        return out
-    }
-    let sets_val = s.workout_plan_json.get_view("sets")
-    match exs_val {
-        .List { items } => {
-            for i in 0..items.len() {
-                let item = items[i]
-                let id = gymclaw.json_util.get_str(item, "id") ?? ""
-                let name = gymclaw.json_util.get_str(item, "name") ?? id
-                let planned_sets = match sets_val {
-                    .Some(sv) => gymclaw.json_util.get_i64(sv, id) ?? (gymclaw.json_util.get_i64(item, "working_sets") ?? 0)
-                    .None => gymclaw.json_util.get_i64(item, "working_sets") ?? 0
-                }
-                if planned_sets > 0 {
-                    out.push("$name ($planned_sets sets)")
-                }
-            }
+    let Some(p) = plan else { return out }
+    let Some(tpl) = p.template else { return out }
+    for i in 0..tpl.exercises.len() {
+        let id = tpl.exercises[i].id.clone()
+        let name = tpl.exercises[i].name.clone() ?? id.clone()
+        let planned_sets = match p.sets {
+            .Some(sm) => sm.lookup(id) ?? tpl.exercises[i].working_sets
+            .None => tpl.exercises[i].working_sets
         }
-        _ => {}
+        if planned_sets > 0 {
+            out.push("$name ($planned_sets sets)")
+        }
     }
     out
 }

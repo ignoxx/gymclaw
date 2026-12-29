@@ -392,6 +392,15 @@ pub fn mysports_provider(studio_id: str, tenant: str) -> CrowdProvider fails { g
     }
 }
 
+@derive(std.Json)
+priv struct HttpProviderIdentity {
+    pub kind: str
+    pub url: str
+    pub headers: std.json.Value
+    pub json_path: Option<str>
+    pub regex: Option<str>
+}
+
 pub fn http_provider(move config: HttpSource) -> CrowdProvider fails { gymclaw.error.Error } {
     if !config.url.starts_with("https://") {
         fail not_configured()
@@ -411,18 +420,20 @@ pub fn http_provider(move config: HttpSource) -> CrowdProvider fails { gymclaw.e
         _ => fail not_configured()
     }
     // Headers and the extraction rule can select another gym at the same URL, so they're part of the identity.
-    let header_pairs: Vec<(str, std.json.Value)> = []
+    let hkeys: Vec<str> = []
+    let hvals: Vec<std.json.Value> = []
     for i in 0..config.headers.len() {
         let (k, v) = config.headers[i]
-        header_pairs.push((k.clone(), gymclaw.json_util.str_val(v)))
+        hkeys.push(k.clone())
+        hvals.push(std.json.Value.Str { value: v.clone() })
     }
-    let dump = gymclaw.json_util.obj_val([
-        ("kind", gymclaw.json_util.str_val("http")),
-        ("url", gymclaw.json_util.str_val(config.url)),
-        ("headers", gymclaw.json_util.obj_val(move header_pairs)),
-        ("json_path", gymclaw.json_util.opt_str_val(config.json_path)),
-        ("regex", gymclaw.json_util.opt_str_val(config.regex)),
-    ])
+    let dump = gymclaw.json_util.to_value(HttpProviderIdentity {
+        kind: "http",
+        url: config.url.clone(),
+        headers: std.json.Value.Object { keys: hkeys.items, values: hvals.items },
+        json_path: config.json_path.clone(),
+        regex: config.regex.clone(),
+    })
     let digest = sha256_hex_12(identity_json(dump))
     CrowdProvider.Http {
         provider_id: "http:${config.url}#$digest",
@@ -491,7 +502,7 @@ priv fn parse_http_response(config: HttpSource, response: gymclaw.providers.http
             match matcher.captures(text) {
                 .Some(caps) => {
                     match caps.text(text, 1) {
-                        .Some(m) => count(gymclaw.json_util.str_val(m))
+                        .Some(m) => count(std.json.Value.Str { value: m.clone() })
                         .None => .None
                     }
                 }
@@ -522,7 +533,7 @@ priv fn parse_command_output(done: CommandOutput) -> gymclaw.domain.crowd.CrowdR
             _ => .None
         }
     } else {
-        count(gymclaw.json_util.str_val(out))
+        count(std.json.Value.Str { value: out.clone() })
     }
     let Some(n) = value_opt else {
         fail invalid_response("Crowd source command printed no valid count")
@@ -997,7 +1008,7 @@ test "http identity covers headers not key order" {
 
 test "dig supports negative list indices" {
     let v = gymclaw.json_util.parse("{\"items\": [10, 20, 30]}")?
-    assert count(dig(v, "items.-1") ?? gymclaw.json_util.null_val()) == .Some(30u64)
+    assert count(dig(v, "items.-1") ?? std.json.Value.Null) == .Some(30u64)
     assert dig(v, "items.5") is .None
     assert dig(v, "items.-4") is .None
 }

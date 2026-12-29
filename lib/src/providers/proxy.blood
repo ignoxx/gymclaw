@@ -174,7 +174,7 @@ pub fn ProxyEnv.from_env() -> ProxyEnv needs { std.sys.Env } {
 }
 
 pub fn ProxyEnv.for_url(env: ProxyEnv, url: str) -> Option<ProxyConfig> {
-    resolve_proxy(url, env.https_proxy.clone(), env.http_proxy.clone(), env.no_proxy.clone())
+    resolve_proxy(url, env.https_proxy, env.http_proxy, env.no_proxy)
 }
 
 /// Resolve the active proxy for `url` from `HTTPS_PROXY`/`https_proxy`, `HTTP_PROXY`/`http_proxy`, `NO_PROXY`/`no_proxy`.

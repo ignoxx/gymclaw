@@ -299,6 +299,44 @@ priv fn db_file_path(db: gymclaw.db.sqlite.Connection) -> Option<str> needs { gy
     .None
 }
 
+@derive(std.Json)
+priv struct SqlQueryResult {
+    pub columns: Vec<str>
+    pub rows: Vec<Vec<std.json.Value>>
+    pub truncated: bool
+}
+
+@derive(std.Json)
+priv struct ChatSearchHit {
+    pub at: str
+    pub role: str
+    pub text: str
+}
+
+@derive(std.Json)
+priv struct ChatSearchResult {
+    pub matches: Vec<ChatSearchHit>
+    pub count: i64
+}
+
+@derive(Copy, std.Json)
+priv struct NoteIdResult {
+    pub id: i64
+}
+
+@derive(Copy, std.Json)
+priv struct NoteDeletedResult {
+    pub deleted: bool
+}
+
+@derive(std.Json)
+priv struct NoteBatchResult {
+    pub ok: bool
+    pub added_ids: Vec<i64>
+    pub owner_used: i64
+    pub learned_used: i64
+}
+
 pub fn run_sql_query(
     cx: gymclaw.tools.Ctx,
     args: std.json.Value,
@@ -319,9 +357,7 @@ pub fn run_sql_query(
             cx.db
         }
     }
-    qdb.set_readonly_authorizer()?
     defer {
-        qdb.clear_authorizer()
         match ro_conn_opt {
             .Some(c) => c.close()
             .None => {
@@ -330,18 +366,19 @@ pub fn run_sql_query(
         }
     }
 
+    let auth_guard = qdb.enter_readonly_authorizer()?
     let query_res = try {
         Result<(Vec<str>, Vec<gymclaw.db.sqlite.Row>), gymclaw.error.Error>.Ok(qdb.query_with_names(raw_sql, [])?)
     } catch {
         e => Result<(Vec<str>, Vec<gymclaw.db.sqlite.Row>), gymclaw.error.Error>.Err(e)
     }
+    gymclaw.db.sqlite.ReadonlyAuthorizerGuard.release(move auth_guard)
 
     let (columns, rows) = match query_res {
         .Ok(pair) => pair
         .Err(e) => {
             let msg = e.message()
             if msg.contains("no such ") {
-                qdb.clear_authorizer()
                 let hint = schema_hint(qdb, raw_sql)?
                 fail gymclaw.error.domain("SQL_SCHEMA", "$msg. $hint")
             }
@@ -352,35 +389,35 @@ pub fn run_sql_query(
         }
     }
 
-    let col_vals: Vec<std.json.Value> = []
+    let col_names: Vec<str> = []
     let mask_col: Vec<bool> = []
     for i in 0..columns.len() {
         let cname = columns[i].clone()
         mask_col.push(gymclaw.tools.to_lower_ascii(cname) == "ics_token")
-        col_vals.push(gymclaw.json_util.str_val(cname))
+        col_names.push(move cname)
     }
 
     let truncated = rows.len() > MAX_ROWS
     let limit = if truncated { MAX_ROWS } else { rows.len() }
-    let out_rows: Vec<std.json.Value> = Vec.with_capacity(limit)
+    let out_rows: Vec<Vec<std.json.Value>> = Vec.with_capacity(limit)
     for r in 0..limit {
         let row = rows[r]
         let cells: Vec<std.json.Value> = Vec.with_capacity(columns.len())
         for c in 0..columns.len() {
             if mask_col[c] {
-                cells.push(gymclaw.json_util.null_val())
+                cells.push(std.json.Value.Null)
             } else {
                 cells.push(cell(row.cols[c]))
             }
         }
-        out_rows.push(gymclaw.json_util.list_val(move cells))
+        out_rows.push(move cells)
     }
 
-    gymclaw.json_util.obj_val([
-        ("columns", gymclaw.json_util.list_val(move col_vals)),
-        ("rows", gymclaw.json_util.list_val(move out_rows)),
-        ("truncated", gymclaw.json_util.bool_val(truncated)),
-    ])
+    gymclaw.json_util.to_value(SqlQueryResult {
+        columns: move col_names,
+        rows: move out_rows,
+        truncated,
+    })
 }
 
 /// Count Unicode scalar values in a string (matches Rust `str::chars().count()`).
@@ -444,7 +481,7 @@ pub fn run_chat_search(
         "SELECT at, role, text FROM chat_message WHERE (role = 'owner' AND coalesce(meta_json ->> 'kind', '') != 'set') OR (role = 'assistant' AND coalesce(meta_json ->> 'kind', '') != 'trigger_reminder') ORDER BY id DESC",
         [],
     )?
-    let hits: Vec<std.json.Value> = []
+    let hits: Vec<ChatSearchHit> = []
     for i in 0..rows.len() {
         let at = rows[i].get_ts(0)?
         if cutoff is .Some(since) {
@@ -455,12 +492,12 @@ pub fn run_chat_search(
         let role = rows[i].get_str(1)?
         let text = rows[i].get_str(2)?
         let lower = gymclaw.tools.to_lower_ascii(text)
-        let all_match = true
-        for t in 0..terms.len() {
+        let all_match = for t in 0..terms.len() {
             if !lower.contains(terms[t]) {
-                all_match = false
-                break
+                break false
             }
+        } else {
+            true
         }
         if all_match {
             let shown_text = if char_count(text) > 400 {
@@ -472,28 +509,28 @@ pub fn run_chat_search(
             let local_dt = gymclaw.time.local_datetime(at, tz)
             let d_str = std.time.format_date(local_dt.date)
             let hm = gymclaw.time.local_hm(at, tz)
-            hits.push(gymclaw.json_util.obj_val([
-                ("at", gymclaw.json_util.str_val("$d_str $hm")),
-                ("role", gymclaw.json_util.str_val(role)),
-                ("text", gymclaw.json_util.str_val(shown_text)),
-            ]))
+            hits.push(ChatSearchHit {
+                at: "$d_str $hm",
+                role,
+                text: shown_text,
+            })
             if hits.len() >= 25 {
                 break
             }
         }
     }
     // Reverse to chronological order
-    let rev: Vec<std.json.Value> = Vec.with_capacity(hits.len())
+    let rev: Vec<ChatSearchHit> = Vec.with_capacity(hits.len())
     let k = hits.len()
     while k > 0 {
         k -= 1
         rev.push(hits[k].clone())
     }
     let count = rev.len().to_i64()
-    gymclaw.json_util.obj_val([
-        ("matches", gymclaw.json_util.list_val(move rev)),
-        ("count", gymclaw.json_util.i64_val(count)),
-    ])
+    gymclaw.json_util.to_value(ChatSearchResult {
+        matches: move rev,
+        count,
+    })
 }
 
 /// Parse an optional `YYYY-MM-DD` expiry date. Empty string returns `.None` (clears expiry on edit).
@@ -665,7 +702,7 @@ pub fn run_note_add(
         updated_at: cx.now,
     }
     let id = insert_note(cx.db, note)?
-    gymclaw.json_util.obj_val([("id", gymclaw.json_util.i64_val(id))])
+    gymclaw.json_util.to_value(NoteIdResult { id })
 }
 
 pub fn run_note_edit(
@@ -692,7 +729,7 @@ pub fn run_note_edit(
         updated_at: cx.now,
     }
     update_note(cx.db, updated)?
-    gymclaw.json_util.obj_val([("id", gymclaw.json_util.i64_val(id))])
+    gymclaw.json_util.to_value(NoteIdResult { id })
 }
 
 pub fn run_note_delete(
@@ -701,7 +738,7 @@ pub fn run_note_delete(
 ) -> std.json.Value needs { gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let id = gymclaw.tools.req_i64_field("note_delete", args, "id")?
     let deleted = cx.db.execute("DELETE FROM agent_note WHERE id = ?1", [gymclaw.db.sqlite.val_int(id)])?
-    gymclaw.json_util.obj_val([("deleted", gymclaw.json_util.bool_val(deleted == 1))])
+    gymclaw.json_util.to_value(NoteDeletedResult { deleted: deleted == 1 })
 }
 
 pub fn run_note_batch(
@@ -728,7 +765,7 @@ pub fn run_note_batch(
     let before_learned = used_at(cx.db, gymclaw.db.models.NoteKind.Learned, cx.now)?
     let touched_owner = false
     let touched_learned = false
-    let added: Vec<std.json.Value> = []
+    let added: Vec<i64> = []
     for i in 0..ops.len() {
         let op_obj = ops[i]
         let op = gymclaw.tools.req_str_field("note_batch.op", op_obj, "op")?
@@ -747,7 +784,7 @@ pub fn run_note_batch(
                     updated_at: cx.now,
                 }
                 let id = insert_note(cx.db, note)?
-                added.push(gymclaw.json_util.i64_val(id))
+                added.push(id)
                 if kind == gymclaw.db.models.NoteKind.Owner {
                     touched_owner = true
                 } else {
@@ -813,12 +850,12 @@ pub fn run_note_batch(
     }
     let owner_used = used_at(cx.db, gymclaw.db.models.NoteKind.Owner, cx.now)?.to_i64()
     let learned_used = used_at(cx.db, gymclaw.db.models.NoteKind.Learned, cx.now)?.to_i64()
-    gymclaw.json_util.obj_val([
-        ("ok", gymclaw.json_util.bool_val(true)),
-        ("added_ids", gymclaw.json_util.list_val(move added)),
-        ("owner_used", gymclaw.json_util.i64_val(owner_used)),
-        ("learned_used", gymclaw.json_util.i64_val(learned_used)),
-    ])
+    gymclaw.json_util.to_value(NoteBatchResult {
+        ok: true,
+        added_ids: move added,
+        owner_used,
+        learned_used,
+    })
 }
 
 pub fn run_note(

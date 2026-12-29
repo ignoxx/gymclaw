@@ -83,12 +83,23 @@ pub struct Target {
     pub muscle: Option<str>
 }
 
+@derive(std.Json)
+priv struct TargetJson {
+    pub id: str
+    pub name: str
+    pub guide_id: Option<str>
+}
+
+pub fn Target.to_dto(t: Target) -> TargetJson {
+    TargetJson {
+        id: t.id.clone(),
+        name: t.name.clone(),
+        guide_id: t.guide_id.clone(),
+    }
+}
+
 pub fn Target.to_json(t: Target) -> std.json.Value {
-    gymclaw.json_util.obj_val([
-        ("id", gymclaw.json_util.str_val(t.id)),
-        ("name", gymclaw.json_util.str_val(t.name)),
-        ("guide_id", gymclaw.json_util.opt_str_val(t.guide_id)),
-    ])
+    gymclaw.json_util.to_value(t.to_dto())
 }
 
 priv fn target_from_spec(spec: gymclaw.domain.templates.ExerciseSpec) -> Target {
@@ -151,79 +162,42 @@ priv fn eq_icase(a: str, b: str) -> bool {
     std.text.ascii_lower_str(a) == std.text.ascii_lower_str(b)
 }
 
-/// RFC 4180 records: quoted fields may hold the delimiter, doubled quotes and newlines.
-/// Delimiter is ',' or ';', whichever the header line has more of.
-priv fn records(raw_text: str) -> Vec<Vec<str>> {
-    let text = if raw_text.starts_with("\u{feff}") {
-        raw_text[3..raw_text.len()]
-    } else {
-        raw_text
-    }
-    let header_end = try {
-        text.find("\n")?
-    } catch {
-        _ => text.len()
-    }
-    let header = text[0..header_end]
+/// RFC 4180 records via Blood's `csv` package: quoted fields may hold the delimiter, doubled
+/// quotes and newlines. Delimiter is ',' or ';', whichever the header line has more of.
+priv fn records(raw_text: str) -> Vec<Vec<str>> fails { gymclaw.error.Error } {
+    let raw_bytes = std.bytes.of_str(raw_text)
+    let bom = csv.bom_len(raw_bytes.view_of())
+    let data = raw_bytes.view_of()[bom..raw_bytes.len()]
     let semis: u64 = 0
     let commas: u64 = 0
-    for i in 0..header.len() {
-        let b = header.byte(i)
+    for i in 0..data.len {
+        let b = data[i]
+        if b == '\n' { break }
         if b == ';' { semis += 1 }
         else if b == ',' { commas += 1 }
     }
     let delim: u8 = if semis > commas { ';' } else { ',' }
-
+    let opts = csv.Options { delimiter: delim, track_lines: false }
     let rows: Vec<Vec<str>> = []
-    let row: Vec<str> = []
-    let field = std.bytes.Bytes.new()
-    let quoted = false
-    let i: u64 = 0
-    let n = text.len()
-    while i < n {
-        let b = text.byte(i)
-        if b == '"' && quoted && i + 1 < n && text.byte(i + 1) == '"' {
-            field.push_byte('"')
-            i += 2
-        } else if b == '"' {
-            quoted = !quoted
-            i += 1
-        } else if b == '\r' && !quoted {
-            i += 1
-        } else if b == '\n' && !quoted {
-            row.push(field.to_str() catch { _ => "" })
-            field.clear()
-            rows.push(row.clone())
-            row.clear()
-            i += 1
-        } else if b == delim && !quoted {
-            row.push(field.to_str() catch { _ => "" })
-            field.clear()
-            i += 1
-        } else {
-            field.push_byte(b)
-            i += 1
-        }
-    }
-    if !field.is_empty() || !row.is_empty() {
-        row.push(field.to_str() catch { _ => "" })
-        rows.push(move row)
-    }
-    let filtered: Vec<Vec<str>> = []
-    for ri in 0..rows.len() {
-        let r = rows[ri]
-        let any_non_empty = false
-        for fi in 0..r.len() {
-            if !r[fi].trim().is_empty() {
-                any_non_empty = true
-                break
+    try {
+        csv.for_each_record(data, opts, { _row, rec =>
+            let fields: Vec<str> = Vec.with_capacity(rec.len())
+            let any_non_empty = false
+            for fi in 0..rec.len() {
+                let s = try { std.text.from_utf8_slice(rec.field(fi))? } catch { _ => "" }
+                if !s.trim().is_empty() {
+                    any_non_empty = true
+                }
+                fields.push(move s)
             }
-        }
-        if any_non_empty {
-            filtered.push(r.clone())
-        }
+            if any_non_empty {
+                rows.push(move fields)
+            }
+        })?
+    } catch {
+        e => fail gymclaw.error.domain("IMPORT_INVALID", "Malformed CSV: $e")
     }
-    filtered
+    rows
 }
 
 /// "1h 5m", "45m", "30s" -> seconds.
@@ -385,7 +359,7 @@ pub fn parse_csv(
     unit: Option<Unit>,
     zone: time.TimeZone,
 ) -> History fails { gymclaw.error.Error } {
-    let rows = records(text)
+    let rows = records(text)?
     if rows.is_empty() {
         fail gymclaw.error.domain("IMPORT_EMPTY", "The file is empty")
     }
@@ -664,13 +638,13 @@ priv fn exercise_names(history: History) -> Vec<(str, u64)> {
         let w = history.workouts[wi]
         for si in 0..w.sets.len() {
             let ex = w.sets[si].exercise
-            let found = false
-            for ci in 0..counts.len() {
+            let found = for ci in 0..counts.len() {
                 if counts[ci].0 == ex {
                     counts[ci] = (counts[ci].0.clone(), counts[ci].1 + 1)
-                    found = true
-                    break
+                    break true
                 }
+            } else {
+                false
             }
             if !found {
                 counts.push((ex.clone(), 1))
@@ -692,7 +666,7 @@ pub fn summary(
     } catch {
         _ => fail gymclaw.error.io_err("Could not read file: $path")
     }
-    let history = parse_csv(raw, .None, zone.clone())?
+    let history = parse_csv(raw, .None, zone)?
     let specs = plan_specs(db)?
     let cat = gymclaw.domain.illustrations.Catalog.load()?
     if history.workouts.is_empty() {
@@ -705,7 +679,7 @@ pub fn summary(
         if t.ns < min_at.ns { min_at = t }
         if t.ns > max_at.ns { max_at = t }
     }
-    let from = gymclaw.time.local_date_str(min_at, zone.clone())
+    let from = gymclaw.time.local_date_str(min_at, zone)
     let to = gymclaw.time.local_date_str(max_at, zone)
     let lines: Vec<str> = [
         "${history.format.title()} export: ${history.workouts.len()} workouts, $from \u{2013} $to. Exercises (sets \u{2192} match):",
@@ -741,6 +715,94 @@ pub fn summary(
     std.text.join(lines, "\n")
 }
 
+@derive(std.Json)
+priv struct IdemRequest {
+    pub operation: str
+    pub intent: std.json.Value
+}
+
+@derive(std.Json)
+priv struct IdemResult {
+    pub data: std.json.Value
+}
+
+@derive(std.Json)
+priv struct IdemEventPayload {
+    pub request: IdemRequest
+    pub result: IdemResult
+}
+
+@derive(std.Json)
+priv struct ImportedExerciseSpec {
+    pub id: str
+    pub name: str
+    pub role: str
+    pub guide_id: Option<str>
+    pub working_sets: i64
+    pub rep_min: i64
+    pub rep_max: i64
+    pub target_weight: f64
+    pub measure: str
+    pub load: str
+    pub per_side: bool
+    pub muscle: Option<str>
+    @std.Json(omit_empty)
+    pub meters: Option<f64> = .None
+    @std.Json(omit_empty)
+    pub minutes: Option<f64> = .None
+    @std.Json(omit_empty)
+    pub warmup_required: Option<bool> = .None
+}
+
+@derive(std.Json)
+priv struct ImportedSnapshot {
+    pub id: str
+    pub name: str
+    pub exercises: Vec<ImportedExerciseSpec>
+    pub source: str
+}
+
+@derive(std.Json)
+priv struct ReportEntry {
+    pub name: str
+    pub sets: i64
+    pub to: Option<TargetJson>
+    @std.Json(omit_empty)
+    pub closest: Option<Vec<str>> = .None
+}
+
+@derive(std.Json)
+priv struct DryRunResult {
+    pub format: str
+    pub workouts: i64
+    pub new: i64
+    pub already_logged_or_empty: i64
+    pub range: Option<Vec<str>>
+    pub exercises: Vec<ReportEntry>
+    pub weights: str
+}
+
+@derive(std.Json)
+priv struct ImportIntent {
+    pub format: str
+    pub workouts: i64
+    pub first: Option<str>
+    pub exercises: Map<str, Option<str>>
+}
+
+@derive(std.Json)
+priv struct ImportResult {
+    pub imported: i64
+    pub already_logged_or_empty: i64
+    pub sets: i64
+    pub next_weights: Map<str, f64>
+}
+
+@derive(std.Json)
+priv struct NameOnly {
+    pub name: Option<str> = .None
+}
+
 priv fn mutate(
     conn: gymclaw.db.sqlite.Connection,
     operation: str,
@@ -752,10 +814,11 @@ priv fn mutate(
     if request_id.is_empty() || request_id.len() > 200 {
         fail gymclaw.error.domain("REQUEST_ID_REQUIRED", "Mutation requires request ID (1\u{2013}200 characters)")
     }
-    let request = gymclaw.json_util.obj_val([
-        ("operation", gymclaw.json_util.str_val(operation)),
-        ("intent", intent.clone()),
-    ])
+    let req_dto = IdemRequest {
+        operation: operation.clone(),
+        intent: intent.clone(),
+    }
+    let req_enc = std.json.encode(req_dto)
     let prev = conn.query_opt(
         "SELECT payload_json FROM agent_event WHERE correlation_id = ?1 LIMIT 1",
         [gymclaw.db.sqlite.val_text(request_id)],
@@ -766,31 +829,31 @@ priv fn mutate(
             .Some(v) => v.encode()
             .None => ""
         }
-        if prev_req != request.encode() {
+        if prev_req != req_enc {
             fail gymclaw.error.domain("IDEMPOTENCY_CONFLICT", "Request ID already used with different intent")
         }
         if payload.get_view("result") is .Some(v) {
             return v.to_owned()
         }
-        return gymclaw.json_util.null_val()
+        return std.json.Value.Null
     }
     let data = action()?
-    let result = gymclaw.json_util.obj_val([("data", data)])
-    let payload = gymclaw.json_util.obj_val([
-        ("request", request),
-        ("result", result.clone()),
-    ])
+    let res_dto = IdemResult { data }
+    let payload = IdemEventPayload {
+        request: move req_dto,
+        result: res_dto.clone(),
+    }
     let _ = conn.execute(
         "INSERT INTO agent_event (id, type, created_at, payload_json, handled_at, correlation_id) VALUES (?1, ?2, ?3, ?4, NULL, ?5)",
         [
             gymclaw.db.sqlite.val_text(gymclaw.db.new_id()),
             gymclaw.db.sqlite.val_text(operation),
             gymclaw.db.sqlite.val_ts(now),
-            gymclaw.db.sqlite.val_text(payload.encode()),
+            gymclaw.db.sqlite.val_text(std.json.encode(payload)),
             gymclaw.db.sqlite.val_text(request_id),
         ],
     )?
-    result
+    gymclaw.json_util.to_value(res_dto)
 }
 
 priv fn abs_i64(n: i64) -> i64 {
@@ -832,12 +895,12 @@ priv fn write_workout(
     let kept_targets: Vec<Target> = []
     let kept_indices: Vec<Vec<u64>> = []
     for gi in 0..group_targets.len() {
-        let has_working = false
-        for k in 0..group_indices[gi].len() {
+        let has_working = for k in 0..group_indices[gi].len() {
             if workout.sets[group_indices[gi][k]].kind == gymclaw.db.models.SetType.Working {
-                has_working = true
-                break
+                break true
             }
+        } else {
+            false
         }
         if has_working {
             kept_targets.push(group_targets[gi].clone())
@@ -849,7 +912,7 @@ priv fn write_workout(
     let end = workout.at.secs(length)
     let step_secs = length / (workout.sets.len().to_i64() + 1)
 
-    let specs: Vec<std.json.Value> = []
+    let specs: Vec<ImportedExerciseSpec> = []
     let tops: Vec<(str, f64)> = []
     for gi in 0..kept_targets.len() {
         let target = kept_targets[gi]
@@ -893,45 +956,46 @@ priv fn write_workout(
             }
         }
         let meas_str = if distance { "distance" } else if timed { "time" } else { "reps" }
-        let pairs: Vec<(str, std.json.Value)> = [
-            ("id", gymclaw.json_util.str_val(target.id)),
-            ("name", gymclaw.json_util.str_val(target.name)),
-            ("role", gymclaw.json_util.str_val("imported")),
-            ("guide_id", gymclaw.json_util.opt_str_val(target.guide_id)),
-            ("working_sets", gymclaw.json_util.i64_val(working.len().to_i64())),
-            ("rep_min", gymclaw.json_util.i64_val(rep_min)),
-            ("rep_max", gymclaw.json_util.i64_val(rep_max)),
-            ("target_weight", gymclaw.json_util.f64_val(top)),
-            ("measure", gymclaw.json_util.str_val(meas_str)),
-            ("load", gymclaw.json_util.str_val(target.load.as_str())),
-            ("per_side", gymclaw.json_util.bool_val(target.per_side)),
-            ("muscle", gymclaw.json_util.opt_str_val(target.muscle)),
-        ]
-        if distance {
-            pairs.push(("meters", gymclaw.json_util.opt_f64_val(working[0].meters)))
-        } else if timed {
-            let mins = (working[0].seconds ?? 60).to_f64() / 60.0
-            pairs.push(("minutes", gymclaw.json_util.f64_val(mins)))
-        } else if top > 0.0 || target.load == gymclaw.domain.templates.LoadKind.Assisted {
+        let meters_opt: Option<f64> = if distance { working[0].meters } else { .None }
+        let minutes_opt: Option<f64> = if !distance && timed {
+            .Some((working[0].seconds ?? 60).to_f64() / 60.0)
+        } else {
+            .None
+        }
+        if !distance && !timed && (top > 0.0 || target.load == gymclaw.domain.templates.LoadKind.Assisted) {
             tops.push((target.id.clone(), top))
         }
-        specs.push(gymclaw.json_util.obj_val(move pairs))
+        specs.push(ImportedExerciseSpec {
+            id: target.id.clone(),
+            name: target.name.clone(),
+            role: "imported",
+            guide_id: target.guide_id.clone(),
+            working_sets: working.len().to_i64(),
+            rep_min,
+            rep_max,
+            target_weight: top,
+            measure: meas_str,
+            load: target.load.as_str(),
+            per_side: target.per_side,
+            muscle: target.muscle.clone(),
+            meters: meters_opt,
+            minutes: minutes_opt,
+            warmup_required: .None,
+        })
     }
 
-    let specs_clone: Vec<std.json.Value> = []
-    for i in 0..specs.len() { specs_clone.push(specs[i].clone()) }
-    let snapshot = gymclaw.json_util.obj_val([
-        ("id", gymclaw.json_util.str_val("imported")),
-        ("name", gymclaw.json_util.str_val(workout.title)),
-        ("exercises", gymclaw.json_util.list_val(move specs_clone)),
-        ("source", gymclaw.json_util.str_val(source)),
-    ])
+    let snapshot = ImportedSnapshot {
+        id: "imported",
+        name: workout.title.clone(),
+        exercises: specs.clone(),
+        source: source.clone(),
+    }
     let session_id = gymclaw.db.new_id()
     let _ = db.execute(
         "INSERT INTO workout_session (id, planned_session_id, template_id, template_snapshot, last_action_at, started_at, started_by_button, completed_at, status, initial_eta, final_eta, actual_duration_seconds, crowd_feedback, waited_for_equipment_count) VALUES (?1, NULL, NULL, ?2, ?3, ?4, 0, ?3, 'PLAN_UPDATED', NULL, NULL, ?5, NULL, 0)",
         [
             gymclaw.db.sqlite.val_text(session_id),
-            gymclaw.db.sqlite.val_text(snapshot.encode()),
+            gymclaw.db.sqlite.val_text(std.json.encode(snapshot)),
             gymclaw.db.sqlite.val_ts(end),
             gymclaw.db.sqlite.val_ts(workout.at),
             gymclaw.db.sqlite.val_int(length),
@@ -941,11 +1005,8 @@ priv fn write_workout(
     for gi in 0..kept_targets.len() {
         let target = kept_targets[gi]
         let idxs = kept_indices[gi]
-        let spec = specs[gi]
-        let config = gymclaw.json_util.merge_objects(
-            spec,
-            gymclaw.json_util.obj_val([("warmup_required", gymclaw.json_util.bool_val(false))]),
-        )
+        let config = specs[gi].clone()
+        config.warmup_required = .Some(false)
         let row_id = gymclaw.db.new_id()
         let _ = db.execute(
             "INSERT INTO workout_exercise (id, workout_session_id, exercise_id, position, status, planned_working_sets, rep_min, rep_max, target_weight, rest_seconds, substituted_from_exercise_id, deferred_reason, config_json) VALUES (?1, ?2, ?3, ?4, 'COMPLETED', ?5, ?6, ?7, ?8, ?9, NULL, NULL, ?10)",
@@ -954,12 +1015,12 @@ priv fn write_workout(
                 gymclaw.db.sqlite.val_text(session_id),
                 gymclaw.db.sqlite.val_text(target.id),
                 gymclaw.db.sqlite.val_int(gi.to_i64()),
-                gymclaw.db.sqlite.val_int(gymclaw.json_util.get_i64(spec, "working_sets") ?? 1),
-                gymclaw.db.sqlite.val_int(gymclaw.json_util.get_i64(spec, "rep_min") ?? 1),
-                gymclaw.db.sqlite.val_int(gymclaw.json_util.get_i64(spec, "rep_max") ?? 1),
-                gymclaw.db.sqlite.val_real(gymclaw.json_util.get_f64(spec, "target_weight") ?? 0.0),
+                gymclaw.db.sqlite.val_int(config.working_sets),
+                gymclaw.db.sqlite.val_int(config.rep_min),
+                gymclaw.db.sqlite.val_int(config.rep_max),
+                gymclaw.db.sqlite.val_real(config.target_weight),
                 gymclaw.db.sqlite.val_int(rest),
-                gymclaw.db.sqlite.val_text(config.encode()),
+                gymclaw.db.sqlite.val_text(std.json.encode(config)),
             ],
         )?
         let warmup_num: i64 = 0
@@ -1022,7 +1083,7 @@ pub fn import(
     let specs = plan_specs(db)?
     let cat = gymclaw.domain.illustrations.Catalog.load()?
     let targets: Map<str, Target> = Map.new()
-    let report: Vec<std.json.Value> = []
+    let report: Vec<ReportEntry> = []
     let unresolved: Vec<str> = []
 
     let ex_keys = exercises.keys_view()
@@ -1043,26 +1104,23 @@ pub fn import(
         }
         match target {
             .Some(t) => {
-                report.push(gymclaw.json_util.obj_val([
-                    ("name", gymclaw.json_util.str_val(ename)),
-                    ("sets", gymclaw.json_util.i64_val(sets.to_i64())),
-                    ("to", t.to_json()),
-                ]))
+                report.push(ReportEntry {
+                    name: ename.clone(),
+                    sets: sets.to_i64(),
+                    to: .Some(t.to_dto()),
+                    closest: .None,
+                })
                 targets.insert(ename.clone(), t)
             }
             .None => {
                 let suggs = cat.suggestions(ename)
-                let sugg_vals: Vec<std.json.Value> = []
-                for si in 0..suggs.len() {
-                    sugg_vals.push(gymclaw.json_util.str_val(suggs[si]))
-                }
-                report.push(gymclaw.json_util.obj_val([
-                    ("name", gymclaw.json_util.str_val(ename)),
-                    ("sets", gymclaw.json_util.i64_val(sets.to_i64())),
-                    ("to", gymclaw.json_util.null_val()),
-                    ("closest", gymclaw.json_util.list_val(move sugg_vals)),
-                ]))
                 let joined_s = std.text.join(suggs, ", ")
+                report.push(ReportEntry {
+                    name: ename.clone(),
+                    sets: sets.to_i64(),
+                    to: .None,
+                    closest: .Some(move suggs),
+                })
                 unresolved.push("$ename (closest: $joined_s)")
             }
         }
@@ -1079,20 +1137,20 @@ pub fn import(
     let fresh: Vec<Workout> = []
     for wi in 0..history.workouts.len() {
         let w = history.workouts[wi]
-        let has_working = false
-        for si in 0..w.sets.len() {
+        let has_working = for si in 0..w.sets.len() {
             if w.sets[si].kind == gymclaw.db.models.SetType.Working {
-                has_working = true
-                break
+                break true
             }
+        } else {
+            false
         }
         if !has_working { continue }
-        let dup = false
-        for li in 0..logged.len() {
+        let dup = for li in 0..logged.len() {
             if abs_i64(logged[li].diff_secs(w.at)) < SAME_WORKOUT_SECS {
-                dup = true
-                break
+                break true
             }
+        } else {
+            false
         }
         if !dup {
             fresh.push(w.clone())
@@ -1101,8 +1159,8 @@ pub fn import(
     let skipped = (history.workouts.len() - fresh.len()).to_i64()
 
     if dry_run {
-        let range_val = if fresh.is_empty() {
-            gymclaw.json_util.null_val()
+        let range_opt: Option<Vec<str>> = if fresh.is_empty() {
+            .None
         } else {
             let mn = fresh[0].at
             let mx = fresh[0].at
@@ -1110,25 +1168,22 @@ pub fn import(
                 if fresh[i].at.ns < mn.ns { mn = fresh[i].at }
                 if fresh[i].at.ns > mx.ns { mx = fresh[i].at }
             }
-            gymclaw.json_util.list_val([
-                gymclaw.json_util.str_val(mn.iso()),
-                gymclaw.json_util.str_val(mx.iso()),
-            ])
+            .Some([mn.iso(), mx.iso()])
         }
         let w_msg = if history.unit_unknown {
             "read as kg; pass unit \"lb\" if the owner logs pounds"
         } else {
             "kg"
         }
-        return gymclaw.json_util.obj_val([
-            ("format", gymclaw.json_util.str_val(history.format.as_str())),
-            ("workouts", gymclaw.json_util.i64_val(history.workouts.len().to_i64())),
-            ("new", gymclaw.json_util.i64_val(fresh.len().to_i64())),
-            ("already_logged_or_empty", gymclaw.json_util.i64_val(skipped)),
-            ("range", range_val),
-            ("exercises", gymclaw.json_util.list_val(move report)),
-            ("weights", gymclaw.json_util.str_val(w_msg)),
-        ])
+        return gymclaw.json_util.to_value(DryRunResult {
+            format: history.format.as_str(),
+            workouts: history.workouts.len().to_i64(),
+            new: fresh.len().to_i64(),
+            already_logged_or_empty: skipped,
+            range: move range_opt,
+            exercises: move report,
+            weights: w_msg,
+        })
     }
 
     if !unresolved.is_empty() {
@@ -1139,30 +1194,21 @@ pub fn import(
         )
     }
 
-    let first_val = if fresh.is_empty() {
-        gymclaw.json_util.null_val()
+    let first_opt: Option<str> = if fresh.is_empty() {
+        .None
     } else {
         let mn = fresh[0].at
         for i in 1..fresh.len() {
             if fresh[i].at.ns < mn.ns { mn = fresh[i].at }
         }
-        gymclaw.json_util.str_val(mn.iso())
+        .Some(mn.iso())
     }
-    let ex_pairs: Vec<(str, std.json.Value)> = []
-    for ki in 0..ex_keys.len() {
-        let k = ex_keys[ki]
-        let v = match exercises.lookup(k) {
-            .Some(opt) => gymclaw.json_util.opt_str_val(opt)
-            .None => gymclaw.json_util.null_val()
-        }
-        ex_pairs.push((k.clone(), v))
-    }
-    let intent = gymclaw.json_util.obj_val([
-        ("format", gymclaw.json_util.str_val(history.format.as_str())),
-        ("workouts", gymclaw.json_util.i64_val(history.workouts.len().to_i64())),
-        ("first", first_val),
-        ("exercises", gymclaw.json_util.obj_val(move ex_pairs)),
-    ])
+    let intent = gymclaw.json_util.to_value(ImportIntent {
+        format: history.format.as_str(),
+        workouts: history.workouts.len().to_i64(),
+        first: move first_opt,
+        exercises: exercises.clone(),
+    })
     mutate(db, "history.imported", request_id, intent, now) {
         let rest = gymclaw.domain.profile.get_profile(db)?.rest_seconds
         let source = history.format.as_str()
@@ -1193,7 +1239,7 @@ pub fn import(
         for i in 0..nw_keys.len() { sorted_keys.push(nw_keys[i].clone()) }
         sorted_keys.sort()
 
-        let nw_pairs: Vec<(str, std.json.Value)> = []
+        let next_weights: Map<str, f64> = Map.new()
         for ki in 0..sorted_keys.len() {
             let ex_id = sorted_keys[ki]
             let Some(at) = newest_at.lookup(ex_id) else { continue }
@@ -1226,24 +1272,26 @@ pub fn import(
                     gymclaw.db.sqlite.val_text(wid),
                 ],
             )?
-            nw_pairs.push((ex_id.clone(), gymclaw.json_util.f64_val(top)))
+            next_weights.insert(ex_id.clone(), top)
         }
-        gymclaw.json_util.obj_val([
-            ("imported", gymclaw.json_util.i64_val(fresh.len().to_i64())),
-            ("already_logged_or_empty", gymclaw.json_util.i64_val(skipped)),
-            ("sets", gymclaw.json_util.i64_val(total_sets)),
-            ("next_weights", gymclaw.json_util.obj_val(move nw_pairs)),
-        ])
+        gymclaw.json_util.to_value(ImportResult {
+            imported: fresh.len().to_i64(),
+            already_logged_or_empty: skipped,
+            sets: total_sets,
+            next_weights: move next_weights,
+        })
     }?
 }
 
-priv fn csv_quote(text: str) -> str {
-    if text.contains(",") || text.contains("\"") || text.contains("\n") {
-        let escaped = text.replace("\"", "\"\"")
-        "\"$escaped\""
-    } else {
-        text.clone()
+priv fn write_csv_row(mut out: std.bytes.Bytes, fields: [str], opts: csv.Options) {
+    for i in 0..fields.len() {
+        if i > 0 {
+            out.push_byte(opts.delimiter)
+        }
+        let bytes = std.bytes.of_str(fields[i])
+        csv.write_field(mut out, bytes.view_of(), opts)
     }
+    out.push_byte('\n')
 }
 
 priv fn pad2(n: i64) -> str {
@@ -1260,7 +1308,13 @@ pub fn export_csv(
     db: gymclaw.db.sqlite.Connection,
 ) -> str needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let zone = gymclaw.domain.profile.get_profile(db)?.tz()
-    let out = "Date,Workout Name,Duration,Exercise Name,Set Order,Weight,Reps,Distance,Seconds,Notes,Workout Notes,RPE\n"
+    let opts = csv.Options.rfc4180()
+    let out = std.bytes.Bytes.new()
+    write_csv_row(
+        mut out,
+        ["Date", "Workout Name", "Duration", "Exercise Name", "Set Order", "Weight", "Reps", "Distance", "Seconds", "Notes", "Workout Notes", "RPE"],
+        opts,
+    )
     let w_rows = db.query(
         "SELECT id, started_at, template_snapshot, actual_duration_seconds FROM workout_session WHERE status = 'PLAN_UPDATED' AND started_at IS NOT NULL ORDER BY started_at",
         [],
@@ -1268,10 +1322,10 @@ pub fn export_csv(
     for wi in 0..w_rows.len() {
         let wid = w_rows[wi].get_str(0)?
         let Some(at) = w_rows[wi].get_opt_ts(1)? else { continue }
-        let snap = w_rows[wi].get_json(2)?
+        let snap_raw = w_rows[wi].get_str(2)?
         let dur_secs = w_rows[wi].get_opt_i64(3)? ?? 0
         let date = format_local_dt(at, zone)
-        let title = gymclaw.json_util.get_str(snap, "name") ?? "Workout"
+        let title = (try { std.json.decode<NameOnly>(snap_raw)?.name } catch { _ => .None }) ?? "Workout"
         let mins = dur_secs / 60
         let length = if mins >= 60 { "${mins / 60}h ${mins % 60}m" } else { "${mins}m" }
         let e_rows = db.query(
@@ -1281,8 +1335,8 @@ pub fn export_csv(
         for ei in 0..e_rows.len() {
             let erow_id = e_rows[ei].get_str(0)?
             let eid = e_rows[ei].get_str(1)?
-            let cfg = e_rows[ei].get_json(2)?
-            let ename = gymclaw.json_util.get_str(cfg, "name") ?? eid
+            let cfg_raw = e_rows[ei].get_str(2)?
+            let ename = (try { std.json.decode<NameOnly>(cfg_raw)?.name } catch { _ => .None }) ?? eid
             let s_rows = db.query(
                 "SELECT set_number, set_type, weight, reps, meters, seconds FROM set_log WHERE workout_exercise_id = ?1 ORDER BY logged_at, set_number",
                 [gymclaw.db.sqlite.val_text(erow_id)],
@@ -1300,11 +1354,15 @@ pub fn export_csv(
                     .None => "0"
                 }
                 let w_str = gymclaw.domain.templates.format_g(weight)
-                out.push("$date,${csv_quote(title)},$length,${csv_quote(ename)},$order,$w_str,$reps,$dist_km,$secs,,,\n")
+                write_csv_row(
+                    mut out,
+                    [date.clone(), title.clone(), length.clone(), ename.clone(), order, w_str, "$reps", dist_km, "$secs", "", "", ""],
+                    opts,
+                )
             }
         }
     }
-    out
+    out.to_str() catch { _ => "" }
 }
 
 priv const STRONG_SAMPLE: str = "Date;Workout Name;Duration;Exercise Name;Set Order;Weight;Reps;Distance;Seconds;Notes;Workout Notes;RPE\n\"2026-03-02 18:00:00\";\"Push, heavy\";\"1h 5m\";\"Bench Press (Barbell)\";\"W\";\"40\";\"10\";\"0\";\"0\";\"\";\"\";\"\"\n\"2026-03-02 18:00:00\";\"Push, heavy\";\"1h 5m\";\"Bench Press (Barbell)\";\"1\";\"80\";\"8\";\"0\";\"0\";\"\";\"\";\"\"\n\"2026-03-02 18:00:00\";\"Push, heavy\";\"1h 5m\";\"Bench Press (Barbell)\";\"Rest Timer\";\"0\";\"0\";\"0\";\"90\";\"\";\"\";\"\"\n\"2026-03-02 18:00:00\";\"Push, heavy\";\"1h 5m\";\"Bench Press (Barbell)\";\"2\";\"82.5\";\"8\";\"0\";\"0\";\"\";\"\";\"\"\n\"2026-03-02 18:00:00\";\"Push, heavy\";\"1h 5m\";\"Cable Thing\";\"1\";\"30\";\"12\";\"0\";\"0\";\"\";\"\";\"\"\n\"2026-03-05 07:30:00\";\"Push, heavy\";\"45m\";\"Bench Press (Barbell)\";\"1\";\"85\";\"6\";\"0\";\"0\";\"\";\"\";\"\"\n\"2026-03-05 07:30:00\";\"Push, heavy\";\"45m\";\"Rowing (Machine)\";\"1\";\"0\";\"0\";\"2\";\"600\";\"\";\"\";\"\"\n"
@@ -1313,7 +1371,9 @@ priv const HEVY_SAMPLE: str = "\"title\",\"start_time\",\"end_time\",\"descripti
 
 test "strong and hevy exports parse to sets in kg" {
     let utc = time.TimeZone.utc()
-    let strong = parse_csv(STRONG_SAMPLE, .None, utc.clone())?
+    let strong = parse_csv(STRONG_SAMPLE, .None, utc)?
+    let bom_strong = parse_csv("\u{feff}$STRONG_SAMPLE", .None, utc)?
+    assert bom_strong == strong
     assert strong.format == Format.Strong
     assert strong.workouts.len() == 2
     assert strong.unit_unknown
@@ -1327,7 +1387,7 @@ test "strong and hevy exports parse to sets in kg" {
     assert row.seconds == .Some(600)
     assert row.meters == .Some(2000.0)
 
-    let hevy = parse_csv(HEVY_SAMPLE, .None, utc.clone())?
+    let hevy = parse_csv(HEVY_SAMPLE, .None, utc)?
     let set = hevy.workouts[0].sets[1]
     assert hevy.workouts[0].seconds == .Some(2220)
     assert set.kind == gymclaw.db.models.SetType.Working
@@ -1348,15 +1408,15 @@ test "import joins plan history once, sets next weights, and export round-trips"
         let history = parse_csv(STRONG_SAMPLE, .None, time.TimeZone.utc())?
 
         let empty_map: Map<str, Option<str>> = Map.new()
-        let _dry = import(db, history.clone(), empty_map.clone(), true, now, "r1")?
+        let _dry = import(db, history, empty_map, true, now, "r1")?
         assert db.query_i64("SELECT count(*) FROM workout_session", [])? == 0
-        let unmapped = try { let _ = import(db, history.clone(), empty_map, false, now, "r2")?; "OK" } catch { e => e.code() }
+        let unmapped = try { let _ = import(db, history, empty_map, false, now, "r2")?; "OK" } catch { e => e.code() }
         assert unmapped == "IMPORT_UNMAPPED"
 
         let map: Map<str, Option<str>> = Map.new()
         map.insert("cable thing", .None)
         map.insert("Rowing (Machine)", .Some("rowing"))
-        let done = import(db, history.clone(), map.clone(), false, now, "r3")?
+        let done = import(db, history, map, false, now, "r3")?
         let .Some(dd) = done.get_view("data") else { assert false; return }
         assert gymclaw.json_util.get_i64(dd.to_owned(), "imported") == .Some(2)
         assert gymclaw.json_util.get_i64(dd.to_owned(), "sets") == .Some(6)
@@ -1366,7 +1426,7 @@ test "import joins plan history once, sets next weights, and export round-trips"
         assert db.query_opt("SELECT next_weight FROM exercise_progression WHERE exercise_id = 'rowing'", [])? is .None
 
         // Re-importing same file adds nothing
-        let again = import(db, history.clone(), map.clone(), false, now, "r4")?
+        let again = import(db, history, map, false, now, "r4")?
         let .Some(ad) = again.get_view("data") else { assert false; return }
         assert gymclaw.json_util.get_i64(ad.to_owned(), "imported") == .Some(0)
         assert gymclaw.json_util.get_i64(ad.to_owned(), "already_logged_or_empty") == .Some(2)
@@ -1374,7 +1434,7 @@ test "import joins plan history once, sets next weights, and export round-trips"
 
         // Future date rejected
         let early = gymclaw.time.Ts.parse("2025-01-01T00:00:00+00:00", .None)?
-        let fut = try { let _ = import(db, history.clone(), map, true, early, "r5")?; "OK" } catch { e => e.code() }
+        let fut = try { let _ = import(db, history, map, true, early, "r5")?; "OK" } catch { e => e.code() }
         assert fut == "WORKOUT_NOT_PAST"
 
         // Export round-trips through import

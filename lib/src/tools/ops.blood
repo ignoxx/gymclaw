@@ -1,7 +1,7 @@
 /// Runtime operations: deliveries, pause/resume, runtime status.
 namespace gymclaw.tools.ops
 
-@derive(Eq, Show)
+@derive(Eq, Show, std.Json)
 pub struct Authority {
     pub configured: bool
     pub enabled: bool
@@ -20,12 +20,48 @@ pub fn Authority.state(a: Authority) -> str {
 }
 
 pub fn Authority.to_json(a: Authority) -> std.json.Value {
-    gymclaw.json_util.obj_val([
-        ("configured", gymclaw.json_util.bool_val(a.configured)),
-        ("enabled", gymclaw.json_util.bool_val(a.enabled)),
-        ("template_id", gymclaw.json_util.opt_str_val(a.template_id)),
-        ("crowd_polling_enabled", gymclaw.json_util.bool_val(a.crowd_polling_enabled)),
-    ])
+    gymclaw.json_util.to_value(a)
+}
+
+@derive(std.Json)
+priv struct DeliveryDataDto {
+    pub id: str
+    pub job_id: Option<str>
+    pub status: str
+    pub created_at: str
+    pub handled_at: Option<str>
+    pub external_message_id: Option<str>
+    pub event_id: Option<str>
+    @std.Json(omit_empty)
+    pub message: Option<str> = .None
+}
+
+@derive(std.Json)
+priv struct DeliveryResolvedPayload {
+    pub delivery_id: str
+    pub outcome: str
+    pub source: str
+}
+
+@derive(std.Json)
+priv struct NextJobDto {
+    pub id: str
+    pub kind: str
+    pub due_at: str
+}
+
+@derive(Copy, std.Json)
+priv struct DeliveryCountsDto {
+    pub pending: i64
+    pub sending: i64
+    pub unknown: i64
+}
+
+@derive(std.Json)
+priv struct RuntimeStatusDto {
+    pub authority: Authority
+    pub deliveries: DeliveryCountsDto
+    pub next_job: Option<NextJobDto>
 }
 
 priv fn get_runtime_settings(db: gymclaw.db.sqlite.Connection) -> Option<gymclaw.db.models.RuntimeSettings> needs { gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
@@ -87,21 +123,26 @@ priv fn read_delivery_row(r: gymclaw.db.sqlite.Row) -> gymclaw.db.models.Notific
     }
 }
 
+priv fn delivery_dto(row: gymclaw.db.models.NotificationDelivery, include_message: bool) -> DeliveryDataDto {
+    let handled: Option<str> = match row.handled_at {
+        .Some(t) => .Some(t.iso())
+        .None => .None
+    }
+    DeliveryDataDto {
+        id: row.id.clone(),
+        job_id: row.notification_job_id.clone(),
+        status: row.status.as_str(),
+        created_at: row.created_at.iso(),
+        handled_at: handled,
+        external_message_id: row.external_message_id.clone(),
+        event_id: row.agent_event_id.clone(),
+        message: if include_message { .Some(row.message.clone()) } else { .None },
+    }
+}
+
 /// The delivery as tools and the CLI show it.
 pub fn delivery_data(row: gymclaw.db.models.NotificationDelivery) -> std.json.Value {
-    let handled = match row.handled_at {
-        .Some(t) => gymclaw.json_util.str_val(t.iso())
-        .None => gymclaw.json_util.null_val()
-    }
-    gymclaw.json_util.obj_val([
-        ("id", gymclaw.json_util.str_val(row.id)),
-        ("job_id", gymclaw.json_util.opt_str_val(row.notification_job_id)),
-        ("status", gymclaw.json_util.str_val(row.status.as_str())),
-        ("created_at", gymclaw.json_util.str_val(row.created_at.iso())),
-        ("handled_at", move handled),
-        ("external_message_id", gymclaw.json_util.opt_str_val(row.external_message_id)),
-        ("event_id", gymclaw.json_util.opt_str_val(row.agent_event_id)),
-    ])
+    gymclaw.json_util.to_value(delivery_dto(row, false))
 }
 
 /// The owner's answer about an ambiguous delivery: `sent` closes it, `not-sent` queues it again.
@@ -144,11 +185,11 @@ pub fn resolve_delivery(
         db,
         "notifications.delivery_resolved",
         now,
-        gymclaw.json_util.obj_val([
-            ("delivery_id", gymclaw.json_util.str_val(row.id)),
-            ("outcome", gymclaw.json_util.str_val(outcome)),
-            ("source", gymclaw.json_util.str_val("operator_confirmation")),
-        ]),
+        gymclaw.json_util.to_value(DeliveryResolvedPayload {
+            delivery_id: row.id.clone(),
+            outcome,
+            source: "operator_confirmation",
+        }),
     )?
     let updated = gymclaw.db.models.NotificationDelivery {
         id: row.id,
@@ -190,16 +231,14 @@ pub fn run_deliveries(
             [],
         )?
     }
-    let out: Vec<std.json.Value> = Vec.with_capacity(rows.len())
+    let out: Vec<DeliveryDataDto> = Vec.with_capacity(rows.len())
     let k = rows.len()
     while k > 0 {
         k -= 1
         let d = read_delivery_row(rows[k])?
-        let base = delivery_data(d)
-        let with_msg = gymclaw.json_util.merge_objects(base, gymclaw.json_util.obj_val([("message", gymclaw.json_util.str_val(d.message))]))
-        out.push(move with_msg)
+        out.push(delivery_dto(d, true))
     }
-    gymclaw.json_util.list_val(move out)
+    gymclaw.json_util.to_value(out)
 }
 
 pub fn run_delivery_resolve(
@@ -223,28 +262,19 @@ pub fn run_runtime_status(
     let pending = cx.db.query_i64("SELECT count(*) FROM notification_delivery WHERE status = 'PENDING'", [])?
     let sending = cx.db.query_i64("SELECT count(*) FROM notification_delivery WHERE status = 'SENDING'", [])?
     let unknown = cx.db.query_i64("SELECT count(*) FROM notification_delivery WHERE status = 'UNKNOWN'", [])?
-    let next_job = match cx.db.query_opt("SELECT id, kind, due_at FROM notification_job WHERE status = 'PENDING' ORDER BY due_at LIMIT 1", [])? {
-        .Some(r) => {
-            let jid = r.get_str(0)?
-            let jkind = r.get_str(1)?
-            let jdue = r.get_ts(2)?
-            gymclaw.json_util.obj_val([
-                ("id", gymclaw.json_util.str_val(jid)),
-                ("kind", gymclaw.json_util.str_val(jkind)),
-                ("due_at", gymclaw.json_util.str_val(jdue.iso())),
-            ])
-        }
-        .None => gymclaw.json_util.null_val()
+    let next_job: Option<NextJobDto> = match cx.db.query_opt("SELECT id, kind, due_at FROM notification_job WHERE status = 'PENDING' ORDER BY due_at LIMIT 1", [])? {
+        .Some(r) => .Some(NextJobDto {
+            id: r.get_str(0)?,
+            kind: r.get_str(1)?,
+            due_at: r.get_ts(2)?.iso(),
+        })
+        .None => .None
     }
-    gymclaw.json_util.obj_val([
-        ("authority", authority.to_json()),
-        ("deliveries", gymclaw.json_util.obj_val([
-            ("pending", gymclaw.json_util.i64_val(pending)),
-            ("sending", gymclaw.json_util.i64_val(sending)),
-            ("unknown", gymclaw.json_util.i64_val(unknown)),
-        ])),
-        ("next_job", move next_job),
-    ])
+    gymclaw.json_util.to_value(RuntimeStatusDto {
+        authority,
+        deliveries: DeliveryCountsDto { pending, sending, unknown },
+        next_job: move next_job,
+    })
 }
 
 pub fn run_runtime_pause(

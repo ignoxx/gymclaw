@@ -9,14 +9,23 @@ priv fn author(cx: gymclaw.tools.Ctx) -> gymclaw.domain.extensions.Author {
     }
 }
 
+@derive(std.Json)
+priv struct ShownExtension {
+    pub id: i64
+    pub kind: str
+    pub name: str
+    pub enabled: bool
+    pub version: i64
+}
+
 priv fn shown(e: gymclaw.domain.extensions.Extension) -> std.json.Value {
-    gymclaw.json_util.obj_val([
-        ("id", gymclaw.json_util.i64_val(e.id)),
-        ("kind", gymclaw.json_util.str_val(e.kind)),
-        ("name", gymclaw.json_util.str_val(e.name)),
-        ("enabled", gymclaw.json_util.bool_val(e.enabled)),
-        ("version", gymclaw.json_util.i64_val(e.version)),
-    ])
+    gymclaw.json_util.to_value(ShownExtension {
+        id: e.id,
+        kind: e.kind.clone(),
+        name: e.name.clone(),
+        enabled: e.enabled,
+        version: e.version,
+    })
 }
 
 pub fn tools() -> Vec<gymclaw.tools.ToolDef> {

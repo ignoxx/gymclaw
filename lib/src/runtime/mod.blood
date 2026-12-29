@@ -28,14 +28,14 @@ pub struct Runtime {
 /// Wire `Bot` and `Scheduler` without starting background loops.
 pub fn open(opts: OpenOptions, started_at: gymclaw.time.Ts) -> Runtime {
     let recipient = "${opts.owner_id}"
-    let bot = gymclaw.runtime.bot.Bot.new(
-        opts.owner_id,
-        opts.db_path,
-        opts.data_dir,
-        opts.chat_model,
-        opts.audio_model,
+    let bot = gymclaw.runtime.bot.Bot.new(gymclaw.runtime.bot.BotConfig {
+        owner: opts.owner_id,
+        db_path: opts.db_path.clone(),
+        data_dir: opts.data_dir.clone(),
+        chat_model: opts.chat_model.clone(),
+        audio_model: opts.audio_model.clone(),
         started_at,
-    )
+    })
     let scheduler = gymclaw.runtime.scheduler.Scheduler.new(
         opts.db_path,
         opts.data_dir,
@@ -115,6 +115,12 @@ pub fn run_until_stopped(
     }
 }
 
+@derive(std.Json)
+priv struct CurateUserMessage {
+    pub role: str
+    pub content: str
+}
+
 /// Adapter layer wiring `gymclaw.runtime.bot.TurnRunner` to `gymclaw.agent.Agent`.
 pub layer AgentTurnRunner(
     move agent: gymclaw.agent.Agent,
@@ -166,6 +172,7 @@ pub layer AgentTurnRunner(
             failed: out.failed,
             actions: out.actions,
             settles: out.settles,
+            coach_views: out.coach_views,
         }
     }
 
@@ -182,10 +189,10 @@ pub layer AgentTurnRunner(
         if gymclaw.agent.should_curate(owner_texts, actions, curate_hint) {
             let msgs: Vec<std.json.Value> = []
             for t in owner_texts {
-                msgs.push(gymclaw.json_util.obj_val([
-                    ("role", gymclaw.json_util.str_val("user")),
-                    ("content", gymclaw.json_util.str_val(t)),
-                ]))
+                msgs.push(gymclaw.json_util.to_value(CurateUserMessage {
+                    role: "user",
+                    content: t.clone(),
+                }))
             }
             try {
                 let _ = agent.curate_memory(key, msgs.view_of())?
@@ -338,7 +345,7 @@ test "open and run_until_stopped exits cleanly when stop flag is set" {
             chat_model: "test-chat",
             audio_model: "test-audio",
         }
-        let rt = open(opts.clone(), now)
+        let rt = open(opts, now)
         assert rt.bot.owner == 42
         assert rt.scheduler.recipient == "42"
         assert uptime(300) == "5m"

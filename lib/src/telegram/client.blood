@@ -24,13 +24,13 @@ priv struct EditReplyMarkupPayload {
     pub reply_markup: std.json.Value
 }
 
-@derive(std.Json)
+@derive(Copy, std.Json)
 priv struct DeleteMessagePayload {
     pub chat_id: i64
     pub message_id: i64
 }
 
-@derive(std.Json)
+@derive(Copy, std.Json)
 priv struct PinMessagePayload {
     pub chat_id: i64
     pub message_id: i64
@@ -73,6 +73,124 @@ priv struct GetUpdatesPayload {
 @derive(std.Json)
 priv struct GetFilePayload {
     pub file_id: str
+}
+
+@derive(Copy, std.Json)
+priv struct TelegramErrParams {
+    pub retry_after: Option<i64> = .None
+}
+
+@derive(std.Json)
+priv struct TelegramEnvelope {
+    pub ok: bool = false
+    pub result: Option<std.json.Value> = .None
+    pub error_code: Option<i64> = .None
+    pub description: Option<str> = .None
+    pub parameters: Option<TelegramErrParams> = .None
+}
+
+@derive(std.Json)
+priv struct WebAppInfo {
+    pub url: str
+}
+
+@derive(std.Json)
+priv struct InlineKeyboardButton {
+    pub text: str
+    @std.Json(omit_empty)
+    pub web_app: Option<WebAppInfo> = .None
+    @std.Json(omit_empty)
+    pub callback_data: Option<str> = .None
+}
+
+@derive(std.Json)
+priv struct InlineKeyboardMarkup {
+    pub inline_keyboard: Vec<Vec<InlineKeyboardButton>>
+}
+
+@derive(Copy, std.Json)
+priv struct LinkPreviewOptions {
+    pub is_disabled: bool
+}
+
+@derive(std.Json)
+priv struct SendMessagePayload {
+    pub chat_id: i64
+    pub link_preview_options: LinkPreviewOptions
+    @std.Json(omit_empty)
+    pub message_effect_id: Option<str> = .None
+    @std.Json(omit_empty)
+    pub reply_markup: Option<std.json.Value> = .None
+    pub text: str
+    @std.Json(omit_empty)
+    pub parse_mode: Option<str> = .None
+}
+
+@derive(std.Json)
+priv struct EditTextPayload {
+    pub chat_id: i64
+    pub message_id: i64
+    pub reply_markup: std.json.Value
+    pub text: str
+    @std.Json(omit_empty)
+    pub parse_mode: Option<str> = .None
+}
+
+@derive(std.Json)
+priv struct EditCaptionPayload {
+    pub chat_id: i64
+    pub message_id: i64
+    pub reply_markup: std.json.Value
+    pub caption: str
+    @std.Json(omit_empty)
+    pub parse_mode: Option<str> = .None
+}
+
+@derive(std.Json)
+priv struct BotCommand {
+    pub command: str
+    pub description: str
+}
+
+@derive(std.Json)
+priv struct SetMyCommandsPayload {
+    pub commands: Vec<BotCommand>
+}
+
+@derive(std.Json)
+priv struct BotCommandScope {
+    @std.Json(rename: "type")
+    pub kind: str
+}
+
+@derive(std.Json)
+priv struct DeleteMyCommandsPayload {
+    pub scope: BotCommandScope
+}
+
+@derive(std.Json)
+priv struct MenuButton {
+    @std.Json(rename: "type")
+    pub kind: str
+    @std.Json(omit_empty)
+    pub text: Option<str> = .None
+    @std.Json(omit_empty)
+    pub web_app: Option<WebAppInfo> = .None
+}
+
+@derive(std.Json)
+priv struct SetChatMenuButtonPayload {
+    pub menu_button: MenuButton
+}
+
+@derive(Copy, std.Json)
+priv struct SentMessageResp {
+    pub message_id: i64
+}
+
+@derive(std.Json)
+priv struct TelegramFileResp {
+    pub file_path: Option<str> = .None
 }
 
 @derive(Eq)
@@ -134,23 +252,29 @@ priv fn scrub_http_error(bot: Bot, err: http.ClientError) -> gymclaw.error.Error
 /// Parse a Telegram Bot API JSON envelope: returns `result` on `ok == true`, or a `Telegram`
 /// error carrying `status`, `description`, and optional `parameters.retry_after` (e.g. HTTP 429).
 pub fn parse_body(method: str, http_status: u16, body: std.json.Value) -> std.json.Value fails { gymclaw.error.Error } {
-    if gymclaw.json_util.get_bool(body, "ok") == .Some(true) {
-        match body.get_view("result") {
-            .Some(res) => return res.to_owned()
-            .None => return gymclaw.json_util.null_val()
+    let env = try {
+        std.json.decode<TelegramEnvelope>(body.encode())?
+    } catch {
+        _ => TelegramEnvelope {
+            ok: false,
+            result: .None,
+            error_code: .None,
+            description: .None,
+            parameters: .None,
         }
     }
-    let status = match gymclaw.json_util.get_i64(body, "error_code") {
+    if env.ok {
+        return env.result ?? std.json.Value.Null
+    }
+    let status = match env.error_code {
         .Some(c) if c >= 0 && c <= 65535 => c.to_u16()
         _ => http_status
     }
-    let description = gymclaw.json_util.get_str(body, "description") ?? "unknown error"
-    let retry_after: Option<u64> = match body.get_view("parameters") {
-        .Some(params) => {
-            match gymclaw.json_util.get_i64(params.to_owned(), "retry_after") {
-                .Some(secs) if secs >= 0 => .Some(secs.to_u64())
-                _ => .None
-            }
+    let description = env.description ?? "unknown error"
+    let retry_after: Option<u64> = match env.parameters {
+        .Some(params) => match params.retry_after {
+            .Some(secs) if secs >= 0 => .Some(secs.to_u64())
+            _ => .None
         }
         .None => .None
     }
@@ -159,9 +283,9 @@ pub fn parse_body(method: str, http_status: u16, body: std.json.Value) -> std.js
 
 /// Build the Telegram `reply_markup` object for an inline keyboard.
 pub fn markup(buttons: Vec<Vec<gymclaw.domain.view.Button>>, dashboard_url: Option<str>) -> std.json.Value {
-    let rows: Vec<std.json.Value> = []
+    let rows: Vec<Vec<InlineKeyboardButton>> = []
     for i in 0..buttons.len() {
-        let row_vals: Vec<std.json.Value> = []
+        let row_vals: Vec<InlineKeyboardButton> = []
         for j in 0..buttons[i].len() {
             let b = buttons[i][j].clone()
             let swap_ref = try {
@@ -169,31 +293,26 @@ pub fn markup(buttons: Vec<Vec<gymclaw.domain.view.Button>>, dashboard_url: Opti
             } catch {
                 _ => Option<str>.None
             }
-            let btn_val = match (dashboard_url, swap_ref) {
+            let btn = match (dashboard_url, swap_ref) {
                 (.Some(base), .Some(r)) => {
                     let sep = if base.contains("?") { "&" } else { "?" }
-                    let web_app = gymclaw.json_util.obj_val([
-                        ("url", gymclaw.json_util.str_val("$base${sep}swap=$r")),
-                    ])
-                    gymclaw.json_util.obj_val([
-                        ("text", gymclaw.json_util.str_val(b.text)),
-                        ("web_app", move web_app),
-                    ])
+                    InlineKeyboardButton {
+                        text: b.text,
+                        web_app: .Some(WebAppInfo { url: "$base${sep}swap=$r" }),
+                        callback_data: .None,
+                    }
                 }
-                _ => {
-                    gymclaw.json_util.obj_val([
-                        ("text", gymclaw.json_util.str_val(b.text)),
-                        ("callback_data", gymclaw.json_util.str_val(b.data)),
-                    ])
+                _ => InlineKeyboardButton {
+                    text: b.text,
+                    web_app: .None,
+                    callback_data: .Some(b.data),
                 }
             }
-            row_vals.push(move btn_val)
+            row_vals.push(move btn)
         }
-        rows.push(gymclaw.json_util.list_val(move row_vals))
+        rows.push(move row_vals)
     }
-    gymclaw.json_util.obj_val([
-        ("inline_keyboard", gymclaw.json_util.list_val(move rows)),
-    ])
+    gymclaw.json_util.to_value(InlineKeyboardMarkup { inline_keyboard: move rows })
 }
 
 priv fn sanitize_filename(name: str) -> str {
@@ -244,10 +363,10 @@ priv fn parse_response(bot: Bot, method: str, resp: http.ClientResponse) -> std.
     parse_body(method, status, body)?
 }
 
-priv fn Bot.call_json(bot: Bot, method: str, body: std.json.Value) -> std.json.Value needs { http.Client } fails { gymclaw.error.Error } {
+priv fn Bot.call_encoded(bot: Bot, method: str, json_body: str) -> std.json.Value needs { http.Client } fails { gymclaw.error.Error } {
     let url = "${bot.base}/$method"
     let req = http.ClientRequest.post(url)
-        .with_json_body(body.encode())
+        .with_json_body(json_body)
         .with_timeout(bot_timeout())
     let resp = try {
         http.Client.execute(req)?
@@ -257,53 +376,101 @@ priv fn Bot.call_json(bot: Bot, method: str, body: std.json.Value) -> std.json.V
     parse_response(bot, method, resp)?
 }
 
-priv fn without_key(obj: std.json.Value, drop_key: str) -> std.json.Value {
-    let keys: Vec<str> = []
-    let values: Vec<std.json.Value> = []
-    match obj {
-        .Object { keys: ok, values: ov } => {
-            for i in 0..ok.len() {
-                if ok[i] != drop_key {
-                    keys.push(ok[i].clone())
-                    values.push(ov[i].clone())
-                }
-            }
-        }
-        _ => {}
-    }
-    std.json.Value.Object { keys: keys.items, values: values.items }
+priv fn Bot.call_payload<T: std.Json>(bot: Bot, method: str, payload: T) -> std.json.Value needs { http.Client } fails { gymclaw.error.Error } {
+    bot.call_encoded(method, std.json.encode(payload))?
 }
 
 /// HTML first; if Telegram can't parse the entities, resend the same text without formatting.
-priv fn Bot.call_text(
+priv fn Bot.send_text_message(
     bot: Bot,
-    method: str,
-    base_body: std.json.Value,
-    text_key: str,
+    chat: i64,
     text: str,
+    reply_markup: Option<std.json.Value>,
+    effect: Option<str>,
 ) -> std.json.Value needs { http.Client } fails { gymclaw.error.Error } {
-    let html_body = gymclaw.json_util.merge_objects(
-        base_body.clone(),
-        gymclaw.json_util.obj_val([
-            (text_key.clone(), gymclaw.json_util.str_val(gymclaw.telegram.markdown.to_html(text))),
-            ("parse_mode", gymclaw.json_util.str_val("HTML")),
-        ]),
-    )
+    let html_payload = SendMessagePayload {
+        chat_id: chat,
+        link_preview_options: LinkPreviewOptions { is_disabled: true },
+        message_effect_id: effect.clone(),
+        reply_markup: reply_markup.clone(),
+        text: gymclaw.telegram.markdown.to_html(text),
+        parse_mode: .Some("HTML"),
+    }
     try {
-        bot.call_json(method, html_body)?
+        bot.call_payload("sendMessage", html_payload)?
     } catch {
         e => {
             if e.message().contains("can't parse entities") {
-                let plain_base = without_key(base_body, "parse_mode")
-                let plain_body = gymclaw.json_util.merge_objects(
-                    plain_base,
-                    gymclaw.json_util.obj_val([
-                        (text_key.clone(), gymclaw.json_util.str_val(gymclaw.telegram.markdown.plain(text))),
-                    ]),
-                )
-                bot.call_json(method, plain_body)?
+                let plain_payload = SendMessagePayload {
+                    chat_id: chat,
+                    link_preview_options: LinkPreviewOptions { is_disabled: true },
+                    message_effect_id: effect.clone(),
+                    reply_markup: reply_markup.clone(),
+                    text: gymclaw.telegram.markdown.plain(text),
+                    parse_mode: .None,
+                }
+                bot.call_payload("sendMessage", plain_payload)?
             } else {
                 fail e
+            }
+        }
+    }
+}
+
+priv fn Bot.edit_text_with_fallback(
+    bot: Bot,
+    chat: i64,
+    message: i64,
+    reply_markup: std.json.Value,
+    text: str,
+    caption: bool,
+) -> std.json.Value needs { http.Client } fails { gymclaw.error.Error } {
+    if caption {
+        try {
+            bot.call_payload("editMessageCaption", EditCaptionPayload {
+                chat_id: chat,
+                message_id: message,
+                reply_markup: reply_markup.clone(),
+                caption: gymclaw.telegram.markdown.to_html(text),
+                parse_mode: .Some("HTML"),
+            })?
+        } catch {
+            e => {
+                if e.message().contains("can't parse entities") {
+                    bot.call_payload("editMessageCaption", EditCaptionPayload {
+                        chat_id: chat,
+                        message_id: message,
+                        reply_markup: reply_markup.clone(),
+                        caption: gymclaw.telegram.markdown.plain(text),
+                        parse_mode: .None,
+                    })?
+                } else {
+                    fail e
+                }
+            }
+        }
+    } else {
+        try {
+            bot.call_payload("editMessageText", EditTextPayload {
+                chat_id: chat,
+                message_id: message,
+                reply_markup: reply_markup.clone(),
+                text: gymclaw.telegram.markdown.to_html(text),
+                parse_mode: .Some("HTML"),
+            })?
+        } catch {
+            e => {
+                if e.message().contains("can't parse entities") {
+                    bot.call_payload("editMessageText", EditTextPayload {
+                        chat_id: chat,
+                        message_id: message,
+                        reply_markup: reply_markup.clone(),
+                        text: gymclaw.telegram.markdown.plain(text),
+                        parse_mode: .None,
+                    })?
+                } else {
+                    fail e
+                }
             }
         }
     }
@@ -362,23 +529,10 @@ priv fn Bot.send_once(
     let reply_markup: Option<std.json.Value> = if buttons.is_empty() {
         .None
     } else {
-        .Some(markup(buttons, bot.dashboard_url.clone()))
+        .Some(markup(buttons, bot.dashboard_url))
     }
     let res = match photo {
-        .None => {
-            let pairs: Vec<(str, std.json.Value)> = [
-                ("chat_id", gymclaw.json_util.i64_val(chat)),
-                ("link_preview_options", gymclaw.json_util.obj_val([("is_disabled", gymclaw.json_util.bool_val(true))])),
-            ]
-            if effect is .Some(eff) {
-                pairs.push(("message_effect_id", gymclaw.json_util.str_val(eff)))
-            }
-            if reply_markup is .Some(m) {
-                pairs.push(("reply_markup", m))
-            }
-            let body = gymclaw.json_util.obj_val(move pairs)
-            bot.call_text("sendMessage", body, "text", text)?
-        }
+        .None => bot.send_text_message(chat, text, reply_markup, effect)?
         .Some(path) => {
             let bytes = try {
                 std.sys.Fs.read(path)?
@@ -391,11 +545,11 @@ priv fn Bot.send_once(
                 _ => "photo.png"
             }
             try {
-                bot.post_photo(chat, text, name, bytes.view_of(), reply_markup.clone(), effect.clone(), true)?
+                bot.post_photo(chat, text, name, bytes.view_of(), reply_markup, effect, true)?
             } catch {
                 e => {
                     if e.message().contains("can't parse entities") {
-                        bot.post_photo(chat, text, name, bytes.view_of(), reply_markup.clone(), effect.clone(), false)?
+                        bot.post_photo(chat, text, name, bytes.view_of(), reply_markup, effect, false)?
                     } else {
                         fail e
                     }
@@ -403,51 +557,45 @@ priv fn Bot.send_once(
             }
         }
     }
-    let Some(msg_id) = gymclaw.json_util.get_i64(res, "message_id") else {
-        fail gymclaw.error.json("telegram send response missing message_id")
+    let sent = try {
+        std.json.decode<SentMessageResp>(res.encode())?
+    } catch {
+        _ => fail gymclaw.error.json("telegram send response missing message_id")
     }
-    msg_id
+    sent.message_id
 }
 
 /// Fetch bot identity (`getMe`).
 pub fn Bot.get_me(bot: Bot) -> BotInfo needs { http.Client } fails { gymclaw.error.Error } {
-    let res = bot.call_json("getMe", gymclaw.json_util.empty_obj())?
+    let res = bot.call_encoded("getMe", "{}")?
     BotInfo.from_json(res)?
 }
 
 /// Make the "/" menu exactly `commands` (command, description) in the default scope, and clear
 /// the group scope: the bot is DM only.
 pub fn Bot.set_commands(bot: Bot, commands: Vec<(str, str)>) needs { http.Client } fails { gymclaw.error.Error } {
-    let items: Vec<std.json.Value> = []
-    for (cmd, desc) in commands {
-        items.push(gymclaw.json_util.obj_val([
-            ("command", gymclaw.json_util.str_val(cmd)),
-            ("description", gymclaw.json_util.str_val(desc)),
-        ]))
-    }
-    let _ = bot.call_json("setMyCommands", gymclaw.json_util.obj_val([
-        ("commands", gymclaw.json_util.list_val(move items)),
-    ]))?
-    let _ = bot.call_json("deleteMyCommands", gymclaw.json_util.obj_val([
-        ("scope", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("all_group_chats"))])),
-    ]))?
+    let items: Vec<BotCommand> = [BotCommand { command: cmd.clone(), description: desc.clone() } for (cmd, desc) in commands]
+    let _ = bot.call_payload("setMyCommands", SetMyCommandsPayload { commands: move items })?
+    let _ = bot.call_payload("deleteMyCommands", DeleteMyCommandsPayload {
+        scope: BotCommandScope { kind: "all_group_chats" },
+    })?
 }
 
 /// Point the chat menu button at the dashboard as a Mini App, or back to the "/" menu without one.
 pub fn Bot.set_menu_button(bot: Bot, dashboard_url: Option<str>) needs { http.Client } fails { gymclaw.error.Error } {
     let button = match dashboard_url {
-        .Some(url) => gymclaw.json_util.obj_val([
-            ("type", gymclaw.json_util.str_val("web_app")),
-            ("text", gymclaw.json_util.str_val("Gym")),
-            ("web_app", gymclaw.json_util.obj_val([("url", gymclaw.json_util.str_val(url))])),
-        ])
-        .None => gymclaw.json_util.obj_val([
-            ("type", gymclaw.json_util.str_val("commands")),
-        ])
+        .Some(url) => MenuButton {
+            kind: "web_app",
+            text: .Some("Gym"),
+            web_app: .Some(WebAppInfo { url: url.clone() }),
+        }
+        .None => MenuButton {
+            kind: "commands",
+            text: .None,
+            web_app: .None,
+        }
     }
-    let _ = bot.call_json("setChatMenuButton", gymclaw.json_util.obj_val([
-        ("menu_button", move button),
-    ]))?
+    let _ = bot.call_payload("setChatMenuButton", SetChatMenuButtonPayload { menu_button: move button })?
 }
 
 pub fn Bot.send(
@@ -459,7 +607,7 @@ pub fn Bot.send(
     effect: Option<str>,
 ) -> i64 needs { http.Client, std.sys.Fs } fails { gymclaw.error.Error } {
     try {
-        bot.send_once(chat, text, photo.clone(), buttons.clone(), effect.clone())?
+        bot.send_once(chat, text, photo, buttons, effect)?
     } catch {
         e => {
             // An effect is decoration: never lose the message over one Telegram doesn't know.
@@ -484,20 +632,14 @@ pub fn Bot.edit(
     buttons: Vec<Vec<gymclaw.domain.view.Button>>,
     caption: bool,
 ) needs { http.Client } fails { gymclaw.error.Error } {
-    let body = gymclaw.json_util.obj_val([
-        ("chat_id", gymclaw.json_util.i64_val(chat)),
-        ("message_id", gymclaw.json_util.i64_val(message)),
-        ("reply_markup", markup(buttons, bot.dashboard_url.clone())),
-    ])
-    let method = if caption { "editMessageCaption" } else { "editMessageText" }
-    let key = if caption { "caption" } else { "text" }
+    let reply_markup = markup(buttons, bot.dashboard_url)
     try {
-        let _ = bot.call_text(method, body.clone(), key, text)?
+        let _ = bot.edit_text_with_fallback(chat, message, reply_markup, text, caption)?
     } catch {
         e => {
             // Unknown message kind (from before a restart): a photo needs a caption edit.
             if !caption && e.message().contains("no text in the message") {
-                let _ = bot.call_text("editMessageCaption", body, "caption", text)?
+                let _ = bot.edit_text_with_fallback(chat, message, reply_markup, text, true)?
             } else {
                 fail e
             }
@@ -511,27 +653,27 @@ pub fn Bot.edit_buttons(
     message: i64,
     buttons: Vec<Vec<gymclaw.domain.view.Button>>,
 ) needs { http.Client } fails { gymclaw.error.Error } {
-    let _ = bot.call_json("editMessageReplyMarkup", gymclaw.json_util.to_value(EditReplyMarkupPayload {
+    let _ = bot.call_payload("editMessageReplyMarkup", EditReplyMarkupPayload {
         chat_id: chat,
         message_id: message,
-        reply_markup: markup(buttons, bot.dashboard_url.clone()),
-    }))?
+        reply_markup: markup(buttons, bot.dashboard_url),
+    })?
 }
 
 pub fn Bot.remove(bot: Bot, chat: i64, message: i64) needs { http.Client } fails { gymclaw.error.Error } {
-    let _ = bot.call_json("deleteMessage", gymclaw.json_util.to_value(DeleteMessagePayload {
+    let _ = bot.call_payload("deleteMessage", DeleteMessagePayload {
         chat_id: chat,
         message_id: message,
-    }))?
+    })?
 }
 
 pub fn Bot.pin(bot: Bot, chat: i64, message: i64, pinned: bool) needs { http.Client } fails { gymclaw.error.Error } {
     let method = if pinned { "pinChatMessage" } else { "unpinChatMessage" }
-    let _ = bot.call_json(method, gymclaw.json_util.to_value(PinMessagePayload {
+    let _ = bot.call_payload(method, PinMessagePayload {
         chat_id: chat,
         message_id: message,
         disable_notification: true,
-    }))?
+    })?
 }
 
 pub fn Bot.react(bot: Bot, chat: i64, message: i64, emoji: Option<str>) needs { http.Client } fails { gymclaw.error.Error } {
@@ -539,41 +681,46 @@ pub fn Bot.react(bot: Bot, chat: i64, message: i64, emoji: Option<str>) needs { 
         .Some(e) => [ReactionEmoji { r#type: "emoji", emoji: e.clone() }]
         .None => []
     }
-    let _ = bot.call_json("setMessageReaction", gymclaw.json_util.to_value(SetReactionPayload {
+    let _ = bot.call_payload("setMessageReaction", SetReactionPayload {
         chat_id: chat,
         message_id: message,
         reaction,
-    }))?
+    })?
 }
 
 pub fn Bot.typing(bot: Bot, chat: i64) needs { http.Client } fails { gymclaw.error.Error } {
-    let _ = bot.call_json("sendChatAction", gymclaw.json_util.to_value(ChatActionPayload {
+    let _ = bot.call_payload("sendChatAction", ChatActionPayload {
         chat_id: chat,
         action: "typing",
-    }))?
+    })?
 }
 
 pub fn Bot.answer_callback(bot: Bot, callback_id: str, text: Option<str>) needs { http.Client } fails { gymclaw.error.Error } {
-    let _ = bot.call_json("answerCallbackQuery", gymclaw.json_util.to_value(AnswerCallbackPayload {
+    let _ = bot.call_payload("answerCallbackQuery", AnswerCallbackPayload {
         callback_query_id: callback_id.clone(),
         text: text.clone(),
-    }))?
+    })?
 }
 
 pub fn Bot.updates(bot: Bot, offset: i64, timeout_secs: u64) -> Vec<gymclaw.telegram.Update> needs { http.Client } fails { gymclaw.error.Error } {
-    let res = bot.call_json("getUpdates", gymclaw.json_util.to_value(GetUpdatesPayload {
+    let res = bot.call_payload("getUpdates", GetUpdatesPayload {
         offset,
         timeout: timeout_secs.to_i64(),
         allowed_updates: ["message", "callback_query", "message_reaction"],
-    }))?
+    })?
     gymclaw.telegram.parse_updates_json(res)?
 }
 
 pub fn Bot.download(bot: Bot, file_id: str) -> Vec<u8> needs { http.Client } fails { gymclaw.error.Error } {
-    let file_res = bot.call_json("getFile", gymclaw.json_util.to_value(GetFilePayload {
+    let file_res = bot.call_payload("getFile", GetFilePayload {
         file_id: file_id.clone(),
-    }))?
-    let Some(path) = gymclaw.json_util.get_str(file_res, "file_path") else {
+    })?
+    let parsed = try {
+        std.json.decode<TelegramFileResp>(file_res.encode())?
+    } catch {
+        _ => TelegramFileResp { file_path: .None }
+    }
+    let Some(path) = parsed.file_path else {
         fail gymclaw.error.domain("TELEGRAM_ERROR", "getFile: no file path (file too big?)")
     }
     let url = "${bot.files}/$path"
@@ -687,12 +834,12 @@ test "markup turns swap into web_app when dashboard_url is set" {
         gymclaw.domain.view.Button { text: "🔄 Swap", data: "gc:swap:abc12345" },
         gymclaw.domain.view.Button { text: "↪ Later", data: "gc:later:abc12345" },
     ]]
-    let with_app = markup(buttons.clone(), .Some("https://gym.example.com"))
+    let with_app = markup(buttons, .Some("https://gym.example.com"))
     let enc = with_app.encode()
     assert enc.contains("\"url\":\"https://gym.example.com?swap=abc12345\"")
     assert enc.contains("\"callback_data\":\"gc:later:abc12345\"")
 
-    let with_query = markup(buttons.clone(), .Some("https://gym.example.com?v=1"))
+    let with_query = markup(buttons, .Some("https://gym.example.com?v=1"))
     assert with_query.encode().contains("\"url\":\"https://gym.example.com?v=1&swap=abc12345\"")
 
     let without_app = markup(buttons, .None)
@@ -838,8 +985,8 @@ test "bot api methods and BotTelegram layer over http.Client.Stub" {
             let buttons: Vec<Vec<gymclaw.domain.view.Button>> = [[
                 gymclaw.domain.view.Button { text: "Swap", data: "gc:swap:ex1" },
             ]]
-            gymclaw.telegram.Telegram.edit(42, 10, "**Updated**", buttons.clone(), false)?
-            gymclaw.telegram.Telegram.edit(42, 11, "**Caption**", buttons.clone(), true)?
+            gymclaw.telegram.Telegram.edit(42, 10, "**Updated**", buttons, false)?
+            gymclaw.telegram.Telegram.edit(42, 11, "**Caption**", buttons, true)?
             gymclaw.telegram.Telegram.edit_buttons(42, 10, buttons)?
             gymclaw.telegram.Telegram.remove(42, 10)?
             gymclaw.telegram.Telegram.pin(42, 10, true)?

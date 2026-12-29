@@ -1023,53 +1023,56 @@ priv fn expand(
 // Tests
 // ============================================================================
 
+@derive(std.Json)
+priv struct IcsTestCase {
+    pub feed: str
+    pub start: str
+    pub end: str
+    pub zone: str
+    pub expected: std.json.Value
+}
+
+@derive(std.Json)
+priv struct IcsTestError {
+    pub error: str
+}
+
 test "feeds expand to expected busy times" {
     provide { std.sys.Host } {
         let raw = std.sys.Fs.read_text("lib/src/providers/testdata/ics/expected.json")?
-        let root = std.json.Value.parse(raw)?
-        match root {
-            .List { items } => {
-                assert items.len() > 0
-                let failures: Vec<str> = []
-                for idx in 0..items.len() {
-                    let case = items[idx]
-                    let feed_name = gymclaw.json_util.get_str(case, "feed") ?? ""
-                    let start_s = gymclaw.json_util.get_str(case, "start") ?? ""
-                    let end_s = gymclaw.json_util.get_str(case, "end") ?? ""
-                    let zone_s = gymclaw.json_util.get_str(case, "zone") ?? ""
-                    let feed_bytes = std.sys.Fs.read("lib/src/providers/testdata/ics/$feed_name")?
-                    let start = gymclaw.time.Ts.parse(start_s, .None)?
-                    let end = gymclaw.time.Ts.parse(end_s, .None)?
-                    let tz = gymclaw.time.zone(zone_s)?
-                    let actual: std.json.Value = try {
-                        let busy = busy_intervals(feed_bytes.view_of(), start, end, tz)?
-                        let pairs: Vec<std.json.Value> = []
-                        for iv in busy {
-                            pairs.push(gymclaw.json_util.list_val([
-                                gymclaw.json_util.str_val(iv.start.iso()),
-                                gymclaw.json_util.str_val(iv.end.iso()),
-                            ]))
-                        }
-                        gymclaw.json_util.list_val(move pairs)
-                    } catch {
-                        e => gymclaw.json_util.obj_val([("error", gymclaw.json_util.str_val(e.code()))])
-                    }
-                    let Some(expected) = case.get_view("expected") else {
-                        assert false
-                        return
-                    }
-                    if actual.encode() != expected.encode() {
-                        failures.push(
-                            "$feed_name $zone_s $start_s..$end_s\n  expected: ${expected.encode()}\n  actual:   ${actual.encode()}",
-                        )
-                    }
+        let cases = std.json.decode<Vec<IcsTestCase>>(raw)?
+        assert cases.len() > 0
+        let failures: Vec<str> = []
+        for idx in 0..cases.len() {
+            let case = cases[idx]
+            let feed_name = case.feed
+            let start_s = case.start
+            let end_s = case.end
+            let zone_s = case.zone
+            let feed_bytes = std.sys.Fs.read("lib/src/providers/testdata/ics/$feed_name")?
+            let start = gymclaw.time.Ts.parse(start_s, .None)?
+            let end = gymclaw.time.Ts.parse(end_s, .None)?
+            let tz = gymclaw.time.zone(zone_s)?
+            let actual_encoded: str = try {
+                let busy = busy_intervals(feed_bytes.view_of(), start, end, tz)?
+                let pairs: Vec<Vec<str>> = []
+                for iv in busy {
+                    pairs.push([iv.start.iso(), iv.end.iso()])
                 }
-                if !failures.is_empty() {
-                    dbg(std.text.join(failures, "\n"))
-                    assert false
-                }
+                std.json.encode(pairs)
+            } catch {
+                e => std.json.encode(IcsTestError { error: e.code() })
             }
-            _ => assert false
+            let expected_encoded = case.expected.encode()
+            if actual_encoded != expected_encoded {
+                failures.push(
+                    "$feed_name $zone_s $start_s..$end_s\n  expected: $expected_encoded\n  actual:   $actual_encoded",
+                )
+            }
+        }
+        if !failures.is_empty() {
+            dbg(std.text.join(failures, "\n"))
+            assert false
         }
     }
 }

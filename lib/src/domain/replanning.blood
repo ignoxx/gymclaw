@@ -152,6 +152,43 @@ priv fn known_warnings(
     out
 }
 
+@derive(std.Json)
+priv struct PlanningWarningsPayloadDto {
+    pub week: str
+    pub active: Vec<str>
+}
+
+@derive(std.Json)
+priv struct PlanningAttentionPayloadDto {
+    pub warnings: Vec<str>
+}
+
+@derive(std.Json)
+priv struct SessionPatchDto {
+    pub start: Option<str>
+    pub end: Option<str>
+    pub template_id: Option<str>
+    pub status: Option<str>
+}
+
+@derive(Copy, std.Json)
+priv struct DeletedByUserDto {
+    pub deleted_by_user: bool
+}
+
+@derive(std.Json)
+priv struct EditSessionIntentDto {
+    pub session_id: Option<str>
+    pub patch: SessionPatchDto
+}
+
+@derive(std.Json)
+priv struct EditSessionDataDto {
+    pub session: std.json.Value
+    pub from: Option<str>
+    pub warnings: Vec<str>
+}
+
 priv fn new_warnings(
     db: gymclaw.db.sqlite.Connection,
     week: std.time.Date,
@@ -175,18 +212,18 @@ priv fn new_warnings(
         .None => []
     }
     if !str_lists_equal(before.view_of(), current) {
-        let items: Vec<std.json.Value> = []
+        let items: Vec<str> = []
         for i in 0..current.len() {
-            items.push(gymclaw.json_util.str_val(current[i]))
+            items.push(current[i].clone())
         }
         let ev = gymclaw.domain.events.emit(
             db,
             "planning.warnings",
             now,
-            gymclaw.json_util.obj_val([
-                ("week", gymclaw.json_util.str_val(wk)),
-                ("active", gymclaw.json_util.list_val(move items)),
-            ]),
+            gymclaw.json_util.to_value(PlanningWarningsPayloadDto {
+                week: wk,
+                active: move items,
+            }),
         )?
         let _ = db.execute(
             "UPDATE agent_event SET handled_at = ?1 WHERE id = ?2",
@@ -248,24 +285,24 @@ priv fn rule_breaks(
     }
     let day = midnight_ts(start.date, tz)?
     let busy = gymclaw.domain.calendar_busy.busy_intervals(db, day.hours(-24), day.hours(48))?
-    let overlaps_busy = false
-    for i in 0..busy.len() {
+    let overlaps_busy = for i in 0..busy.len() {
         let b = gymclaw.domain.planning.Interval { start: busy[i].start, end: busy[i].end }
         if gymclaw.domain.planning.overlaps(slot.prep_start, slot.home_at, b) {
-            overlaps_busy = true
-            break
+            break true
         }
+    } else {
+        false
     }
     if overlaps_busy {
         reasons.push("overlaps a calendar event")
     }
     let others = active_sessions(db, .Some(session_id.clone()))?
-    let skips_rest = false
-    for i in 0..others.len() {
+    let skips_rest = for i in 0..others.len() {
         if !gymclaw.domain.planning.recovery_ok(slot.start, slot.end, gymclaw.domain.scheduling.interval(others[i]), profile) {
-            skips_rest = true
-            break
+            break true
         }
+    } else {
+        false
     }
     if skips_rest {
         reasons.push("skips a rest day")
@@ -367,15 +404,11 @@ priv fn inspect_inner(
     }
 
     if wake && !fresh.is_empty() {
-        let items: Vec<std.json.Value> = []
-        for i in 0..fresh.len() {
-            items.push(gymclaw.json_util.str_val(fresh[i]))
-        }
         let _ = gymclaw.domain.events.emit(
             db,
             "planning.attention",
             now,
-            gymclaw.json_util.obj_val([("warnings", gymclaw.json_util.list_val(move items))]),
+            gymclaw.json_util.to_value(PlanningAttentionPayloadDto { warnings: fresh }),
         )?
     }
     warnings
@@ -394,16 +427,20 @@ pub fn SessionPatch.default() -> SessionPatch {
     SessionPatch { start: .None, end: .None, template_id: .None, status: .None }
 }
 
-pub fn SessionPatch.to_json(p: SessionPatch) -> std.json.Value {
+priv fn session_patch_to_dto(p: SessionPatch) -> SessionPatchDto {
     let start_s: Option<str> = match p.start { .Some(t) => .Some(t.iso()), .None => .None }
     let end_s: Option<str> = match p.end { .Some(t) => .Some(t.iso()), .None => .None }
     let st_s: Option<str> = match p.status { .Some(s) => .Some(s.as_str()), .None => .None }
-    gymclaw.json_util.obj_val([
-        ("start", gymclaw.json_util.opt_str_val(start_s)),
-        ("end", gymclaw.json_util.opt_str_val(end_s)),
-        ("template_id", gymclaw.json_util.opt_str_val(p.template_id)),
-        ("status", gymclaw.json_util.opt_str_val(st_s)),
-    ])
+    SessionPatchDto {
+        start: start_s,
+        end: end_s,
+        template_id: p.template_id.clone(),
+        status: st_s,
+    }
+}
+
+pub fn SessionPatch.to_json(p: SessionPatch) -> std.json.Value {
+    gymclaw.json_util.to_value(session_patch_to_dto(p))
 }
 
 /// End a session that won't happen: its reminders are dropped. A cancelled session was called off by
@@ -419,7 +456,7 @@ pub fn retire_session(
         session.user_locked = true
         session.workout_plan_json = gymclaw.json_util.merge_objects(
             session.workout_plan_json,
-            gymclaw.json_util.obj_val([("deleted_by_user", gymclaw.json_util.bool_val(true))]),
+            gymclaw.json_util.to_value(DeletedByUserDto { deleted_by_user: true }),
         )
     }
     session.status = status
@@ -437,10 +474,10 @@ pub fn edit_session(
     now: gymclaw.time.Ts,
     request_id: str,
 ) -> std.json.Value needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
-    let intent = gymclaw.json_util.obj_val([
-        ("session_id", gymclaw.json_util.opt_str_val(id)),
-        ("patch", patch.to_json()),
-    ])
+    let intent = gymclaw.json_util.to_value(EditSessionIntentDto {
+        session_id: id.clone(),
+        patch: session_patch_to_dto(patch),
+    })
     if gymclaw.domain.events.check_idempotent(db, "planning.session_edited", request_id, intent)? is .Some(prev) {
         return prev
     }
@@ -601,16 +638,12 @@ pub fn edit_session(
     }
     let _ = inspect_inner(db, edited.view_of(), now, false)?
 
-    let warn_vals: Vec<std.json.Value> = []
-    for i in 0..warnings.len() {
-        warn_vals.push(gymclaw.json_util.str_val(warnings[i]))
-    }
     let from_str: Option<str> = match from_ts { .Some(t) => .Some(t.iso()), .None => .None }
-    let data = gymclaw.json_util.obj_val([
-        ("session", gymclaw.domain.scheduling.session_data(session)),
-        ("from", gymclaw.json_util.opt_str_val(from_str)),
-        ("warnings", gymclaw.json_util.list_val(move warn_vals)),
-    ])
+    let data = gymclaw.json_util.to_value(EditSessionDataDto {
+        session: gymclaw.domain.scheduling.session_data(session),
+        from: from_str,
+        warnings: move warnings,
+    })
     gymclaw.domain.events.record_idempotent(db, "planning.session_edited", request_id, intent, data, now)?
 }
 

@@ -191,6 +191,255 @@ priv fn should_ask_feedback(
     r.get_i64(0)? > 0 || r.get_opt_str(1)?.is_some()
 }
 
+@derive(std.Json)
+priv struct CrowdFeedbackIntent {
+    pub workout_id: str
+    pub rating: str
+}
+
+@derive(std.Json)
+priv struct CrowdFeedbackResult {
+    pub workout_id: str
+    pub rating: str
+    pub score: f64
+}
+
+@derive(std.Json)
+priv struct CoachExConfig {
+    pub working_sets: Option<i64> = .None
+    pub increment: Option<f64> = .None
+    pub role: Option<str> = .None
+    pub rep_min: Option<i64> = .None
+    pub rep_max: Option<i64> = .None
+    pub minutes: Option<f64> = .None
+    pub guide_id: Option<str> = .None
+    pub name: Option<str> = .None
+}
+
+@derive(Copy, std.Json)
+priv struct CoachPerformedSet {
+    pub weight: f64
+    pub reps: i64
+    pub seconds: Option<i64>
+    pub meters: Option<f64>
+}
+
+@derive(std.Json)
+priv struct CoachPerformedEx {
+    pub id: str
+    pub exercise_id: str
+    pub name: str
+    pub status: str
+    pub planned_sets: i64
+    pub completed_sets: i64
+    pub sets: Vec<CoachPerformedSet>
+    pub substituted_from: Option<str>
+    pub reason: Option<str>
+}
+
+@derive(Copy, std.Json)
+priv struct SnapshotExSets {
+    pub working_sets: Option<i64> = .None
+}
+
+@derive(std.Json)
+priv struct SnapshotSummary {
+    pub name: Option<str> = .None
+    pub exercises: Vec<SnapshotExSets> = []
+}
+
+@derive(std.Json)
+priv struct CoachAuditReport {
+    pub workout_id: str
+    pub template_name: str
+    pub planned_sets: i64
+    pub completed_sets: i64
+    pub warmup_sets: i64
+    pub actual_duration_seconds: Option<i64>
+    pub completed_at: Option<str>
+    pub initial_eta: Option<str>
+    pub last_estimated_finish: Option<str>
+    pub initial_eta_error_seconds: Option<f64>
+    pub last_eta_error_seconds: Option<f64>
+    pub substitutions: i64
+    pub skips: i64
+    pub equipment_waits: i64
+    pub crowd_feedback: Option<str>
+    pub progressions: Vec<std.json.Value>
+    pub progression_count: i64
+    pub exercises: Vec<CoachPerformedEx>
+}
+
+@derive(std.Json)
+priv struct WorkoutIdPayload {
+    pub workout_id: str
+}
+
+@derive(std.Json)
+priv struct ReplanRequiredPayload {
+    pub workout_id: str
+    pub reason: str
+}
+
+@derive(std.Json)
+priv struct MachineBusyIntent {
+    pub workout_id: str
+    pub exercise_id: Option<str>
+}
+
+@derive(std.Json)
+priv struct WorkoutExerciseIntent {
+    pub workout_id: str
+    pub exercise_id: str
+}
+
+@derive(std.Json)
+priv struct SubstituteIntent {
+    pub workout_id: str
+    pub exercise_id: str
+    pub substitute_id: str
+}
+
+@derive(std.Json)
+priv struct SkipExerciseIntent {
+    pub workout_id: str
+    pub exercise_id: str
+    pub reason: str
+}
+
+@derive(std.Json)
+priv struct SwitchToIntent {
+    pub workout_id: str
+    pub to: str
+}
+
+@derive(std.Json)
+priv struct RelabelIntent {
+    pub workout_id: str
+    pub to: str
+    pub which: Option<str>
+}
+
+@derive(std.Json)
+priv struct RelabelResult {
+    pub workout_id: str
+    pub exercise_id: str
+    pub from: str
+    pub to: str
+    pub name: str
+    pub unchanged: bool
+}
+
+@derive(Copy, std.Json)
+priv struct ReportSetRead {
+    pub weight: f64 = 0.0
+    pub reps: i64 = 0
+    pub seconds: Option<i64> = .None
+    pub meters: Option<f64> = .None
+}
+
+@derive(std.Json)
+priv struct ReportExRead {
+    pub id: str = ""
+    pub name: str = ""
+    pub status: str = ""
+    pub sets: Vec<ReportSetRead> = []
+}
+
+@derive(Copy, std.Json)
+priv struct ReportProgRead {
+    pub progressed: bool = false
+    pub next_weight: f64 = 0.0
+}
+
+@derive(std.Json)
+priv struct ReportRead {
+    pub workout_id: str = ""
+    pub exercises: Vec<ReportExRead> = []
+    pub progressions: Vec<ReportProgRead> = []
+}
+
+@derive(std.Json)
+priv struct CardMetaRead {
+    pub workout_id: Option<str> = .None
+    pub exercise_id: Option<str> = .None
+    pub card: Option<str> = .None
+}
+
+@derive(std.Json)
+priv struct LogSetDataRead {
+    pub warmup_skipped: bool = false
+    pub logged_set: Option<std.json.Value> = .None
+}
+
+@derive(std.Json)
+priv struct LogTextResult {
+    pub logged: std.json.Value
+    pub warmup_skipped: bool
+}
+
+@derive(std.Json)
+priv struct ReplacementRead {
+    pub replacement_exercise_id: str = ""
+}
+
+@derive(std.Json)
+priv struct DiscardIntent {
+    pub workout_id: Option<str>
+}
+
+@derive(std.Json)
+priv struct DiscardedSessionRef {
+    pub id: str
+    pub status: str
+}
+
+@derive(std.Json)
+priv struct DiscardResult {
+    pub workout_id: str
+    pub name: str
+    pub session: Option<DiscardedSessionRef>
+}
+
+@derive(std.Json)
+priv struct DiscardDataRead {
+    pub workout_id: Option<str> = .None
+    pub name: Option<str> = .None
+}
+
+@derive(std.Json)
+priv struct ActiveExNameRead {
+    pub name: Option<str> = .None
+}
+
+@derive(std.Json)
+priv struct RelabelDataRead {
+    pub name: Option<str> = .None
+    pub active_exercise: Option<ActiveExNameRead> = .None
+    pub unchanged: bool = false
+}
+
+@derive(Copy, std.Json)
+priv struct RestSecondsPatch {
+    pub rest_seconds: i64
+}
+
+priv fn parse_coach_cfg(v: std.json.Value) -> CoachExConfig {
+    try {
+        std.json.decode<CoachExConfig>(v.encode())?
+    } catch {
+        _ => CoachExConfig {}
+    }
+}
+
+priv fn parse_snap_summary(v: std.json.Value) -> SnapshotSummary {
+    try {
+        std.json.decode<SnapshotSummary>(v.encode())?
+    } catch {
+        _ => SnapshotSummary {}
+    }
+}
+
 priv fn record_feedback(
     db: gymclaw.db.sqlite.Connection,
     workout_id: str,
@@ -207,10 +456,10 @@ priv fn record_feedback(
         "busy" => "BUSY"
         _ => "PACKED"
     }
-    let intent = gymclaw.json_util.obj_val([
-        ("workout_id", gymclaw.json_util.str_val(workout_id)),
-        ("rating", gymclaw.json_util.str_val(upper)),
-    ])
+    let intent = gymclaw.json_util.to_value(CrowdFeedbackIntent {
+        workout_id: workout_id.clone(),
+        rating: upper.clone(),
+    })
     gymclaw.domain.core.mutate(db, "crowd.feedback_recorded", request_id, intent, now) {
         let workout = gymclaw.domain.workout.load_workout(db, workout_id, .None)?
         workout.crowd_feedback = .Some(upper.clone())
@@ -227,11 +476,11 @@ priv fn record_feedback(
                 gymclaw.db.sqlite.val_text("{}"),
             ],
         )?
-        gymclaw.json_util.obj_val([
-            ("workout_id", gymclaw.json_util.str_val(workout_id)),
-            ("rating", gymclaw.json_util.str_val(upper)),
-            ("score", gymclaw.json_util.f64_val(score)),
-        ])
+        gymclaw.json_util.to_value(CrowdFeedbackResult {
+            workout_id: workout_id.clone(),
+            rating: upper.clone(),
+            score,
+        })
     }?
 }
 
@@ -284,9 +533,10 @@ priv fn audit_decide(
         prog_sets.push(gymclaw.domain.progression.PerformanceSet { weight: sw, reps: working[i].reps })
         trend_sets.push(gymclaw.domain.trends.PerformanceSet { weight: sw, reps: working[i].reps })
     }
-    let req_i = gymclaw.json_util.get_i64(exercise.config_json, "working_sets") ?? 0
+    let ex_cfg = parse_coach_cfg(exercise.config_json)
+    let req_i = ex_cfg.working_sets ?? 0
     let required: u64 = if req_i > 0 { req_i.to_u64() } else { 0 }
-    let increment = gymclaw.json_util.get_f64(exercise.config_json, "increment") ?? 2.5
+    let increment = ex_cfg.increment ?? 2.5
     let target = set_kind.signed(exercise.target_weight)
     let dec = gymclaw.domain.progression.double_progression(
         exercise.exercise_id,
@@ -351,7 +601,7 @@ priv fn audit_audited(
 ) -> (std.json.Value, Vec<(gymclaw.db.models.WorkoutExercise, gymclaw.domain.progression.ProgressionDecision)>) needs { std.sys.Env, std.sys.Fs, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let workout = gymclaw.domain.workout.load_workout(db, workout_id, .None)?
     let rows = gymclaw.domain.workout.exercises(db, workout_id)?
-    let performance: Vec<std.json.Value> = []
+    let performance: Vec<CoachPerformedEx> = []
     let progressions: Vec<std.json.Value> = []
     let decisions: Vec<(gymclaw.db.models.WorkoutExercise, gymclaw.domain.progression.ProgressionDecision)> = []
     let warmups: i64 = 0
@@ -368,39 +618,33 @@ priv fn audit_audited(
         completed_sets += working.len().to_i64()
         if dec.progressed { progressed += 1 }
         progressions.push(dec.to_json())
-        let sets_json: Vec<std.json.Value> = []
+        let sets_dto: Vec<CoachPerformedSet> = []
         for j in 0..working.len() {
             let s = working[j]
-            sets_json.push(gymclaw.json_util.obj_val([
-                ("weight", gymclaw.json_util.f64_val(s.weight)),
-                ("reps", gymclaw.json_util.i64_val(s.reps)),
-                ("seconds", gymclaw.json_util.opt_i64_val(s.seconds)),
-                ("meters", gymclaw.json_util.opt_f64_val(s.meters)),
-            ]))
+            sets_dto.push(CoachPerformedSet {
+                weight: s.weight,
+                reps: s.reps,
+                seconds: s.seconds,
+                meters: s.meters,
+            })
         }
-        performance.push(gymclaw.json_util.obj_val([
-            ("id", gymclaw.json_util.str_val(ex.id)),
-            ("exercise_id", gymclaw.json_util.str_val(ex.exercise_id)),
-            ("name", gymclaw.json_util.str_val(gymclaw.domain.workout.name(ex))),
-            ("status", gymclaw.json_util.str_val(ex.status.as_str())),
-            ("planned_sets", gymclaw.json_util.i64_val(ex.planned_working_sets)),
-            ("completed_sets", gymclaw.json_util.i64_val(working.len().to_i64())),
-            ("sets", gymclaw.json_util.list_val(move sets_json)),
-            ("substituted_from", gymclaw.json_util.opt_str_val(ex.substituted_from_exercise_id)),
-            ("reason", gymclaw.json_util.opt_str_val(ex.deferred_reason)),
-        ]))
+        performance.push(CoachPerformedEx {
+            id: ex.id.clone(),
+            exercise_id: ex.exercise_id.clone(),
+            name: gymclaw.domain.workout.name(ex),
+            status: ex.status.as_str(),
+            planned_sets: ex.planned_working_sets,
+            completed_sets: working.len().to_i64(),
+            sets: move sets_dto,
+            substituted_from: ex.substituted_from_exercise_id.clone(),
+            reason: ex.deferred_reason.clone(),
+        })
         decisions.push((ex, dec))
     }
+    let snap_sum = parse_snap_summary(workout.template_snapshot)
     let planned_sets: i64 = 0
-    if workout.template_snapshot.get_view("exercises") is .Some(exs) {
-        match exs {
-            .List { items } => {
-                for i in 0..items.len() {
-                    planned_sets += gymclaw.json_util.get_i64(items[i], "working_sets") ?? 0
-                }
-            }
-            _ => {}
-        }
+    for i in 0..snap_sum.exercises.len() {
+        planned_sets += snap_sum.exercises[i].working_sets ?? 0
     }
     let init_err: Option<f64> = match (workout.completed_at, workout.initial_eta) {
         (.Some(done), .Some(eta)) => .Some((done.ns - eta.ns).to_f64() / 1_000_000_000.0)
@@ -410,38 +654,29 @@ priv fn audit_audited(
         (.Some(done), .Some(eta)) => .Some((done.ns - eta.ns).to_f64() / 1_000_000_000.0)
         _ => .None
     }
-    let comp_val = match workout.completed_at {
-        .Some(t) => gymclaw.json_util.str_val(t.iso())
-        .None => gymclaw.json_util.null_val()
-    }
-    let init_val = match workout.initial_eta {
-        .Some(t) => gymclaw.json_util.str_val(t.iso())
-        .None => gymclaw.json_util.null_val()
-    }
-    let fin_val = match workout.final_eta {
-        .Some(t) => gymclaw.json_util.str_val(t.iso())
-        .None => gymclaw.json_util.null_val()
-    }
-    let audit = gymclaw.json_util.obj_val([
-        ("workout_id", gymclaw.json_util.str_val(workout.id)),
-        ("template_name", gymclaw.json_util.str_val(gymclaw.json_util.get_str(workout.template_snapshot, "name") ?? "")),
-        ("planned_sets", gymclaw.json_util.i64_val(planned_sets)),
-        ("completed_sets", gymclaw.json_util.i64_val(completed_sets)),
-        ("warmup_sets", gymclaw.json_util.i64_val(warmups)),
-        ("actual_duration_seconds", gymclaw.json_util.opt_i64_val(workout.actual_duration_seconds)),
-        ("completed_at", comp_val),
-        ("initial_eta", init_val),
-        ("last_estimated_finish", fin_val),
-        ("initial_eta_error_seconds", gymclaw.json_util.opt_f64_val(init_err)),
-        ("last_eta_error_seconds", gymclaw.json_util.opt_f64_val(last_err)),
-        ("substitutions", gymclaw.json_util.i64_val(subs)),
-        ("skips", gymclaw.json_util.i64_val(skips)),
-        ("equipment_waits", gymclaw.json_util.i64_val(workout.waited_for_equipment_count)),
-        ("crowd_feedback", gymclaw.json_util.opt_str_val(workout.crowd_feedback)),
-        ("progressions", gymclaw.json_util.list_val(move progressions)),
-        ("progression_count", gymclaw.json_util.i64_val(progressed)),
-        ("exercises", gymclaw.json_util.list_val(move performance)),
-    ])
+    let comp_iso: Option<str> = match workout.completed_at { .Some(t) => .Some(t.iso()), .None => .None }
+    let init_iso: Option<str> = match workout.initial_eta { .Some(t) => .Some(t.iso()), .None => .None }
+    let fin_iso: Option<str> = match workout.final_eta { .Some(t) => .Some(t.iso()), .None => .None }
+    let audit = gymclaw.json_util.to_value(CoachAuditReport {
+        workout_id: workout.id.clone(),
+        template_name: snap_sum.name ?? "",
+        planned_sets,
+        completed_sets,
+        warmup_sets: warmups,
+        actual_duration_seconds: workout.actual_duration_seconds,
+        completed_at: comp_iso,
+        initial_eta: init_iso,
+        last_estimated_finish: fin_iso,
+        initial_eta_error_seconds: init_err,
+        last_eta_error_seconds: last_err,
+        substitutions: subs,
+        skips,
+        equipment_waits: workout.waited_for_equipment_count,
+        crowd_feedback: workout.crowd_feedback.clone(),
+        progressions: move progressions,
+        progression_count: progressed,
+        exercises: move performance,
+    })
     (audit, decisions)
 }
 
@@ -472,7 +707,7 @@ pub fn audit_finish(
         db,
         "workout.completed",
         request_id,
-        gymclaw.json_util.obj_val([("workout_id", gymclaw.json_util.str_val(workout_id))]),
+        gymclaw.json_util.to_value(WorkoutIdPayload { workout_id: workout_id.clone() }),
         now,
     ) {
         let workout = gymclaw.domain.workout.load_workout(db, workout_id, .Some(now))?
@@ -513,7 +748,7 @@ pub fn audit_finish(
             }
             gymclaw.domain.workout.upsert_progression(db, target)?
             if dec.progressed {
-                let payload = gymclaw.domain.workout.obj_set(dec.to_json(), "workout_id", gymclaw.json_util.str_val(workout.id))
+                let payload = gymclaw.domain.workout.obj_set(dec.to_json(), "workout_id", gymclaw.json_util.to_value(workout.id))
                 let _ = gymclaw.domain.core.emit(db, "progression.updated", now, payload)?
             }
         }
@@ -527,10 +762,10 @@ pub fn audit_finish(
             db,
             "planning.replan_required",
             now,
-            gymclaw.json_util.obj_val([
-                ("workout_id", gymclaw.json_util.str_val(workout.id)),
-                ("reason", gymclaw.json_util.str_val("workout_completed")),
-            ]),
+            gymclaw.json_util.to_value(ReplanRequiredPayload {
+                workout_id: workout.id.clone(),
+                reason: "workout_completed",
+            }),
         )?
         audit
     }?
@@ -657,9 +892,10 @@ priv fn replacement_spec(
         }
     }
     let allowed = gymclaw.domain.workout.field_str_list(original, "substitutes")
-    let has_sub = false
-    for i in 0..allowed.len() {
-        if allowed[i] == substitute_id { has_sub = true; break }
+    let has_sub = for i in 0..allowed.len() {
+        if allowed[i] == substitute_id { break true }
+    } else {
+        false
     }
     if has_sub {
         let snap = gymclaw.domain.workout.snapshot(workout)?
@@ -688,10 +924,10 @@ priv fn adapt_machine_busy(
     now: gymclaw.time.Ts,
     request_id: str,
 ) -> std.json.Value needs { std.sys.Env, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
-    let intent = gymclaw.json_util.obj_val([
-        ("workout_id", gymclaw.json_util.str_val(workout_id)),
-        ("exercise_id", gymclaw.json_util.opt_str_val(exercise_id)),
-    ])
+    let intent = gymclaw.json_util.to_value(MachineBusyIntent {
+        workout_id: workout_id.clone(),
+        exercise_id: exercise_id.clone(),
+    })
     gymclaw.domain.core.mutate(db, "workout.machine_busy", request_id, intent, now) {
         let workout = gymclaw.domain.workout.load_workout(db, workout_id, .Some(now))?
         ensure_running(workout)?
@@ -724,10 +960,10 @@ priv fn adapt_machine_free(
     now: gymclaw.time.Ts,
     request_id: str,
 ) -> std.json.Value needs { std.sys.Env, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
-    let intent = gymclaw.json_util.obj_val([
-        ("workout_id", gymclaw.json_util.str_val(workout_id)),
-        ("exercise_id", gymclaw.json_util.str_val(exercise_id)),
-    ])
+    let intent = gymclaw.json_util.to_value(WorkoutExerciseIntent {
+        workout_id: workout_id.clone(),
+        exercise_id: exercise_id.clone(),
+    })
     gymclaw.domain.core.mutate(db, "workout.machine_free", request_id, intent, now) {
         let workout = gymclaw.domain.workout.load_workout(db, workout_id, .Some(now))?
         ensure_running(workout)?
@@ -770,11 +1006,11 @@ priv fn adapt_substitute(
     now: gymclaw.time.Ts,
     request_id: str,
 ) -> std.json.Value needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
-    let intent = gymclaw.json_util.obj_val([
-        ("workout_id", gymclaw.json_util.str_val(workout_id)),
-        ("exercise_id", gymclaw.json_util.str_val(exercise_id)),
-        ("substitute_id", gymclaw.json_util.str_val(substitute_id)),
-    ])
+    let intent = gymclaw.json_util.to_value(SubstituteIntent {
+        workout_id: workout_id.clone(),
+        exercise_id: exercise_id.clone(),
+        substitute_id: substitute_id.clone(),
+    })
     gymclaw.domain.core.mutate(db, "workout.substituted", request_id, intent, now) {
         let workout = gymclaw.domain.workout.load_workout(db, workout_id, .Some(now))?
         ensure_running(workout)?
@@ -809,22 +1045,23 @@ priv fn adapt_substitute(
         let orig_reqs = gymclaw.domain.workout.field_str_list(original, "requires_completed")
         for i in 0..orig_reqs.len() { let _ = req_set.insert(orig_reqs[i].clone()) }
         for i in 0..spec.requires_completed.len() { let _ = req_set.insert(spec.requires_completed[i].clone()) }
-        let req_vals: Vec<std.json.Value> = []
+        let req_strs: Vec<str> = []
         let req_items = req_set.items_view()
-        for i in 0..req_items.len() { req_vals.push(gymclaw.json_util.str_val(req_items[i])) }
+        for i in 0..req_items.len() { req_strs.push(req_items[i].clone()) }
         replacement.config_json = gymclaw.domain.workout.obj_set(
             replacement.config_json,
             "requires_completed",
-            gymclaw.json_util.list_val(move req_vals),
+            gymclaw.json_util.to_value(req_strs),
         )
         gymclaw.domain.workout.update_workout_exercise(db, replacement)?
         original.status = gymclaw.db.models.ExerciseStatus.Substituted
         original.deferred_reason = .Some("substituted_with:$substitute_id")
         gymclaw.domain.workout.update_workout_exercise(db, original)?
         let rows = gymclaw.domain.workout.exercises(db, workout_id)?
-        let has_active = false
-        for i in 0..rows.len() {
-            if rows[i].status == gymclaw.db.models.ExerciseStatus.Active { has_active = true; break }
+        let has_active = for i in 0..rows.len() {
+            if rows[i].status == gymclaw.db.models.ExerciseStatus.Active { break true }
+        } else {
+            false
         }
         if was_active && gymclaw.domain.workout.compatible(replacement, rows.view_of()) {
             replacement.status = gymclaw.db.models.ExerciseStatus.Active
@@ -836,7 +1073,7 @@ priv fn adapt_substitute(
             gymclaw.domain.workout.choose_next(db, mut workout, .None)?
         }
         let out = gymclaw.domain.workout.touch(db, mut workout, now)?
-        gymclaw.domain.workout.obj_set(out, "replacement_exercise_id", gymclaw.json_util.str_val(replacement.id))
+        gymclaw.domain.workout.obj_set(out, "replacement_exercise_id", gymclaw.json_util.to_value(replacement.id.clone()))
     }?
 }
 
@@ -847,10 +1084,10 @@ priv fn adapt_next_exercise(
     now: gymclaw.time.Ts,
     request_id: str,
 ) -> std.json.Value needs { std.sys.Env, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
-    let intent = gymclaw.json_util.obj_val([
-        ("workout_id", gymclaw.json_util.str_val(workout_id)),
-        ("exercise_id", gymclaw.json_util.str_val(exercise_id)),
-    ])
+    let intent = gymclaw.json_util.to_value(WorkoutExerciseIntent {
+        workout_id: workout_id.clone(),
+        exercise_id: exercise_id.clone(),
+    })
     gymclaw.domain.core.mutate(db, "workout.exercise_ended", request_id, intent, now) {
         let workout = gymclaw.domain.workout.load_workout(db, workout_id, .Some(now))?
         ensure_running(workout)?
@@ -879,11 +1116,11 @@ priv fn adapt_skip_exercise(
     if reason.trim().is_empty() {
         fail gymclaw.error.domain("REASON_REQUIRED", "Explicit skip requires reason")
     }
-    let intent = gymclaw.json_util.obj_val([
-        ("workout_id", gymclaw.json_util.str_val(workout_id)),
-        ("exercise_id", gymclaw.json_util.str_val(exercise_row_id)),
-        ("reason", gymclaw.json_util.str_val(reason)),
-    ])
+    let intent = gymclaw.json_util.to_value(SkipExerciseIntent {
+        workout_id: workout_id.clone(),
+        exercise_id: exercise_row_id.clone(),
+        reason: reason.clone(),
+    })
     gymclaw.domain.core.mutate(db, "workout.exercise_skipped", request_id, intent, now) {
         let workout = gymclaw.domain.workout.load_workout(db, workout_id, .Some(now))?
         ensure_running(workout)?
@@ -896,9 +1133,10 @@ priv fn adapt_skip_exercise(
         exercise.deferred_reason = .Some(reason.clone())
         gymclaw.domain.workout.update_workout_exercise(db, exercise)?
         let rows = gymclaw.domain.workout.exercises(db, workout_id)?
-        let has_active = false
-        for i in 0..rows.len() {
-            if rows[i].status == gymclaw.db.models.ExerciseStatus.Active { has_active = true; break }
+        let has_active = for i in 0..rows.len() {
+            if rows[i].status == gymclaw.db.models.ExerciseStatus.Active { break true }
+        } else {
+            false
         }
         if was_active || !has_active {
             gymclaw.domain.workout.cancel_rest(db, workout_id, now)?
@@ -1115,30 +1353,15 @@ priv fn adapt_resolve(
         .Some(c) if is_timed == from_timed => c.planned_working_sets
         _ => if is_timed { 1 } else { 3 }
     }
-    let role = match current {
-        .Some(c) => gymclaw.json_util.get_str(c.config_json, "role") ?? "accessory"
-        .None => "accessory"
+    let cur_cfg = match current {
+        .Some(c) => parse_coach_cfg(c.config_json)
+        .None => CoachExConfig {}
     }
-    let rep_min = match current {
-        .Some(c) => gymclaw.json_util.get_i64(c.config_json, "rep_min") ?? 8
-        .None => 8
-    }
-    let rep_max = match current {
-        .Some(c) => gymclaw.json_util.get_i64(c.config_json, "rep_max") ?? 12
-        .None => 12
-    }
-    let inc = match current {
-        .Some(c) => gymclaw.json_util.get_f64(c.config_json, "increment") ?? 2.5
-        .None => 2.5
-    }
-    let mins: Option<f64> = if is_timed && from_timed {
-        match current {
-            .Some(c) => gymclaw.json_util.get_f64(c.config_json, "minutes")
-            .None => .None
-        }
-    } else {
-        .None
-    }
+    let role = cur_cfg.role ?? "accessory"
+    let rep_min = cur_cfg.rep_min ?? 8
+    let rep_max = cur_cfg.rep_max ?? 12
+    let inc = cur_cfg.increment ?? 2.5
+    let mins: Option<f64> = if is_timed && from_timed { cur_cfg.minutes } else { .None }
     let spec = gymclaw.domain.templates.ExerciseSpec {
         id: item.slug.clone(),
         name: item.name.clone(),
@@ -1184,7 +1407,7 @@ priv fn adapt_apply_switch(
             break
         }
     }
-    let (row_opt, spec) = adapt_resolve(db, workout, query, current.clone())?
+    let (row_opt, spec) = adapt_resolve(db, workout, query, current)?
     if current is .Some(c) {
         if c.exercise_id == spec.id {
             return gymclaw.domain.workout.touch(db, mut workout, now)?
@@ -1262,10 +1485,10 @@ priv fn adapt_switch_to(
     now: gymclaw.time.Ts,
     request_id: str,
 ) -> std.json.Value needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
-    let intent = gymclaw.json_util.obj_val([
-        ("workout_id", gymclaw.json_util.str_val(workout_id)),
-        ("to", gymclaw.json_util.str_val(query)),
-    ])
+    let intent = gymclaw.json_util.to_value(SwitchToIntent {
+        workout_id: workout_id.clone(),
+        to: query.clone(),
+    })
     gymclaw.domain.core.mutate(db, "workout.switched", request_id, intent, now) {
         adapt_apply_switch(db, workout_id, query, remember, now)?
     }?
@@ -1279,11 +1502,11 @@ priv fn adapt_relabel(
     now: gymclaw.time.Ts,
     request_id: str,
 ) -> std.json.Value needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
-    let intent = gymclaw.json_util.obj_val([
-        ("workout_id", gymclaw.json_util.str_val(workout_id)),
-        ("to", gymclaw.json_util.str_val(query)),
-        ("which", gymclaw.json_util.opt_str_val(which)),
-    ])
+    let intent = gymclaw.json_util.to_value(RelabelIntent {
+        workout_id: workout_id.clone(),
+        to: query.clone(),
+        which: which.clone(),
+    })
     gymclaw.domain.core.mutate(db, "workout.relabeled", request_id, intent, now) {
         let workout = gymclaw.domain.workout.load_workout(db, workout_id, .Some(now))?
         let all = gymclaw.domain.workout.exercises(db, workout_id)?
@@ -1347,33 +1570,33 @@ priv fn adapt_relabel(
         let (_, spec) = adapt_resolve(db, workout, query, .Some(row.clone()))?
         let old = row.exercise_id.clone()
         if spec.id == old {
-            return gymclaw.json_util.obj_val([
-                ("workout_id", gymclaw.json_util.str_val(workout.id)),
-                ("exercise_id", gymclaw.json_util.str_val(row.id)),
-                ("from", gymclaw.json_util.str_val(old)),
-                ("to", gymclaw.json_util.str_val(old)),
-                ("name", gymclaw.json_util.str_val(gymclaw.domain.workout.name(row))),
-                ("unchanged", gymclaw.json_util.bool_val(true)),
-            ])
+            return gymclaw.json_util.to_value(RelabelResult {
+                workout_id: workout.id.clone(),
+                exercise_id: row.id.clone(),
+                from: old.clone(),
+                to: old,
+                name: gymclaw.domain.workout.name(row),
+                unchanged: true,
+            })
         }
         if !has_sets && row.status == gymclaw.db.models.ExerciseStatus.Active && workout.status != gymclaw.db.models.WorkoutStatus.PlanUpdated {
             return adapt_apply_switch(db, workout_id, query, true, now)?
         }
         row.exercise_id = spec.id.clone()
-        let cfg = gymclaw.domain.workout.obj_set(spec.to_json(), "warmup_required", gymclaw.json_util.bool_val(false))
+        let cfg = gymclaw.domain.workout.obj_set(spec.to_json(), "warmup_required", gymclaw.json_util.to_value(false))
         row.config_json = cfg
         gymclaw.domain.workout.update_workout_exercise(db, row)?
         if workout.template_id is .Some(tid) {
             remember_swap(db, tid, old, spec)?
         }
-        gymclaw.json_util.obj_val([
-            ("workout_id", gymclaw.json_util.str_val(workout.id)),
-            ("exercise_id", gymclaw.json_util.str_val(row.id)),
-            ("from", gymclaw.json_util.str_val(old)),
-            ("to", gymclaw.json_util.str_val(spec.id)),
-            ("name", gymclaw.json_util.str_val(spec.name)),
-            ("unchanged", gymclaw.json_util.bool_val(false)),
-        ])
+        gymclaw.json_util.to_value(RelabelResult {
+            workout_id: workout.id.clone(),
+            exercise_id: row.id.clone(),
+            from: old,
+            to: spec.id.clone(),
+            name: spec.name.clone(),
+            unchanged: false,
+        })
     }?
 }
 
@@ -1412,8 +1635,9 @@ pub fn guess_set(
         let same = pass == 0
         for i in 0..recent.len() {
             let weight = recent[i].get_f64(0)?
-            let config = recent[i].get_json(1)?
-            let .Some(other_gid) = gymclaw.json_util.get_str(config, "guide_id") else { continue }
+            let cfg_raw = recent[i].get_str(1)?
+            let cfg = try { std.json.decode<CoachExConfig>(cfg_raw)? } catch { _ => CoachExConfig {} }
+            let .Some(other_gid) = cfg.guide_id else { continue }
             let .Some(other) = cat.get(other_gid) else { continue }
             let hit = if same {
                 other.slug == item.slug
@@ -1421,7 +1645,7 @@ pub fn guess_set(
                 other.primary_muscle == item.primary_muscle && other.equipment == item.equipment
             }
             if hit {
-                let src_name = gymclaw.json_util.get_str(config, "name") ?? ""
+                let src_name = cfg.name ?? ""
                 return .Some((weight, reps, src_name))
             }
         }
@@ -1526,12 +1750,12 @@ pub fn exercise_card(
     }
     let head = "**${active.name}**$muscle_suffix"
     let set_kind = active.kind().in_unit(unit)
-    let has_pending = false
-    for i in 0..rows.len() {
+    let has_pending = for i in 0..rows.len() {
         if rows[i].status == gymclaw.db.models.ExerciseStatus.Pending {
-            has_pending = true
-            break
+            break true
         }
+    } else {
+        false
     }
     let lines: Vec<str> = []
     let buttons: Vec<Vec<gymclaw.domain.view.Button>> = []
@@ -1654,11 +1878,11 @@ priv fn tonnes(kg: f64, unit: gymclaw.db.models.WeightUnit) -> str {
     }
 }
 
-priv fn sets_line(ex_name: str, set_kind: gymclaw.domain.templates.SetKind, sets: [std.json.Value]) -> str {
+priv fn sets_line(ex_name: str, set_kind: gymclaw.domain.templates.SetKind, sets: [ReportSetRead]) -> str {
     let blocks: Vec<str> = []
     for i in 0..sets.len() {
-        let secs = gymclaw.json_util.get_i64(sets[i], "seconds")
-        let mtrs = gymclaw.json_util.get_f64(sets[i], "meters")
+        let secs = sets[i].seconds
+        let mtrs = sets[i].meters
         if secs.is_some() || mtrs.is_some() {
             blocks.push(set_kind.set(0.0, 0, secs, mtrs))
         }
@@ -1668,17 +1892,16 @@ priv fn sets_line(ex_name: str, set_kind: gymclaw.domain.templates.SetKind, sets
     }
     let pairs: Vec<(f64, i64)> = []
     for i in 0..sets.len() {
-        let w = gymclaw.json_util.get_f64(sets[i], "weight") ?? 0.0
-        let r = gymclaw.json_util.get_i64(sets[i], "reps") ?? 0
-        pairs.push((w, r))
+        pairs.push((sets[i].weight, sets[i].reps))
     }
     if pairs.is_empty() {
         return ex_name.clone()
     }
     let first_w = pairs[0].0
-    let all_same = true
-    for i in 1..pairs.len() {
-        if pairs[i].0 != first_w { all_same = false; break }
+    let all_same = for i in 1..pairs.len() {
+        if pairs[i].0 != first_w { break false }
+    } else {
+        true
     }
     if all_same {
         let rep_parts: Vec<str> = []
@@ -1713,7 +1936,7 @@ priv fn next_session(
     let .Some(r) = opt else { return .None }
     let s = gymclaw.domain.calendar.planned_session_from_row(r)?
     let label = match s.workout_plan_json.get_view("template") {
-        .Some(t) => gymclaw.json_util.get_str(t.clone(), "name") ?? (s.workout_template_id ?? "Workout")
+        .Some(t) => parse_snap_summary(t.to_owned()).name ?? (s.workout_template_id ?? "Workout")
         .None => s.workout_template_id ?? "Workout"
     }
     let dt = gymclaw.time.local_datetime(s.planned_start_at, tz)
@@ -1736,7 +1959,8 @@ priv fn summary_card(
     report: std.json.Value,
     now: gymclaw.time.Ts,
 ) -> gymclaw.domain.view.Card needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
-    let workout_id = gymclaw.json_util.get_str(report, "workout_id") ?? ""
+    let parsed_rep = try { std.json.decode<ReportRead>(report.encode())? } catch { _ => ReportRead {} }
+    let workout_id = parsed_rep.workout_id.clone()
     let h = gymclaw.domain.highlights.workout(db, workout_id)?
     let profile = gymclaw.domain.profile.get_profile(db)?
     let tz = profile.tz()
@@ -1799,31 +2023,9 @@ priv fn summary_card(
         }
         lines.push(line)
     }
-    let ex_list: Vec<std.json.Value> = match report.get_view("exercises") {
-        .Some(v) => match v {
-            .List { items } => {
-                let out: Vec<std.json.Value> = []
-                for i in 0..items.len() { out.push(items[i].clone()) }
-                out
-            }
-            _ => []
-        }
-        .None => []
-    }
-    let prog_list: Vec<std.json.Value> = match report.get_view("progressions") {
-        .Some(v) => match v {
-            .List { items } => {
-                let out: Vec<std.json.Value> = []
-                for i in 0..items.len() { out.push(items[i].clone()) }
-                out
-            }
-            _ => []
-        }
-        .None => []
-    }
     let kinds: Vec<gymclaw.domain.templates.SetKind> = []
-    for i in 0..ex_list.len() {
-        let eid = gymclaw.json_util.get_str(ex_list[i], "id") ?? ""
+    for i in 0..parsed_rep.exercises.len() {
+        let eid = parsed_rep.exercises[i].id.clone()
         let sk = match gymclaw.domain.workout.get_workout_exercise(db, eid)? {
             .Some(r) => gymclaw.domain.workout.kind(r).in_unit(profile.weight_unit)
             .None => gymclaw.domain.templates.SetKind.default()
@@ -1831,11 +2033,11 @@ priv fn summary_card(
         kinds.push(sk)
     }
     let targets: Vec<str> = []
-    let min_len = if ex_list.len() < prog_list.len() { ex_list.len() } else { prog_list.len() }
+    let min_len = if parsed_rep.exercises.len() < parsed_rep.progressions.len() { parsed_rep.exercises.len() } else { parsed_rep.progressions.len() }
     for i in 0..min_len {
-        if gymclaw.json_util.get_bool(prog_list[i], "progressed") == .Some(true) {
-            let en = gymclaw.json_util.get_str(ex_list[i], "name") ?? ""
-            let nw = gymclaw.json_util.get_f64(prog_list[i], "next_weight") ?? 0.0
+        if parsed_rep.progressions[i].progressed {
+            let en = parsed_rep.exercises[i].name.clone()
+            let nw = parsed_rep.progressions[i].next_weight
             targets.push("$en ${kinds[i].weight(nw)}")
         }
     }
@@ -1853,25 +2055,13 @@ priv fn summary_card(
         standing.push(" · next: $next")
     }
     lines.push(standing)
-    for i in 0..ex_list.len() {
-        let e = ex_list[i]
-        let en = gymclaw.json_util.get_str(e, "name") ?? ""
-        let status = gymclaw.json_util.get_str(e, "status") ?? ""
-        let s_list: Vec<std.json.Value> = match e.get_view("sets") {
-            .Some(v) => match v {
-                .List { items } => {
-                    let out: Vec<std.json.Value> = []
-                    for j in 0..items.len() { out.push(items[j].clone()) }
-                    out
-                }
-                _ => []
-            }
-            .None => []
-        }
-        if status == "SKIPPED" && s_list.is_empty() {
+    for i in 0..parsed_rep.exercises.len() {
+        let en = parsed_rep.exercises[i].name.clone()
+        let status = parsed_rep.exercises[i].status.clone()
+        if status == "SKIPPED" && parsed_rep.exercises[i].sets.is_empty() {
             lines.push(">> ~~$en~~ skipped")
-        } else if !s_list.is_empty() {
-            lines.push(">> ${sets_line(en, kinds[i], s_list.view_of())}")
+        } else if !parsed_rep.exercises[i].sets.is_empty() {
+            lines.push(">> ${sets_line(en, kinds[i], parsed_rep.exercises[i].sets.view_of())}")
         }
     }
     let buttons: Vec<Vec<gymclaw.domain.view.Button>> = if should_ask_feedback(db)? {
@@ -1949,8 +2139,9 @@ pub fn card_context(
         [gymclaw.db.sqlite.val_int(telegram_message_id)],
     )?
     let .Some(row) = opt else { return .None }
-    let meta = row.get_json(0)?
-    let .Some(wid) = gymclaw.json_util.get_str(meta, "workout_id") else { return .None }
+    let meta_raw = row.get_str(0)?
+    let meta = try { std.json.decode<CardMetaRead>(meta_raw)? } catch { _ => CardMetaRead {} }
+    let .Some(wid) = meta.workout_id else { return .None }
     let .Some(workout) = gymclaw.domain.workout.get_workout_session(db, wid)? else { return .None }
     let profile = gymclaw.domain.profile.get_profile(db)?
     let tz = profile.tz()
@@ -1963,14 +2154,14 @@ pub fn card_context(
         }
         .None => ""
     }
-    let t_name = gymclaw.json_util.get_str(workout.template_snapshot, "name") ?? "Workout"
+    let t_name = parse_snap_summary(workout.template_snapshot).name ?? "Workout"
     let about = "workout ${workout.id} ($t_name$when)"
-    let ex_opt: Option<gymclaw.db.models.WorkoutExercise> = match gymclaw.json_util.get_str(meta, "exercise_id") {
+    let ex_opt: Option<gymclaw.db.models.WorkoutExercise> = match meta.exercise_id {
         .Some(eid) => gymclaw.domain.workout.get_workout_exercise(db, eid)?
         .None => .None
     }
     let .Some(exercise) = ex_opt else {
-        let card_lbl = if gymclaw.json_util.get_str(meta, "card") == .Some("finish") { "finish card" } else { "card" }
+        let card_lbl = if meta.card == .Some("finish") { "finish card" } else { "card" }
         return .Some("the $card_lbl of $about")
     }
     let shown = gymclaw.domain.workout.kind(exercise).in_unit(profile.weight_unit)
@@ -2143,19 +2334,16 @@ pub fn log_text(
         }
         let req = if chunks.len() == 1 { "$request_id" } else { "$request_id:s$idx" }
         let result = gymclaw.domain.workout.log_set(db, workout.id, value, now, req)?
-        let data = gymclaw.json_util.empty_obj()
-        if result.get_view("data") is .Some(d) {
-            data = d.to_owned()
+        let data_parsed = match result.get_view("data") {
+            .Some(d) => try { std.json.decode<LogSetDataRead>(d.encode())? } catch { _ => LogSetDataRead {} }
+            .None => LogSetDataRead {}
         }
-        if gymclaw.json_util.get_bool(data, "warmup_skipped") == .Some(true) {
+        if data_parsed.warmup_skipped {
             any_warmup_skipped = true
         }
         let what = if value.set_type == gymclaw.db.models.SetType.Warmup { "Warm-up " } else { "" }
         acks.push("$what${set_kind.set(value.weight, value.reps, value.seconds, value.meters)}")
-        let ls_val = gymclaw.json_util.null_val()
-        if data.get_view("logged_set") is .Some(ls) {
-            ls_val = ls.to_owned()
-        }
+        let ls_val = data_parsed.logged_set ?? std.json.Value.Null
         logged_sets.push(ls_val)
         if gymclaw.domain.workout.load_workout(db, workout.id, .None)?.status == gymclaw.db.models.WorkoutStatus.WorkoutComplete {
             break
@@ -2166,15 +2354,15 @@ pub fn log_text(
         ack.push(" · warm-up skipped")
     }
     let logged_val = if logged_sets.len() == 1 {
-        gymclaw.json_util.obj_val([
-            ("logged", logged_sets[0].clone()),
-            ("warmup_skipped", gymclaw.json_util.bool_val(any_warmup_skipped)),
-        ])
+        gymclaw.json_util.to_value(LogTextResult {
+            logged: logged_sets[0].clone(),
+            warmup_skipped: any_warmup_skipped,
+        })
     } else {
-        gymclaw.json_util.obj_val([
-            ("logged", gymclaw.json_util.list_val(move logged_sets)),
-            ("warmup_skipped", gymclaw.json_util.bool_val(any_warmup_skipped)),
-        ])
+        gymclaw.json_util.to_value(LogTextResult {
+            logged: gymclaw.json_util.to_value(logged_sets),
+            warmup_skipped: any_warmup_skipped,
+        })
     }
     let view = acked(ack, after_change(db, workout.id, now, request_id)?)
     view.react = .Some("👍")
@@ -2368,9 +2556,10 @@ pub fn handle_tap(
             if action == "swap" {
                 let menu: Vec<gymclaw.domain.view.Button> = [button("↩ Keep ${gymclaw.domain.workout.name(row)}", ["wait", r.clone()])?]
                 let all_exs = gymclaw.domain.workout.exercises(db, id)?
-                let has_pend = false
-                for i in 0..all_exs.len() {
-                    if all_exs[i].status == gymclaw.db.models.ExerciseStatus.Pending { has_pend = true; break }
+                let has_pend = for i in 0..all_exs.len() {
+                    if all_exs[i].status == gymclaw.db.models.ExerciseStatus.Pending { break true }
+                } else {
+                    false
                 }
                 if row.status == gymclaw.db.models.ExerciseStatus.Active && has_pend {
                     menu.push(button("↪ Do it later", ["later", r.clone()])?)
@@ -2385,7 +2574,7 @@ pub fn handle_tap(
             let sub_id = args[1]
             let result = adapt_substitute(db, id, row.id, sub_id, now, request_id)?
             let rep_id = match result.get_view("data") {
-                .Some(d) => gymclaw.json_util.get_str(d.clone(), "replacement_exercise_id") ?? ""
+                .Some(d) => try { std.json.decode<ReplacementRead>(d.encode())?.replacement_exercise_id } catch { _ => "" }
                 .None => ""
             }
             if workout.template_id is .Some(tid) {
@@ -2395,9 +2584,10 @@ pub fn handle_tap(
                         _ => false
                     }
                     let alts = gymclaw.domain.workout.field_str_list(row, "substitutes")
-                    let planned_alt = false
-                    for i in 0..alts.len() {
-                        if alts[i] == sub_id { planned_alt = true; break }
+                    let planned_alt = for i in 0..alts.len() {
+                        if alts[i] == sub_id { break true }
+                    } else {
+                        false
                     }
                     if same_muscle || planned_alt {
                         remember_swap(db, tid, row.exercise_id, adapt_spec_of(replacement)?)?
@@ -2472,7 +2662,7 @@ pub fn discard_workout(
         .Some(w) => .Some(w.id)
         .None => .None
     }
-    let intent = gymclaw.json_util.obj_val([("workout_id", gymclaw.json_util.opt_str_val(workout_id))])
+    let intent = gymclaw.json_util.to_value(DiscardIntent { workout_id: workout_id.clone() })
     let result = gymclaw.domain.core.mutate(db, "workout.discarded", request_id, intent, now) {
         let id_opt: Option<str> = match workout_id {
             .Some(id) => .Some(id.clone())
@@ -2482,28 +2672,28 @@ pub fn discard_workout(
             fail gymclaw.error.domain("NO_WORKOUT", "No workout running; pass workout_id to discard a finished one")
         }
         let w = gymclaw.domain.workout.load_workout(db, id, .None)?
-        let w_name = gymclaw.json_util.get_str(w.template_snapshot, "name") ?? "Workout"
+        let w_name = parse_snap_summary(w.template_snapshot).name ?? "Workout"
         let session = gymclaw.domain.workout.discard(db, id, now)?
-        let s_val = match session {
-            .Some(s) => gymclaw.json_util.obj_val([
-                ("id", gymclaw.json_util.str_val(s.id)),
-                ("status", gymclaw.json_util.str_val(s.status.as_str())),
-            ])
-            .None => gymclaw.json_util.null_val()
+        let s_dto: Option<DiscardedSessionRef> = match session {
+            .Some(s) => .Some(DiscardedSessionRef {
+                id: s.id.clone(),
+                status: s.status.as_str(),
+            })
+            .None => .None
         }
-        gymclaw.json_util.obj_val([
-            ("workout_id", gymclaw.json_util.str_val(id)),
-            ("name", gymclaw.json_util.str_val(w_name)),
-            ("session", s_val),
-        ])
+        gymclaw.json_util.to_value(DiscardResult {
+            workout_id: id,
+            name: w_name,
+            session: move s_dto,
+        })
     }?
-    let data = gymclaw.json_util.empty_obj()
-    if result.get_view("data") is .Some(d) {
-        data = d.to_owned()
+    let d_parsed = match result.get_view("data") {
+        .Some(d) => try { std.json.decode<DiscardDataRead>(d.encode())? } catch { _ => DiscardDataRead {} }
+        .None => DiscardDataRead {}
     }
-    let w_name = gymclaw.json_util.get_str(data, "name") ?? "Workout"
+    let w_name = d_parsed.name ?? "Workout"
     let ack = "🗑 $w_name discarded"
-    let keep = running != gymclaw.json_util.get_str(data, "workout_id")
+    let keep = running != d_parsed.workout_id
     let v = handled()
     v.ack = .Some(ack)
     v.keep = keep
@@ -2558,18 +2748,18 @@ pub fn relabel(
         fail gymclaw.error.domain("NO_WORKOUT", "No workout to correct")
     }
     let result = adapt_relabel(db, workout.id, exercise, which, now, request_id)?
-    let data = gymclaw.json_util.empty_obj()
-    if result.get_view("data") is .Some(d) {
-        data = d.to_owned()
+    let d_parsed = match result.get_view("data") {
+        .Some(d) => try { std.json.decode<RelabelDataRead>(d.encode())? } catch { _ => RelabelDataRead {} }
+        .None => RelabelDataRead {}
     }
-    let label = match gymclaw.json_util.get_str(data, "name") {
+    let label = match d_parsed.name {
         .Some(n) => n
-        .None => match data.get_view("active_exercise") {
-            .Some(ae) => gymclaw.json_util.get_str(ae.clone(), "name") ?? exercise.clone()
+        .None => match d_parsed.active_exercise {
+            .Some(ae) => ae.name ?? exercise.clone()
             .None => exercise.clone()
         }
     }
-    if gymclaw.json_util.get_bool(data, "unchanged") == .Some(true) {
+    if d_parsed.unchanged {
         let msg = if workout.status == gymclaw.db.models.WorkoutStatus.PlanUpdated {
             "Already logged as $label."
         } else {
@@ -2603,7 +2793,7 @@ pub fn handle_action(
     if action == Action.Rest && remember {
         let _ = gymclaw.domain.profile.update_profile(
             db,
-            gymclaw.json_util.obj_val([("rest_seconds", gymclaw.json_util.i64_val(seconds))]),
+            gymclaw.json_util.to_value(RestSecondsPatch { rest_seconds: seconds }),
         )?
     }
     let .Some(workout) = gymclaw.domain.workout.active_workout(db)? else {

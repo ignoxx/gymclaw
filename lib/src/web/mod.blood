@@ -163,18 +163,38 @@ pub fn is_profile_field(name: str) -> bool {
     }
 }
 
+@derive(Copy, std.Json)
+priv struct TelegramInitUser {
+    pub id: i64
+}
+
+@derive(std.Json)
+priv struct CoachReqDto {
+    pub start_template: Option<str> = .None
+    pub data: Option<str> = .None
+}
+
+@derive(std.Json)
+priv struct CoachAckDto {
+    pub ack: Option<str>
+}
+
+@derive(std.Json)
+priv struct SetEditIdDto {
+    pub set_id: Option<str> = .None
+}
+
 /// A plan edit that touches only targets: no reordering, no other fields.
 priv fn targets_only(args: std.json.Value) -> bool {
-    let pos_ok = match try { args.get("position")? } catch { _ => gymclaw.json_util.null_val() } {
-        .Null => true
-        _ => false
+    let pos_ok = match args.get_view("position") {
+        .None => true
+        .Some(v) => v.is_null()
     }
     if !pos_ok {
         return false
     }
-    let changes = try { args.get("changes")? } catch { _ => gymclaw.json_util.null_val() }
-    match changes {
-        .Object { keys, values: _ } => {
+    match args.get_view("changes") {
+        .Some(.Object { keys, values: _ }) => {
             for i in 0..keys.len() {
                 if !is_target_field(keys[i]) {
                     return false
@@ -241,8 +261,7 @@ pub fn verified_telegram_user_id(
             auth_date_opt = try { .Some(std.num.parse_i64(v)?) } catch { _ => .None }
         } else if k == "user" {
             user_id_opt = try {
-                let u = std.json.Value.parse(v)?
-                gymclaw.json_util.get_i64(u, "id")
+                .Some(std.json.decode<TelegramInitUser>(v)?.id)
             } catch {
                 _ => .None
             }
@@ -555,12 +574,12 @@ priv fn reply_cached(
 priv fn etag_seed(body: [u8]) -> Vec<u8> {
     let prefix = "{\"captured_at\":"
     if body.len >= prefix.len() {
-        let matched = true
-        for i in 0..prefix.len() {
+        let matched = for i in 0..prefix.len() {
             if body[i] != prefix.byte(i) {
-                matched = false
-                break
+                break false
             }
+        } else {
+            true
         }
         if matched {
             let start = prefix.len()
@@ -945,17 +964,15 @@ priv fn validate_post_tool(tool: str, args: std.json.Value) -> bool {
     if tool == "set_edit" {
         let forbidden: Vec<str> = ["warmup", "exercise", "delete"]
         for i in 0..forbidden.len() {
-            let v = try { args.get(forbidden[i])? } catch { _ => gymclaw.json_util.null_val() }
-            if !v.is_null() {
+            if args.get_view(forbidden[i]) is .Some(v) && !v.is_null() {
                 return false
             }
         }
         return true
     }
     if tool == "body_log" {
-        let entries = try { args.get("entries")? } catch { _ => gymclaw.json_util.null_val() }
-        match entries {
-            .List { items } => {
+        match args.get_view("entries") {
+            .Some(.List { items }) => {
                 if items.len() != 1 {
                     return false
                 }
@@ -968,9 +985,8 @@ priv fn validate_post_tool(tool: str, args: std.json.Value) -> bool {
         }
     }
     if tool == "profile_update" {
-        let changes = try { args.get("changes")? } catch { _ => gymclaw.json_util.null_val() }
-        match changes {
-            .Object { keys, values: _ } => {
+        match args.get_view("changes") {
+            .Some(.Object { keys, values: _ }) => {
                 if keys.len() == 0 {
                     return false
                 }
@@ -985,8 +1001,7 @@ priv fn validate_post_tool(tool: str, args: std.json.Value) -> bool {
         }
     }
     if tool == "runtime_resume" {
-        let cp = try { args.get("crowd_polling")? } catch { _ => gymclaw.json_util.null_val() }
-        if !cp.is_null() {
+        if args.get_view("crowd_polling") is .Some(cp) && !cp.is_null() {
             return false
         }
     }
@@ -998,7 +1013,7 @@ priv fn run_post_write(
     tool: str,
     args: std.json.Value,
     now: gymclaw.time.Ts,
-) -> std.json.Value needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
+) -> str needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let db = gymclaw.db.open(app.db_path)?
     defer db.close()
     let recipient: Option<str> = match app.auth {
@@ -1012,21 +1027,29 @@ priv fn run_post_write(
     gymclaw.db.in_tx(db) {
         let request_id = "dashboard:${gymclaw.db.new_id()}"
         if tool == "coach" {
-            let view = if gymclaw.json_util.get_str(args, "start_template") is .Some(tid) {
+            let req_dto = try {
+                std.json.decode<CoachReqDto>(args.encode())?
+            } catch {
+                _ => CoachReqDto {}
+            }
+            let view = if req_dto.start_template is .Some(tid) {
                 gymclaw.domain.coach.app.app_start_template(db, tid, now, request_id)?
             } else {
-                let data = gymclaw.json_util.get_str(args, "data") ?? ""
-                gymclaw.domain.coach.app.app_tap(db, data, now, request_id)?
+                gymclaw.domain.coach.app.app_tap(db, req_dto.data ?? "", now, request_id)?
             }
-            gymclaw.json_util.obj_val([("ack", gymclaw.json_util.opt_str_val(view.ack))])
+            std.json.encode(CoachAckDto { ack: view.ack })
         } else {
             let cx = gymclaw.tools.Ctx.new(db, now, request_id, app.data_dir, recipient)
             let res = gymclaw.tools.call(mut cx, tool, args)?
             if tool == "set_edit" {
-                let set_id = gymclaw.json_util.get_str(args, "set_id") ?? ""
-                gymclaw.domain.coach.app.app_fixed(db, set_id, now)?
+                let edit_dto = try {
+                    std.json.decode<SetEditIdDto>(args.encode())?
+                } catch {
+                    _ => SetEditIdDto {}
+                }
+                gymclaw.domain.coach.app.app_fixed(db, edit_dto.set_id ?? "", now)?
             }
-            res
+            res.encode()
         }
     }?
 }
@@ -1071,7 +1094,7 @@ pub fn handle_request(
         }
         return try {
             let data = run_post_write(app, tool, args, now)?
-            reply(200, std.bytes.of_str(data.encode()), "application/json")
+            reply(200, std.bytes.of_str(data), "application/json")
         } catch {
             gymclaw.error.Error.Domain { code, message } => {
                 let err_val = gymclaw.error.domain(code, message)
@@ -1189,8 +1212,7 @@ pub fn handle_request(
                 .Some(cat) => gymclaw.web.state.catalog_from(cat)
                 .None => []
             }
-            let val = gymclaw.json_util.list_val(move items)
-            let b = std.bytes.of_str(val.encode())
+            let b = std.bytes.of_str(std.json.encode(items))
             let g: Option<Vec<u8>> = if b.len() >= 256 {
                 .Some(std.compress.gzip.compress(b))
             } else {
@@ -1312,19 +1334,23 @@ priv fn parse_addr(addr: str) -> (u32, u16) fails { gymclaw.error.Error } {
     (ip_u32, port_u64.to_u16())
 }
 
-/// Serve the dashboard on `addr` (`"127.0.0.1:8766"`). Requests whose `Host` isn't loopback or
-/// `allowed_host` are rejected with 403.
+pub struct ServeConfig {
+    pub addr: str
+    pub allowed_host: str
+    pub db_path: str
+    pub data_dir: str
+    pub auth: Option<WebAuth>
+}
+
+/// Serve the dashboard on `cfg.addr` (`"127.0.0.1:8766"`). Requests whose `Host` isn't loopback or
+/// `cfg.allowed_host` are rejected with 403.
 pub fn serve(
-    addr: str,
-    allowed_host: str,
-    db_path: str,
-    data_dir: str,
-    auth: Option<WebAuth>,
+    cfg: ServeConfig,
 ) needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Poll, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
-    let (ip_u32, port) = parse_addr(addr)?
+    let (ip_u32, port) = parse_addr(cfg.addr)?
     let port_str = ""
     std.text.push_u64(mut port_str, port.to_u64())
-    let hosts: Vec<str> = ["127.0.0.1:$port_str", "localhost:$port_str", allowed_host.clone()]
+    let hosts: Vec<str> = ["127.0.0.1:$port_str", "localhost:$port_str", cfg.allowed_host.clone()]
     let listener = try { http.listen_on(ip_u32, port)? } catch { e => fail gymclaw.error.io_err("dashboard listen: $e") }
     defer { try { std.sys.Net.close(move listener)? } catch { _ => {} } }
     try { std.sys.Net.set_nonblocking(listener, true)? } catch { e => fail gymclaw.error.io_err("dashboard nonblocking: $e") }
@@ -1334,7 +1360,7 @@ pub fn serve(
     let transport = http.SocketTransport { listener: lraw }
     defer reactor.close_sockets(transport)
     let dates = http.DateCache.new()
-    provide { DashboardConnHandler(db_path, data_dir, hosts, auth) } {
+    provide { DashboardConnHandler(cfg.db_path, cfg.data_dir, hosts, cfg.auth) } {
         while true {
             let now_ms = std.sys.Clock.now() / 1_000_000
             try { reactor.wait(now_ms)? } catch { e => fail gymclaw.error.io_err("dashboard wait: $e") }

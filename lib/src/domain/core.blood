@@ -31,13 +31,13 @@ priv fn json_eq(a: std.json.Value, b: std.json.Value) -> bool {
             if xk.len() != yk.len() { return false }
             for i in 0..xk.len() {
                 let k = xk[i]
-                let found = false
-                for j in 0..yk.len() {
+                let found = for j in 0..yk.len() {
                     if yk[j] == k {
                         if !json_eq(xv[i], yv[j]) { return false }
-                        found = true
-                        break
+                        break true
                     }
+                } else {
+                    false
                 }
                 if !found { return false }
             }
@@ -76,6 +76,23 @@ pub fn emit(
     event
 }
 
+@derive(std.Json)
+priv struct MutateRequest {
+    pub operation: str
+    pub intent: std.json.Value
+}
+
+@derive(std.Json)
+priv struct MutateResult {
+    pub data: std.json.Value
+}
+
+@derive(std.Json)
+priv struct MutatePayload {
+    pub request: MutateRequest
+    pub result: MutateResult
+}
+
 /// Run `action` once per `request_id`, recorded as an `operation` event. A retry with the same intent
 /// returns the saved result; a different intent under the same ID fails. Result: `{data}`.
 pub fn mutate(
@@ -89,10 +106,11 @@ pub fn mutate(
     if request_id.is_empty() || request_id.len() > 200 {
         fail gymclaw.error.domain("REQUEST_ID_REQUIRED", "Mutation requires request ID (1–200 characters)")
     }
-    let request = gymclaw.json_util.obj_val([
-        ("operation", gymclaw.json_util.str_val(operation)),
-        ("intent", intent.clone()),
-    ])
+    let req_dto = MutateRequest {
+        operation: operation.clone(),
+        intent: intent.clone(),
+    }
+    let request = gymclaw.json_util.to_value(req_dto.clone())
     let prev = db.query_opt(
         "SELECT payload_json FROM agent_event WHERE correlation_id = ?1 LIMIT 1",
         [gymclaw.db.sqlite.val_text(request_id)],
@@ -110,14 +128,15 @@ pub fn mutate(
         if payload.get_view("result") is .Some(res) {
             return res.to_owned()
         }
-        return gymclaw.json_util.null_val()
+        return std.json.Value.Null
     }
     let data = action()?
-    let result = gymclaw.json_util.obj_val([("data", move data)])
-    let full_payload = gymclaw.json_util.obj_val([
-        ("request", move request),
-        ("result", result.clone()),
-    ])
+    let res_dto = MutateResult { data: move data }
+    let full_payload = MutatePayload {
+        request: move req_dto,
+        result: res_dto.clone(),
+    }
+    let result = gymclaw.json_util.to_value(res_dto)
     let id = gymclaw.db.new_id()
     let _ = db.execute(
         "INSERT INTO agent_event (id, type, created_at, payload_json, handled_at, correlation_id) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
@@ -125,7 +144,7 @@ pub fn mutate(
             gymclaw.db.sqlite.val_text(id),
             gymclaw.db.sqlite.val_text(operation),
             gymclaw.db.sqlite.val_ts(now),
-            gymclaw.db.sqlite.val_text(full_payload.encode()),
+            gymclaw.db.sqlite.val_text(std.json.encode(full_payload)),
             gymclaw.db.sqlite.val_null(),
             gymclaw.db.sqlite.val_text(request_id),
         ],

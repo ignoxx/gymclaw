@@ -149,9 +149,9 @@ priv fn Coach.send_card(
     let id = gymclaw.telegram.Telegram.send(
         c.chat,
         caption,
-        card.photo.clone(),
-        card.buttons.clone(),
-        card.effect.clone(),
+        card.photo,
+        card.buttons,
+        card.effect,
     )?
     recorded.push(RecordedCard { card: card.clone(), text: text.clone(), message_id: id })
     id
@@ -234,7 +234,7 @@ pub fn Coach.tick(mut c: Coach, now: gymclaw.time.Ts) -> TickOutcome needs { gym
     let Some(until) = live.card.rest_until else { return TickOutcome.Idle }
     if until.ns > now.ns {
         let gone = try {
-            c.edit_entry(live.clone(), with_rest(live.card.clone(), now), live.card.buttons.clone())?
+            c.edit_entry(live, with_rest(live.card, now), live.card.buttons)?
             false
         } catch {
             e => gymclaw.telegram.is_gone(e)
@@ -283,7 +283,7 @@ pub fn Coach.apply(
     if view.standalone {
         // Previews etc. are their own messages; the live workout card stays as it is.
         for card in view.cards {
-            let _ = c.send_card(card.text.clone(), card, mut recorded)?
+            let _ = c.send_card(card.text, card, mut recorded)?
         }
         return recorded
     }
@@ -291,14 +291,14 @@ pub fn Coach.apply(
         // Swap: the current card's buttons become wait/later, options go below it.
         if c.live is .Some(live) {
             try {
-                c.edit_entry(live.clone(), with_rest(live.card.clone(), now), buttons)?
+                c.edit_entry(live, with_rest(live.card, now), buttons)?
             } catch {
                 _ => {}
             }
         }
         c.clear_extras()
         for card in view.cards {
-            let message_id = c.send_card(card.text.clone(), card.clone(), mut recorded)?
+            let message_id = c.send_card(card.text, card, mut recorded)?
             c.extras.push(Entry { message_id, card: card.clone(), countdown: 0u64 })
         }
         return recorded
@@ -314,7 +314,7 @@ pub fn Coach.apply(
         }
         c.live = .Some(updated.clone())
         try {
-            c.edit_entry(updated, with_rest(new_card.clone(), now), new_card.buttons.clone())?
+            c.edit_entry(updated, with_rest(new_card, now), new_card.buttons)?
         } catch {
             _ => {}
         }
@@ -330,7 +330,7 @@ pub fn Coach.apply(
         c.clear_extras()
         if c.live is .Some(live) {
             try {
-                c.edit_entry(live.clone(), with_rest(live.card.clone(), now), live.card.buttons.clone())?
+                c.edit_entry(live, with_rest(live.card, now), live.card.buttons)?
             } catch {
                 _ => {}
             }
@@ -377,7 +377,7 @@ pub fn Coach.apply(
             .None => if tapped.is_some() { .None } else { c.live.clone() }
         }
         if target is .Some(tgt) {
-            c.retire_entry(tgt, view.ack.clone())
+            c.retire_entry(tgt, view.ack)
         } else if tapped is .Some(t) && view.ack is .Some(ack) {
             // Message from before a restart (or a reminder): we only know its visible text.
             c.mark_consumed(t.message_id)
@@ -403,7 +403,7 @@ pub fn Coach.apply(
     c.live = .None
     c.extras.clear()
     for card in view.cards {
-        let message_id = c.send_card(with_rest(card.clone(), now), card.clone(), mut recorded)?
+        let message_id = c.send_card(with_rest(card, now), card, mut recorded)?
         c.live = .Some(Entry { message_id, card: card.clone(), countdown: 0u64 })
         if card.rest_until.is_some() {
             c.bump_countdown()
@@ -588,7 +588,7 @@ test "rest countdown text" {
     let t0 = ts("2026-10-02T18:00:00Z")?
     let rest = make_rest("until **Bench** set 2/2", t0)
     let before = gymclaw.time.Ts { ns: t0.mins(-1).ns - 25 * gymclaw.time.NS_PER_SEC }
-    assert with_rest(rest.clone(), before) == "⏱ 1:25 until **Bench** set 2/2"
+    assert with_rest(rest, before) == "⏱ 1:25 until **Bench** set 2/2"
     let after = gymclaw.time.Ts { ns: t0.ns + 1_000_000 }
     assert with_rest(rest, after) == "⏱ 0:00 until **Bench** set 2/2"
 }

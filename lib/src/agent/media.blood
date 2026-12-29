@@ -148,10 +148,38 @@ pub fn text_of(content: std.json.Value) -> str {
     }
 }
 
+@derive(std.Json)
+priv struct TextPart {
+    pub r#type: str
+    pub text: str
+}
+
+@derive(std.Json)
+priv struct ImageUrl {
+    pub url: str
+}
+
+@derive(std.Json)
+priv struct ImageUrlPart {
+    pub r#type: str
+    pub image_url: ImageUrl
+}
+
+@derive(std.Json)
+priv struct MediaTestMessage {
+    pub role: str
+    pub content: str
+}
+
+@derive(std.Json)
+priv struct ContentPatch {
+    pub content: std.json.Value
+}
+
 priv fn replace_content(msg: std.json.Value, new_content: std.json.Value) -> std.json.Value {
     gymclaw.json_util.merge_objects(
         msg,
-        gymclaw.json_util.obj_val([("content", new_content.clone())]),
+        gymclaw.json_util.to_value(ContentPatch { content: new_content.clone() }),
     )
 }
 
@@ -180,10 +208,7 @@ pub fn attach(
         .None => ""
     }
     let parts: Vec<std.json.Value> = [
-        gymclaw.json_util.obj_val([
-            ("type", gymclaw.json_util.str_val("text")),
-            ("text", gymclaw.json_util.str_val(existing_text)),
-        ]),
+        gymclaw.json_util.to_value(TextPart { r#type: "text", text: existing_text }),
     ]
     let shown: u64 = 0
     let seen: Set<str> = Set.new()
@@ -202,24 +227,22 @@ pub fn attach(
         match viewable(media, bytes) {
             .Some((mime, raw)) => {
                 let data = std.enc.base64_str(raw.view_of(), std.enc.Base64.Standard)
-                parts.push(gymclaw.json_util.obj_val([
-                    ("type", gymclaw.json_util.str_val("image_url")),
-                    ("image_url", gymclaw.json_util.obj_val([
-                        ("url", gymclaw.json_util.str_val("data:$mime;base64,$data")),
-                    ])),
-                ]))
+                parts.push(gymclaw.json_util.to_value(ImageUrlPart {
+                    r#type: "image_url",
+                    image_url: ImageUrl { url: "data:$mime;base64,$data" },
+                }))
                 shown += 1
             }
             .None => {
-                parts.push(gymclaw.json_util.obj_val([
-                    ("type", gymclaw.json_util.str_val("text")),
-                    ("text", gymclaw.json_util.str_val("(Image ${media.path} could not be decoded for viewing.)")),
-                ]))
+                parts.push(gymclaw.json_util.to_value(TextPart {
+                    r#type: "text",
+                    text: "(Image ${media.path} could not be decoded for viewing.)",
+                }))
             }
         }
     }
     if parts.len() > 1 {
-        messages[target] = replace_content(messages[target], gymclaw.json_util.list_val(move parts))
+        messages[target] = replace_content(messages[target], std.json.Value.List { items: parts.items })
     }
     shown
 }
@@ -257,16 +280,13 @@ test "attach deduplicates identical images and encodes data urls" {
         let Some(m2) = save(tmp.path(), "img-2", offset_jpg.view_of())? else { assert false; return }
 
         let msgs: Vec<std.json.Value> = [
-            gymclaw.json_util.obj_val([
-                ("role", gymclaw.json_util.str_val("user")),
-                ("content", gymclaw.json_util.str_val("check this")),
-            ]),
+            gymclaw.json_util.to_value(MediaTestMessage { role: "user", content: "check this" }),
         ]
         let count = attach(mut msgs, [m1, m2])
         assert count == 1
         let content = match msgs[0].get_view("content") {
             .Some(v) => v.to_owned()
-            .None => gymclaw.json_util.null_val()
+            .None => std.json.Value.Null
         }
         assert text_of(content) == "check this"
         assert content.encode().contains("data:image/jpeg;base64,")

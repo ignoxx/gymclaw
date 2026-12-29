@@ -32,17 +32,16 @@ priv fn compute_duration(
         seconds += sets * per_set
         // In a superset only the round's last exercise rests.
         let paired_with_later = if spec.group is .Some(g) {
-            let found = false
             for kj in (ki + 1)..klen {
                 let other = template.exercises[kept_indices[kj]]
                 if other.group is .Some(og) {
                     if og == g {
-                        found = true
-                        break
+                        break true
                     }
                 }
+            } else {
+                false
             }
-            found
         } else {
             false
         }
@@ -58,6 +57,22 @@ priv fn compute_duration(
         }
     }
     seconds
+}
+
+@derive(std.Json)
+priv struct ReducedExercise {
+    pub exercise_id: str
+    pub from_sets: i64
+    pub to_sets: i64
+}
+
+@derive(std.Json)
+priv struct CompressionResult {
+    pub template: std.json.Value
+    pub sets: Map<str, i64>
+    pub budget_seconds: i64
+    pub estimated_duration_seconds: i64
+    pub reduced: Vec<ReducedExercise>
 }
 
 /// `{template, sets, budget_seconds, estimated_duration_seconds, reduced}`;
@@ -151,26 +166,26 @@ pub fn compress_template(
     }
 
     let final_dur = compute_duration(template, profile, first_primary, counts.view_of())
-    let set_pairs: Vec<(str, std.json.Value)> = []
-    let reduced: Vec<std.json.Value> = []
+    let sets: Map<str, i64> = Map.new()
+    let reduced: Vec<ReducedExercise> = []
     for i in 0..n {
         let spec = template.exercises[i]
-        set_pairs.push((spec.id.clone(), gymclaw.json_util.i64_val(counts[i])))
+        sets.insert(spec.id.clone(), counts[i])
         if counts[i] != spec.working_sets {
-            reduced.push(gymclaw.json_util.obj_val([
-                ("exercise_id", gymclaw.json_util.str_val(spec.id)),
-                ("from_sets", gymclaw.json_util.i64_val(spec.working_sets)),
-                ("to_sets", gymclaw.json_util.i64_val(counts[i])),
-            ]))
+            reduced.push(ReducedExercise {
+                exercise_id: spec.id.clone(),
+                from_sets: spec.working_sets,
+                to_sets: counts[i],
+            })
         }
     }
-    gymclaw.json_util.obj_val([
-        ("template", template.to_json()),
-        ("sets", gymclaw.json_util.obj_val(move set_pairs)),
-        ("budget_seconds", gymclaw.json_util.i64_val(budget_seconds)),
-        ("estimated_duration_seconds", gymclaw.json_util.i64_val(final_dur)),
-        ("reduced", gymclaw.json_util.list_val(move reduced)),
-    ])
+    gymclaw.json_util.to_value(CompressionResult {
+        template: template.to_json(),
+        sets: move sets,
+        budget_seconds,
+        estimated_duration_seconds: final_dur,
+        reduced: move reduced,
+    })
 }
 
 test "compress_template fits full template, trims lowest priority first, and protects primary" {

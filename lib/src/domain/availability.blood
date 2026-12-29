@@ -74,6 +74,62 @@ priv fn cancel_pending_session_jobs(db: gymclaw.db.sqlite.Connection, session_id
     )?
 }
 
+@derive(std.Json)
+priv struct IdemRequest {
+    pub operation: str
+    pub intent: std.json.Value
+}
+
+@derive(std.Json)
+priv struct IdemResult {
+    pub data: std.json.Value
+}
+
+@derive(std.Json)
+priv struct IdemEventPayload {
+    pub request: IdemRequest
+    pub result: IdemResult
+}
+
+@derive(std.Json)
+priv struct AddIntent {
+    pub start: str
+    pub end: str
+    pub kind: str
+    pub cancel_sessions: bool
+}
+
+@derive(std.Json)
+priv struct AddData {
+    pub block_id: str
+    pub kind: str
+    pub start: str
+    pub end: str
+    pub cancelled_sessions: Vec<str>
+    pub warnings: Vec<str>
+}
+
+@derive(std.Json)
+priv struct PauseEndedPayload {
+    pub reason: str
+    pub block_id: str
+    pub kind: str
+    pub instruction: str
+}
+
+@derive(std.Json)
+priv struct RetractIntent {
+    pub block_id: str
+}
+
+@derive(std.Json)
+priv struct RetractData {
+    pub block_id: str
+    pub status: str
+    pub warnings: Vec<str>
+    pub instruction: str
+}
+
 /// Check for an existing idempotent mutation result; fails on `REQUEST_ID_REQUIRED` or `IDEMPOTENCY_CONFLICT`.
 priv fn check_idempotent(
     db: gymclaw.db.sqlite.Connection,
@@ -84,10 +140,10 @@ priv fn check_idempotent(
     if request_id.is_empty() || request_id.len() > 200 {
         fail gymclaw.error.domain("REQUEST_ID_REQUIRED", "Mutation requires request ID (1-200 characters)")
     }
-    let request = gymclaw.json_util.obj_val([
-        ("operation", gymclaw.json_util.str_val(operation)),
-        ("intent", intent.clone()),
-    ])
+    let request_enc = std.json.encode(IdemRequest {
+        operation: operation.clone(),
+        intent: intent.clone(),
+    })
     let existing = db.query_opt(
         "SELECT payload_json FROM agent_event WHERE correlation_id = ?1",
         [gymclaw.db.sqlite.val_text(request_id)],
@@ -96,7 +152,7 @@ priv fn check_idempotent(
         let payload = row.get_json(0)?
         let prev_req = payload.get_view("request")
         let same = match prev_req {
-            .Some(pr) => pr.encode() == request.encode()
+            .Some(pr) => pr.encode() == request_enc
             .None => false
         }
         if !same {
@@ -120,26 +176,26 @@ priv fn record_idempotent(
     data: std.json.Value,
     now: gymclaw.time.Ts,
 ) -> std.json.Value needs { std.sys.Random, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
-    let request = gymclaw.json_util.obj_val([
-        ("operation", gymclaw.json_util.str_val(operation)),
-        ("intent", intent.clone()),
-    ])
-    let result = gymclaw.json_util.obj_val([("data", data.clone())])
-    let event_payload = gymclaw.json_util.obj_val([
-        ("request", request),
-        ("result", result.clone()),
-    ])
+    let req_dto = IdemRequest {
+        operation: operation.clone(),
+        intent: intent.clone(),
+    }
+    let res_dto = IdemResult { data: data.clone() }
+    let event_payload = IdemEventPayload {
+        request: move req_dto,
+        result: res_dto.clone(),
+    }
     let _ = db.execute(
         "INSERT INTO agent_event (id, type, created_at, payload_json, handled_at, correlation_id) VALUES (?1, ?2, ?3, ?4, NULL, ?5)",
         [
             gymclaw.db.sqlite.val_text(gymclaw.db.new_id()),
             gymclaw.db.sqlite.val_text(operation),
             gymclaw.db.sqlite.val_ts(now),
-            gymclaw.db.sqlite.val_text(event_payload.encode()),
+            gymclaw.db.sqlite.val_text(std.json.encode(event_payload)),
             gymclaw.db.sqlite.val_text(request_id),
         ],
     )?
-    result
+    gymclaw.json_util.to_value(res_dto)
 }
 
 /// Owner is away/sick/busy over `[start, end)`: reminders in that window stop, and when
@@ -156,12 +212,12 @@ pub fn add(
     if start >= end {
         fail gymclaw.error.domain("INVALID_INTERVAL", "Interval end must follow start")
     }
-    let intent = gymclaw.json_util.obj_val([
-        ("start", gymclaw.json_util.str_val(start.iso())),
-        ("end", gymclaw.json_util.str_val(end.iso())),
-        ("kind", gymclaw.json_util.str_val(kind.as_str())),
-        ("cancel_sessions", gymclaw.json_util.bool_val(cancel_sessions)),
-    ])
+    let intent = gymclaw.json_util.to_value(AddIntent {
+        start: start.iso(),
+        end: end.iso(),
+        kind: kind.as_str(),
+        cancel_sessions,
+    })
     if check_idempotent(db, "availability.added", request_id, intent)? is .Some(prev) {
         return prev
     }
@@ -177,8 +233,8 @@ pub fn add(
             gymclaw.db.sqlite.val_ts(now),
         ],
     )?
-    let cancelled: Vec<std.json.Value> = []
-    let warnings: Vec<std.json.Value> = []
+    let cancelled: Vec<str> = []
+    let warnings: Vec<str> = []
     let cols = gymclaw.domain.calendar.PLANNED_SESSION_COLS
     let rows = db.query(
         "SELECT $cols FROM planned_session WHERE status IN ('TENTATIVE', 'COMMITTED') AND planned_end_at >= ?1 ORDER BY rowid",
@@ -198,23 +254,23 @@ pub fn add(
                     [gymclaw.db.sqlite.val_ts(now), gymclaw.db.sqlite.val_text(plan.id)],
                 )?
                 cancel_pending_session_jobs(db, plan.id, now)?
-                cancelled.push(gymclaw.json_util.str_val(plan.id))
+                cancelled.push(plan.id.clone())
             } else {
                 cancel_pending_session_jobs(db, plan.id, now)?
                 if !cancel_sessions {
-                    warnings.push(gymclaw.json_util.str_val("Session ${plan.id}: blocked by ${kind.as_str()} availability override"))
+                    warnings.push("Session ${plan.id}: blocked by ${kind.as_str()} availability override")
                 }
             }
         }
     }
-    let data = gymclaw.json_util.obj_val([
-        ("block_id", gymclaw.json_util.str_val(block_id)),
-        ("kind", gymclaw.json_util.str_val(kind.as_str())),
-        ("start", gymclaw.json_util.str_val(start.iso())),
-        ("end", gymclaw.json_util.str_val(end.iso())),
-        ("cancelled_sessions", gymclaw.json_util.list_val(move cancelled)),
-        ("warnings", gymclaw.json_util.list_val(move warnings)),
-    ])
+    let data = gymclaw.json_util.to_value(AddData {
+        block_id: block_id.clone(),
+        kind: kind.as_str(),
+        start: start.iso(),
+        end: end.iso(),
+        cancelled_sessions: move cancelled,
+        warnings: move warnings,
+    })
     record_idempotent(db, "availability.added", request_id, intent, data, now)?
 }
 
@@ -266,18 +322,18 @@ pub fn check_ended_pauses(db: gymclaw.db.sqlite.Connection, now: gymclaw.time.Ts
             [gymclaw.db.sqlite.val_text(corr)],
         )? is .Some(_)
         if !already {
-            let payload = gymclaw.json_util.obj_val([
-                ("reason", gymclaw.json_util.str_val("pause_ended")),
-                ("block_id", gymclaw.json_util.str_val(block_id)),
-                ("kind", gymclaw.json_util.str_val(kind)),
-                ("instruction", gymclaw.json_util.str_val("The owner's time-off pause just ended and nothing is planned for the next 7 days. Send one short, low-pressure line asking if they're ready to ease back in or want a few more days.")),
-            ])
+            let payload = PauseEndedPayload {
+                reason: "pause_ended",
+                block_id: block_id.clone(),
+                kind: kind.clone(),
+                instruction: "The owner's time-off pause just ended and nothing is planned for the next 7 days. Send one short, low-pressure line asking if they're ready to ease back in or want a few more days.",
+            }
             let _ = db.execute(
                 "INSERT INTO agent_event (id, type, created_at, payload_json, handled_at, correlation_id) VALUES (?1, 'planning.attention', ?2, ?3, NULL, ?4)",
                 [
                     gymclaw.db.sqlite.val_text(gymclaw.db.new_id()),
                     gymclaw.db.sqlite.val_ts(now),
-                    gymclaw.db.sqlite.val_text(payload.encode()),
+                    gymclaw.db.sqlite.val_text(std.json.encode(payload)),
                     gymclaw.db.sqlite.val_text(corr),
                 ],
             )?
@@ -294,7 +350,7 @@ pub fn retract(
     now: gymclaw.time.Ts,
     request_id: str,
 ) -> std.json.Value needs { std.sys.Random, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
-    let intent = gymclaw.json_util.obj_val([("block_id", gymclaw.json_util.str_val(block_id))])
+    let intent = gymclaw.json_util.to_value(RetractIntent { block_id: block_id.clone() })
     if check_idempotent(db, "availability.retracted", request_id, intent)? is .Some(prev) {
         return prev
     }
@@ -312,12 +368,12 @@ pub fn retract(
         "UPDATE availability_block SET status = 'RETRACTED', retracted_at = ?1 WHERE id = ?2",
         [gymclaw.db.sqlite.val_ts(now), gymclaw.db.sqlite.val_text(block_id)],
     )?
-    let data = gymclaw.json_util.obj_val([
-        ("block_id", gymclaw.json_util.str_val(block_id)),
-        ("status", gymclaw.json_util.str_val(gymclaw.db.models.BlockStatus.Retracted.as_str())),
-        ("warnings", gymclaw.json_util.list_val([])),
-        ("instruction", gymclaw.json_util.str_val("Availability override removed. Valid future planning resumed.")),
-    ])
+    let data = gymclaw.json_util.to_value(RetractData {
+        block_id: block_id.clone(),
+        status: gymclaw.db.models.BlockStatus.Retracted.as_str(),
+        warnings: [],
+        instruction: "Availability override removed. Valid future planning resumed.",
+    })
     record_idempotent(db, "availability.retracted", request_id, intent, data, now)?
 }
 

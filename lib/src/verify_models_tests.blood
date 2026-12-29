@@ -32,6 +32,7 @@ pub enum OutboxAction {
     OwnerResolveAsCancel
 }
 
+@derive(Copy)
 pub struct OutboxModel {}
 
 impl verify.Model<OutboxState, OutboxAction> for OutboxModel {
@@ -190,6 +191,7 @@ pub enum WorkoutAction {
     FinishWorkout
 }
 
+@derive(Copy)
 pub struct WorkoutModel {}
 
 priv fn active_idx(s: WorkoutModelState) -> Option<u8> {
