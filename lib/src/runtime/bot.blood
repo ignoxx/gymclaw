@@ -1846,24 +1846,31 @@ pub fn Bot.turn(
     }
     let cards_delivered = false
     let cards_failed = false
-    for view in outcome.coach_views {
-        let had_visual = !view.cards.is_empty() || !view.edits.is_empty()
-        let res: Result<Vec<gymclaw.telegram.coach.RecordedCard>, gymclaw.error.Error> = try {
-            Result<Vec<gymclaw.telegram.coach.RecordedCard>, gymclaw.error.Error>.Ok(
-                b.coach.apply(view, .None, .None, now)?,
-            )
-        } catch {
-            e => Result<Vec<gymclaw.telegram.coach.RecordedCard>, gymclaw.error.Error>.Err(e)
-        }
-        match move res {
-            .Ok(recorded) => {
-                if !recorded.is_empty() || had_visual {
-                    cards_delivered = true
-                }
-                record_coach_cards(b.db_path, recorded, now)
+    if !outcome.failed {
+        for view in outcome.coach_views {
+            let had_visual = !view.cards.is_empty() || !view.edits.is_empty()
+            let res: Result<Vec<gymclaw.telegram.coach.RecordedCard>, gymclaw.error.Error> = try {
+                Result<Vec<gymclaw.telegram.coach.RecordedCard>, gymclaw.error.Error>.Ok(
+                    b.coach.apply(view, .None, .None, now)?,
+                )
+            } catch {
+                e => Result<Vec<gymclaw.telegram.coach.RecordedCard>, gymclaw.error.Error>.Err(e)
             }
-            .Err(_) => {
-                cards_failed = true
+            match move res {
+                .Ok(recorded) => {
+                    if !recorded.is_empty() || had_visual {
+                        cards_delivered = true
+                    }
+                    record_coach_cards(b.db_path, recorded, now)
+                }
+                .Err(e) => {
+                    cards_failed = true
+                    TurnRunner.log_event(gymclaw.json_util.to_value(CoachCardErrEvent {
+                        ev: "coach_card_err",
+                        run: outcome.run_id.clone(),
+                        error: e.message(),
+                    }))
+                }
             }
         }
     }
@@ -1902,6 +1909,13 @@ pub fn Bot.turn(
         TurnRunner.maybe_curate("curate-${last.key}", owner_texts, outcome.actions, curate_hint)
     }
     settled
+}
+
+@derive(std.Json)
+priv struct CoachCardErrEvent {
+    pub ev: str
+    pub run: str
+    pub error: str
 }
 
 @derive(Copy)
@@ -1952,7 +1966,7 @@ priv fn Bot.answer(
             }
         }
     }
-    if reply.message.is_none() && !outcome.actions.is_empty() && !ctx.cards_delivered {
+    if reply.message.is_none() && !outcome.actions.is_empty() {
         let joined = std.text.join(outcome.actions, ", ")
         let meta = gymclaw.json_util.to_value(RunMeta {
             kind: "silent_actions",
@@ -1967,19 +1981,30 @@ priv fn Bot.answer(
             delivered = false
         }
     }
-    // Never leave an owner-initiated message on read with complete silence.
-    if !ctx.background && target.is_some() && !sent_visible {
-        let fallback = if outcome.failed {
-            "Hit an error handling that — try again."
-        } else if ctx.cards_failed {
-            "Saved, but couldn't send the workout card — try texting 'card' or opening the Mini App."
-        } else if !outcome.actions.is_empty() {
-            "Done."
-        } else {
-            "Got it."
-        }
-        if !b.send_reply(outcome, fallback, .None, [], scoped_trigger, now) {
-            delivered = false
+    // Never leave an owner-initiated message on read with complete silence, and surface card render errors.
+    if !ctx.background && target.is_some() {
+        if ctx.cards_failed {
+            if !b.send_reply(
+                outcome,
+                "Saved, but couldn't send the workout card — try texting 'card' or opening the Mini App.",
+                .None,
+                [],
+                scoped_trigger,
+                now,
+            ) {
+                delivered = false
+            }
+        } else if !sent_visible {
+            let fallback = if outcome.failed {
+                "Hit an error handling that — try again."
+            } else if !outcome.actions.is_empty() {
+                "Done."
+            } else {
+                "Got it."
+            }
+            if !b.send_reply(outcome, fallback, .None, [], scoped_trigger, now) {
+                delivered = false
+            }
         }
     }
     for item in batch {
@@ -2687,5 +2712,54 @@ test "silent owner turn with no reply, reaction, or coach card sends visible fal
         let sent = BotMockTgCtrl.sent()
         assert sent.len() == 1
         assert sent[0] == "Got it."
+    }
+}
+
+test "failed owner turn sends error fallback and background silent turn stays silent" {
+    provide { std.sys.Host, gymclaw.db.sqlite.Sqlite3, BotMockTelegram(), FakeTurnRunner(true, "") } {
+        let dir = std.r#test.TempDir.with_prefix("gymclaw-bot-fail-bg-")?
+        defer { try { std.r#test.TempDir.close(move dir)? } catch { _ => {} } }
+        let path = std.path.join(dir.path(), "test.db")
+        let db = gymclaw.db.open(path)?
+        gymclaw.db.migrate(db)?
+        db.close()
+
+        let now = gymclaw.time.Ts.parse("2026-10-12T10:00:00Z", .None)?
+        let bot = Bot.new(BotConfig {
+            owner: 42,
+            db_path: path.clone(),
+            data_dir: dir.path(),
+            chat_model: "fixture",
+            audio_model: "audio",
+            started_at: now,
+        })
+        let owner_batch: Vec<Inbound> = [Inbound {
+            key: "tg-102",
+            message_id: .Some(102),
+            images: [],
+            background: false,
+            prompt: .None,
+            scoped_trigger: false,
+            owner_text: .Some("start cardio"),
+            curate_hint: false,
+        }]
+        let _ = bot.turn(owner_batch, false, now)
+        let sent = BotMockTgCtrl.sent()
+        assert sent.len() == 1
+        assert sent[0] == "Hit an error handling that — try again."
+
+        // Second turn is a silent background turn (fail_first=true only fails call 0): must stay silent.
+        let bg_batch: Vec<Inbound> = [Inbound {
+            key: "bg-1",
+            message_id: .None,
+            images: [],
+            background: true,
+            prompt: .Some("event"),
+            scoped_trigger: false,
+            owner_text: .None,
+            curate_hint: false,
+        }]
+        let _ = bot.turn(bg_batch, false, now)
+        assert BotMockTgCtrl.sent().len() == 1
     }
 }
