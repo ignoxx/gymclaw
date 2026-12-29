@@ -17,7 +17,7 @@ RUN set -eu; \
       *) echo "Unsupported architecture: $arch" >&2; exit 1 ;; \
     esac; \
     tarball="blood-${BLOOD_VERSION}-${target}.tar.gz"; \
-    curl -fsSL "https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/${tarball}" -o "/tmp/${tarball}"; \
+    curl -fsSL --retry 3 --retry-delay 2 "https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/${tarball}" -o "/tmp/${tarball}"; \
     echo "${sha}  /tmp/${tarball}" | sha256sum -c -; \
     mkdir -p /opt/blood; \
     tar -xzf "/tmp/${tarball}" -C /opt/blood; \
