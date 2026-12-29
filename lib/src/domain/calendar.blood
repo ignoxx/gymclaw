@@ -227,24 +227,11 @@ pub fn ics_utc(ts: gymclaw.time.Ts) -> str {
 
 /// Escape RFC 5545 TEXT property values (`\`, `;`, `,`, newline).
 pub fn ics_escape(s: str) -> str {
-    let out = ""
-    for i in 0..s.len() {
-        let b = s.byte(i)
-        if b == '\\' {
-            out.push("\\\\")
-        } else if b == ';' {
-            out.push("\\;")
-        } else if b == ',' {
-            out.push("\\,")
-        } else if b == '\n' {
-            out.push("\\n")
-        } else if b == '\r' {
-            // Skip CR in CRLF
-        } else {
-            out.push(s[i..(i + 1)])
-        }
-    }
-    out
+    s.replace("\\", "\\\\")
+        .replace(";", "\\;")
+        .replace(",", "\\,")
+        .replace("\r", "")
+        .replace("\n", "\\n")
 }
 
 priv fn plan_description_lines(s: gymclaw.db.models.PlannedSession) -> Vec<str> {
@@ -398,4 +385,8 @@ test "week_of, workout_name, allocation, and ICS feed generation" {
         assert ics.contains("DESCRIPTION:Bench Press")
         assert ics.contains("END:VCALENDAR\r\n")
     }
+}
+
+test "ics_escape preserves multi-byte UTF-8 without trapping" {
+    assert ics_escape("Hauptstraße 12, München; 🏋️\r\nUpper — A\\B") == "Hauptstraße 12\\, München\\; 🏋️\\nUpper — A\\\\B"
 }

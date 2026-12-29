@@ -36,12 +36,11 @@ priv fn rating_score(rating: str) -> Option<f64> {
 
 priv fn to_upper_ascii(s: str) -> str {
     let out = ""
-    for i in 0..s.len() {
-        let b = s.byte(i)
-        if b >= 'a' && b <= 'z' {
-            out.push(std.text.from_scalar((b - 32u8).to_u32()))
+    for c in s.chars() {
+        if c >= 97u32 && c <= 122u32 {
+            out.push(std.text.from_scalar(c - 32u32))
         } else {
-            out.push(s[i..(i + 1)])
+            out.push(std.text.from_scalar(c))
         }
     }
     out
@@ -1232,4 +1231,8 @@ test "polling outage and recovery alerts deduplicate and preserve history" {
         assert rec_msg.starts_with("✅")
         assert polling_alert(db, test_now(182)?)? is .None
     }
+}
+
+test "to_upper_ascii preserves multi-byte UTF-8 without trapping" {
+    assert to_upper_ascii("busy — 🏋️ café") == "BUSY — 🏋️ CAFé"
 }
