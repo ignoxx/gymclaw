@@ -91,6 +91,41 @@ priv fn parse_session_patch(
     }
 }
 
+@derive(std.Json)
+priv struct BusyIntervalDto {
+    pub start: str
+    pub end: str
+}
+
+@derive(std.Json)
+priv struct BusyPatch {
+    pub busy: Vec<BusyIntervalDto>
+}
+
+@derive(std.Json)
+priv struct WeekSetIntent {
+    pub week: str
+    pub replace_open: bool
+    pub sessions: i64
+}
+
+@derive(std.Json)
+priv struct WarningsPatch {
+    pub warnings: Vec<str>
+}
+
+@derive(std.Json)
+priv struct CrowdStatusResult {
+    pub polling: std.json.Value
+    pub sources: std.json.Value
+}
+
+@derive(std.Json)
+priv struct CrowdForecastResult {
+    pub forecast: Option<std.json.Value>
+    pub prediction: std.json.Value
+}
+
 pub fn run_get_week(
     cx: gymclaw.tools.Ctx,
     args: std.json.Value,
@@ -102,14 +137,14 @@ pub fn run_get_week(
     let start = local_midnight(week, tz)?
     let end = start.hours(7 * 24)
     let intervals = gymclaw.domain.calendar_busy.busy_intervals(cx.db, start, end)?
-    let busy: Vec<std.json.Value> = Vec.with_capacity(intervals.len())
+    let busy: Vec<BusyIntervalDto> = Vec.with_capacity(intervals.len())
     for i in 0..intervals.len() {
-        busy.push(gymclaw.json_util.obj_val([
-            ("start", gymclaw.json_util.str_val(intervals[i].start.iso())),
-            ("end", gymclaw.json_util.str_val(intervals[i].end.iso())),
-        ]))
+        busy.push(BusyIntervalDto {
+            start: intervals[i].start.iso(),
+            end: intervals[i].end.iso(),
+        })
     }
-    gymclaw.json_util.merge_objects(data, gymclaw.json_util.obj_val([("busy", gymclaw.json_util.list_val(move busy))]))
+    gymclaw.json_util.merge_objects(data, gymclaw.json_util.to_value(BusyPatch { busy: move busy }))
 }
 
 pub fn run_session_create(
@@ -155,11 +190,11 @@ pub fn run_week_set(
     }
     let week = monday_of(cx, .Some(day))?
     let week_str = std.time.format_date(week)
-    let intent = gymclaw.json_util.obj_val([
-        ("week", gymclaw.json_util.str_val(week_str)),
-        ("replace_open", gymclaw.json_util.bool_val(replace_open)),
-        ("sessions", gymclaw.json_util.i64_val(patches.len().to_i64())),
-    ])
+    let intent = gymclaw.json_util.to_value(WeekSetIntent {
+        week: week_str.clone(),
+        replace_open,
+        sessions: patches.len().to_i64(),
+    })
     let db = cx.db
     let now = cx.now
     let req_id = cx.request_id.clone()
@@ -180,7 +215,7 @@ pub fn run_week_set(
                 }
             }
         }
-        let warnings: Vec<std.json.Value> = []
+        let warnings: Vec<str> = []
         for idx in 0..patches.len() {
             let slot_req = "$req_id:slot-$idx"
             let res = gymclaw.domain.replanning.edit_session(db, .None, patches[idx], now, slot_req)?
@@ -188,7 +223,7 @@ pub fn run_week_set(
                 if d.get_view("warnings") is .Some(.List { items: ws }) {
                     for w in 0..ws.len() {
                         if ws[w].as_str() is .Some(s) {
-                            warnings.push(gymclaw.json_util.str_val(s))
+                            warnings.push(s)
                         }
                     }
                 }
@@ -196,7 +231,7 @@ pub fn run_week_set(
         }
         gymclaw.domain.replanning.commit_upcoming(db, now)?
         let data = gymclaw.domain.calendar.get_week(db, week)?
-        gymclaw.json_util.merge_objects(data, gymclaw.json_util.obj_val([("warnings", gymclaw.json_util.list_val(move warnings))]))
+        gymclaw.json_util.merge_objects(data, gymclaw.json_util.to_value(WarningsPatch { warnings: move warnings }))
     }?
 }
 
@@ -211,11 +246,7 @@ pub fn run_profile_update(
     gymclaw.domain.replanning.commit_upcoming(cx.db, cx.now)?
     let weeks = gymclaw.domain.availability.affected_weeks(cx.db, cx.now)?
     let ws = gymclaw.domain.replanning.inspect_weeks(cx.db, weeks.view_of(), cx.now)?
-    let w_vals: Vec<std.json.Value> = Vec.with_capacity(ws.len())
-    for i in 0..ws.len() {
-        w_vals.push(gymclaw.json_util.str_val(ws[i].clone()))
-    }
-    gymclaw.json_util.merge_objects(prof.to_json(), gymclaw.json_util.obj_val([("warnings", gymclaw.json_util.list_val(move w_vals))]))
+    gymclaw.json_util.merge_objects(prof.to_json(), gymclaw.json_util.to_value(WarningsPatch { warnings: move ws }))
 }
 
 pub fn run_availability_add(
@@ -285,12 +316,12 @@ pub fn run_crowd_status(
     let sh = gymclaw.domain.crowd.source_health(cx.db, cx.now)?
     let sources = match sh.get_view("sources") {
         .Some(v) => v.to_owned()
-        .None => gymclaw.json_util.null_val()
+        .None => std.json.Value.Null
     }
-    gymclaw.json_util.obj_val([
-        ("polling", move polling),
-        ("sources", move sources),
-    ])
+    gymclaw.json_util.to_value(CrowdStatusResult {
+        polling: move polling,
+        sources: move sources,
+    })
 }
 
 pub fn run_crowd_forecast(
@@ -300,15 +331,11 @@ pub fn run_crowd_forecast(
     let at_opt = gymclaw.tools.opt_str_field("crowd_forecast", args, "at")?
     let at = cx.local_opt(at_opt)? ?? cx.now
     let model = gymclaw.domain.crowd.CrowdModel.new(cx.db, cx.now)?
-    let forecast = match model.forecast(at) {
-        .Some(v) => v
-        .None => gymclaw.json_util.null_val()
-    }
     let pred = model.predict(at)
-    gymclaw.json_util.obj_val([
-        ("forecast", move forecast),
-        ("prediction", pred.json),
-    ])
+    gymclaw.json_util.to_value(CrowdForecastResult {
+        forecast: model.forecast(at),
+        prediction: pred.json,
+    })
 }
 
 pub fn run_crowd(

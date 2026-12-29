@@ -1,21 +1,36 @@
 /// Draft a whole week against persisted profile and busy-time state.
 namespace gymclaw.domain.scheduling
 
+@derive(std.Json)
+priv struct SessionDataDto {
+    pub id: str
+    pub week_id: str
+    pub status: str
+    pub start: str
+    pub end: str
+    pub prep_start: str
+    pub leave_home: str
+    pub user_locked: bool
+    pub workout_template_id: Option<str>
+    pub workout_plan: std.json.Value
+    pub follows_session_id: Option<str>
+}
+
 /// A planned session as tools and the dashboard show it.
 pub fn session_data(row: gymclaw.db.models.PlannedSession) -> std.json.Value {
-    gymclaw.json_util.obj_val([
-        ("id", gymclaw.json_util.str_val(row.id)),
-        ("week_id", gymclaw.json_util.str_val(row.week_id)),
-        ("status", gymclaw.json_util.str_val(row.status.as_str())),
-        ("start", gymclaw.json_util.str_val(row.planned_start_at.iso())),
-        ("end", gymclaw.json_util.str_val(row.planned_end_at.iso())),
-        ("prep_start", gymclaw.json_util.str_val(row.prep_start_at.iso())),
-        ("leave_home", gymclaw.json_util.str_val(row.leave_home_at.iso())),
-        ("user_locked", gymclaw.json_util.bool_val(row.user_locked)),
-        ("workout_template_id", gymclaw.json_util.opt_str_val(row.workout_template_id)),
-        ("workout_plan", row.workout_plan_json.clone()),
-        ("follows_session_id", gymclaw.json_util.opt_str_val(row.follows_session_id)),
-    ])
+    gymclaw.json_util.to_value(SessionDataDto {
+        id: row.id.clone(),
+        week_id: row.week_id.clone(),
+        status: row.status.as_str(),
+        start: row.planned_start_at.iso(),
+        end: row.planned_end_at.iso(),
+        prep_start: row.prep_start_at.iso(),
+        leave_home: row.leave_home_at.iso(),
+        user_locked: row.user_locked,
+        workout_template_id: row.workout_template_id.clone(),
+        workout_plan: row.workout_plan_json.clone(),
+        follows_session_id: row.follows_session_id.clone(),
+    })
 }
 
 pub fn interval(session: gymclaw.db.models.PlannedSession) -> gymclaw.domain.planning.Interval {
@@ -138,37 +153,49 @@ pub fn planner_inputs(
 }
 
 /// What `draft_week` added to a week.
-@derive(Eq, Show)
+@derive(Eq, Show, std.Json)
 pub struct Draft {
     pub created: Vec<str>
     pub minimum_met: bool
     pub shortfall: i64
 }
 
+@derive(std.Json)
+priv struct DraftDecodeDto {
+    pub created: Vec<str> = []
+    pub minimum_met: bool = false
+    pub shortfall: i64 = 0
+}
+
+@derive(std.Json)
+priv struct DraftWeekRequestDto {
+    pub week_start: str
+    pub template_id: Option<str>
+}
+
+@derive(std.Json)
+priv struct WeekPlannedPayloadDto {
+    pub request: DraftWeekRequestDto
+    pub result: Draft
+}
+
+@derive(std.Json)
+priv struct WeekPlannedRawPayloadDto {
+    pub request: std.json.Value
+    pub result: std.json.Value
+}
+
 pub fn Draft.to_json(d: Draft) -> std.json.Value {
-    let items: Vec<std.json.Value> = []
-    for i in 0..d.created.len() {
-        items.push(gymclaw.json_util.str_val(d.created[i]))
-    }
-    gymclaw.json_util.obj_val([
-        ("created", gymclaw.json_util.list_val(move items)),
-        ("minimum_met", gymclaw.json_util.bool_val(d.minimum_met)),
-        ("shortfall", gymclaw.json_util.i64_val(d.shortfall)),
-    ])
+    gymclaw.json_util.to_value(d)
 }
 
 pub fn Draft.from_json(v: std.json.Value) -> Draft {
-    let created: Vec<str> = []
-    if v.get_view("created") is .Some(.List { items }) {
-        for i in 0..items.len() {
-            if items[i].as_str() is .Some(s) {
-                created.push(s)
-            }
-        }
+    try {
+        let dto = std.json.decode<DraftDecodeDto>(v.encode())?
+        Draft { created: dto.created, minimum_met: dto.minimum_met, shortfall: dto.shortfall }
+    } catch {
+        _ => Draft { created: [], minimum_met: false, shortfall: 0 }
     }
-    let minimum_met = gymclaw.json_util.get_bool(v, "minimum_met") ?? false
-    let shortfall = gymclaw.json_util.get_i64(v, "shortfall") ?? 0
-    Draft { created, minimum_met, shortfall }
 }
 
 /// Fill a week with new sessions around the existing ones, none preparing before `not_before` (default `now`).
@@ -183,10 +210,10 @@ pub fn draft_week(
     fixture_signals: [gymclaw.domain.planning.SlotSignal],
 ) -> Draft needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let week_str = std.time.format_date(week_start)
-    let request = gymclaw.json_util.obj_val([
-        ("week_start", gymclaw.json_util.str_val(week_str)),
-        ("template_id", gymclaw.json_util.opt_str_val(template_id)),
-    ])
+    let request = DraftWeekRequestDto {
+        week_start: week_str.clone(),
+        template_id: template_id.clone(),
+    }
     if request_id is .Some(key) {
         let prev = db.query_opt(
             "SELECT payload_json FROM agent_event WHERE correlation_id = ?1 LIMIT 1",
@@ -252,10 +279,10 @@ pub fn draft_week(
         db,
         "planning.week_planned",
         now,
-        gymclaw.json_util.obj_val([
-            ("request", request),
-            ("result", draft.to_json()),
-        ]),
+        gymclaw.json_util.to_value(WeekPlannedPayloadDto {
+            request,
+            result: draft.clone(),
+        }),
     )?
     if request_id is .Some(key) {
         gymclaw.domain.events.set_correlation_id(db, ev.id, key)?
@@ -442,10 +469,10 @@ test "replays a key stored by an older release" {
             {"sessions":[],"created_count":0,"minimum_met":false,"shortfall":3,"choices":[]}
             """
         let now = gymclaw.time.Ts.parse("2026-10-11T12:00:00Z", .None)?
-        let payload = gymclaw.json_util.obj_val([
-            ("request", gymclaw.json_util.parse(req_str)?),
-            ("result", gymclaw.json_util.parse(res_str)?),
-        ])
+        let payload = gymclaw.json_util.to_value(WeekPlannedRawPayloadDto {
+            request: gymclaw.json_util.parse(req_str)?,
+            result: gymclaw.json_util.parse(res_str)?,
+        })
         let ev = gymclaw.domain.events.emit(db, "planning.week_planned", now, payload)?
         gymclaw.domain.events.set_correlation_id(db, ev.id, "rolling:old")?
 

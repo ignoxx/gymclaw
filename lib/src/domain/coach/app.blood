@@ -54,6 +54,86 @@ pub fn app_fixed(
     let _ = gymclaw.domain.core.emit(db, APP_VIEW, now, redraw.to_json())?
 }
 
+@derive(std.Json)
+priv struct AppLastSetDto {
+    pub id: str
+    pub exercise: str
+    pub workout_exercise_id: str
+    pub text: str
+    pub weight: f64
+    pub reps: i64
+    pub seconds: Option<i64>
+    pub meters: Option<f64>
+    pub unit: str
+    pub added: bool
+    pub per_side: bool
+    pub equipment: Option<str>
+}
+
+@derive(std.Json)
+priv struct SwapOptionDto {
+    pub id: str
+    pub name: str
+    pub source: str
+    pub muscle: Option<str>
+    pub equipment: Option<str>
+    pub svg_url: Option<str>
+    pub data: str
+}
+
+@derive(std.Json)
+priv struct AppSwapDto {
+    @std.Json(rename: "ref")
+    pub ref_id: str
+    pub exercise: str
+    pub muscle: Option<str>
+    pub equipment: Option<str>
+    pub used: Vec<str>
+    pub top: Vec<SwapOptionDto>
+    pub same: Vec<SwapOptionDto>
+    pub related: Vec<SwapOptionDto>
+    pub later: Option<str>
+    pub skip: str
+}
+
+@derive(std.Json)
+priv struct AppLiveWaitingDto {
+    pub buttons: Vec<std.json.Value>
+    pub waiting: Option<str>
+    pub swap: Option<AppSwapDto>
+    pub queue: Map<str, str>
+}
+
+@derive(std.Json)
+priv struct AppLoggerDto {
+    pub measure: str
+    pub weight: Option<f64>
+    pub reps: i64
+    pub seconds: Option<i64>
+    pub meters: Option<f64>
+    pub unit: str
+    pub added: bool
+    pub per_side: bool
+    pub reps_only: bool
+}
+
+@derive(std.Json)
+priv struct AppLiveActiveDto {
+    @std.Json(rename: "ref")
+    pub ref_id: str
+    pub buttons: Vec<std.json.Value>
+    pub target: str
+    pub swap: Option<AppSwapDto>
+    pub queue: Map<str, str>
+    pub equipment: Option<str>
+    pub logger: AppLoggerDto
+}
+
+@derive(std.Json)
+priv struct SnapshotName {
+    pub name: Option<str> = .None
+}
+
 /// The latest working set of a workout, the way the app shows and fixes it.
 pub fn app_last(
     db: gymclaw.db.sqlite.Connection,
@@ -63,10 +143,10 @@ pub fn app_last(
         "SELECT ${gymclaw.domain.workout.SET_LOG_COLS} FROM set_log WHERE set_type = 'WORKING' AND workout_exercise_id IN (SELECT id FROM workout_exercise WHERE workout_session_id = ?1) ORDER BY logged_at DESC LIMIT 1",
         [gymclaw.db.sqlite.val_text(workout_id)],
     )?
-    let .Some(r) = opt else { return gymclaw.json_util.null_val() }
+    let .Some(r) = opt else { return std.json.Value.Null }
     let set_row = gymclaw.domain.workout.read_set_log(r)?
     let .Some(row) = gymclaw.domain.workout.get_workout_exercise(db, set_row.workout_exercise_id)? else {
-        return gymclaw.json_util.null_val()
+        return std.json.Value.Null
     }
     let set_kind = gymclaw.domain.workout.kind(row).in_unit(gymclaw.domain.profile.get_profile(db)?.weight_unit)
     let cat = gymclaw.domain.illustrations.Catalog.load()?
@@ -77,23 +157,23 @@ pub fn app_last(
         }
         .None => .None
     }
-    gymclaw.json_util.obj_val([
-        ("id", gymclaw.json_util.str_val(set_row.id)),
-        ("exercise", gymclaw.json_util.str_val(gymclaw.domain.workout.name(row))),
-        ("workout_exercise_id", gymclaw.json_util.str_val(row.id)),
-        ("text", gymclaw.json_util.str_val(set_kind.set(set_row.weight, set_row.reps, set_row.seconds, set_row.meters))),
-        ("weight", gymclaw.json_util.f64_val(set_row.weight)),
-        ("reps", gymclaw.json_util.i64_val(set_row.reps)),
-        ("seconds", gymclaw.json_util.opt_i64_val(set_row.seconds)),
-        ("meters", gymclaw.json_util.opt_f64_val(set_row.meters)),
-        ("unit", gymclaw.json_util.str_val(set_kind.unit_label())),
-        ("added", gymclaw.json_util.bool_val(set_kind.load == gymclaw.domain.templates.LoadKind.Added)),
-        ("per_side", gymclaw.json_util.bool_val(set_kind.per_side)),
-        ("equipment", gymclaw.json_util.opt_str_val(equip)),
-    ])
+    gymclaw.json_util.to_value(AppLastSetDto {
+        id: set_row.id.clone(),
+        exercise: gymclaw.domain.workout.name(row),
+        workout_exercise_id: row.id.clone(),
+        text: set_kind.set(set_row.weight, set_row.reps, set_row.seconds, set_row.meters),
+        weight: set_row.weight,
+        reps: set_row.reps,
+        seconds: set_row.seconds,
+        meters: set_row.meters,
+        unit: set_kind.unit_label(),
+        added: set_kind.load == gymclaw.domain.templates.LoadKind.Added,
+        per_side: set_kind.per_side,
+        equipment: equip,
+    })
 }
 
-priv fn swap_option_to_json(r: str, o: gymclaw.domain.coach.SwapOption) -> std.json.Value {
+priv fn swap_option_dto(r: str, o: gymclaw.domain.coach.SwapOption) -> SwapOptionDto {
     let mus: Option<str> = match o.illustration {
         .Some(i) => .Some(i.primary_muscle.clone())
         .None => .None
@@ -106,33 +186,31 @@ priv fn swap_option_to_json(r: str, o: gymclaw.domain.coach.SwapOption) -> std.j
         .Some(i) => .Some(i.svg_url.clone())
         .None => .None
     }
-    gymclaw.json_util.obj_val([
-        ("id", gymclaw.json_util.str_val(o.substitute_id)),
-        ("name", gymclaw.json_util.str_val(o.name)),
-        ("source", gymclaw.json_util.str_val(o.source)),
-        ("muscle", gymclaw.json_util.opt_str_val(mus)),
-        ("equipment", gymclaw.json_util.opt_str_val(eq)),
-        ("svg_url", gymclaw.json_util.opt_str_val(svg)),
-        ("data", gymclaw.json_util.str_val("gc:sub:$r:${o.substitute_id}")),
-    ])
+    SwapOptionDto {
+        id: o.substitute_id.clone(),
+        name: o.name.clone(),
+        source: o.source.clone(),
+        muscle: mus,
+        equipment: eq,
+        svg_url: svg,
+        data: "gc:sub:$r:${o.substitute_id}",
+    }
 }
 
-priv fn app_swap(
+priv fn app_swap_dto(
     db: gymclaw.db.sqlite.Connection,
     workout_id: str,
     row: gymclaw.db.models.WorkoutExercise,
     rows: [gymclaw.db.models.WorkoutExercise],
-) -> std.json.Value needs { std.sys.Env, std.sys.Fs, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
+) -> AppSwapDto needs { std.sys.Env, std.sys.Fs, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let r = gymclaw.domain.coach.reference(row.id)
     let tiers = gymclaw.domain.coach.adapt_tiered_alternatives(db, workout_id, .Some(row.id.clone()))?
-    let top: Vec<std.json.Value> = []
-    for i in 0..tiers.top.len() { top.push(swap_option_to_json(r, tiers.top[i])) }
-    let same: Vec<std.json.Value> = []
-    for i in 0..tiers.same.len() { same.push(swap_option_to_json(r, tiers.same[i])) }
-    let related: Vec<std.json.Value> = []
-    for i in 0..tiers.related.len() { related.push(swap_option_to_json(r, tiers.related[i])) }
-    let used_vals: Vec<std.json.Value> = []
-    for i in 0..tiers.used.len() { used_vals.push(gymclaw.json_util.str_val(tiers.used[i])) }
+    let top: Vec<SwapOptionDto> = []
+    for i in 0..tiers.top.len() { top.push(swap_option_dto(r, tiers.top[i])) }
+    let same: Vec<SwapOptionDto> = []
+    for i in 0..tiers.same.len() { same.push(swap_option_dto(r, tiers.same[i])) }
+    let related: Vec<SwapOptionDto> = []
+    for i in 0..tiers.related.len() { related.push(swap_option_dto(r, tiers.related[i])) }
     let has_pend = for i in 0..rows.len() {
         if rows[i].status == gymclaw.db.models.ExerciseStatus.Pending { break true }
     } else {
@@ -144,18 +222,18 @@ priv fn app_swap(
         .None
     }
     let skip = if row.status == gymclaw.db.models.ExerciseStatus.Deferred { "gc:drop:$r" } else { "gc:next:$r" }
-    gymclaw.json_util.obj_val([
-        ("ref", gymclaw.json_util.str_val(r)),
-        ("exercise", gymclaw.json_util.str_val(gymclaw.domain.workout.name(row))),
-        ("muscle", gymclaw.json_util.opt_str_val(tiers.muscle)),
-        ("equipment", gymclaw.json_util.opt_str_val(tiers.equipment)),
-        ("used", gymclaw.json_util.list_val(move used_vals)),
-        ("top", gymclaw.json_util.list_val(move top)),
-        ("same", gymclaw.json_util.list_val(move same)),
-        ("related", gymclaw.json_util.list_val(move related)),
-        ("later", gymclaw.json_util.opt_str_val(later)),
-        ("skip", gymclaw.json_util.str_val(skip)),
-    ])
+    AppSwapDto {
+        ref_id: r,
+        exercise: gymclaw.domain.workout.name(row),
+        muscle: tiers.muscle,
+        equipment: tiers.equipment,
+        used: tiers.used,
+        top: move top,
+        same: move same,
+        related: move related,
+        later,
+        skip,
+    }
 }
 
 /// The Mini App's live card.
@@ -181,14 +259,13 @@ pub fn app_live(
     }
     let data = gymclaw.domain.workout.state(db, workout_id, now)?
     let rows = gymclaw.domain.workout.exercises(db, workout_id)?
-    let queue_pairs: Vec<(str, std.json.Value)> = []
+    let queue: Map<str, str> = Map.new()
     for i in 0..rows.len() {
         let st = rows[i].status
         if st == gymclaw.db.models.ExerciseStatus.Pending || st == gymclaw.db.models.ExerciseStatus.Deferred {
-            queue_pairs.push((rows[i].id.clone(), gymclaw.json_util.str_val("gc:now:${gymclaw.domain.coach.reference(rows[i].id)}")))
+            queue.insert(rows[i].id.clone(), "gc:now:${gymclaw.domain.coach.reference(rows[i].id)}")
         }
     }
-    let queue = gymclaw.json_util.obj_val(move queue_pairs)
     let .Some(active) = data.active_exercise else {
         let waiting: Option<gymclaw.db.models.WorkoutExercise> = .None
         for i in 0..rows.len() {
@@ -197,20 +274,20 @@ pub fn app_live(
                 break
             }
         }
-        let swap = match waiting {
-            .Some(w) => app_swap(db, workout_id, w, rows.view_of())?
-            .None => gymclaw.json_util.null_val()
+        let swap: Option<AppSwapDto> = match waiting {
+            .Some(w) => .Some(app_swap_dto(db, workout_id, w, rows.view_of())?)
+            .None => .None
         }
         let waiting_name: Option<str> = match waiting {
             .Some(w) => .Some(gymclaw.domain.workout.name(w))
             .None => .None
         }
-        return gymclaw.json_util.obj_val([
-            ("buttons", gymclaw.json_util.list_val(move buttons)),
-            ("waiting", gymclaw.json_util.opt_str_val(waiting_name)),
-            ("swap", swap),
-            ("queue", queue),
-        ])
+        return gymclaw.json_util.to_value(AppLiveWaitingDto {
+            buttons: move buttons,
+            waiting: waiting_name,
+            swap: move swap,
+            queue: move queue,
+        })
     }
     let r = gymclaw.domain.coach.reference(active.id)
     let active_row_opt: Option<gymclaw.db.models.WorkoutExercise> = .None
@@ -244,35 +321,35 @@ pub fn app_live(
         }
         .Reps => set_kind.target(active.rep_min, active.rep_max, weight ?? 0.0)
     }
-    let swap = if active.new_exercise {
-        app_swap(db, workout_id, row, rows.view_of())?
+    let swap: Option<AppSwapDto> = if active.new_exercise {
+        .Some(app_swap_dto(db, workout_id, row, rows.view_of())?)
     } else {
-        gymclaw.json_util.null_val()
+        .None
     }
     let equip: Option<str> = match active.illustration {
         .Some(i) => .Some(i.equipment.clone())
         .None => .None
     }
-    let logger = gymclaw.json_util.obj_val([
-        ("measure", gymclaw.json_util.str_val(active.measure.as_str())),
-        ("weight", gymclaw.json_util.opt_f64_val(weight)),
-        ("reps", gymclaw.json_util.i64_val(reps)),
-        ("seconds", gymclaw.json_util.opt_i64_val(active.seconds)),
-        ("meters", gymclaw.json_util.opt_f64_val(active.meters)),
-        ("unit", gymclaw.json_util.str_val(set_kind.unit_label())),
-        ("added", gymclaw.json_util.bool_val(set_kind.load == gymclaw.domain.templates.LoadKind.Added)),
-        ("per_side", gymclaw.json_util.bool_val(set_kind.per_side)),
-        ("reps_only", gymclaw.json_util.bool_val(active.bodyweight && (weight ?? 0.0) == 0.0)),
-    ])
-    gymclaw.json_util.obj_val([
-        ("ref", gymclaw.json_util.str_val(r)),
-        ("buttons", gymclaw.json_util.list_val(move buttons)),
-        ("target", gymclaw.json_util.str_val(target)),
-        ("swap", swap),
-        ("queue", queue),
-        ("equipment", gymclaw.json_util.opt_str_val(equip)),
-        ("logger", logger),
-    ])
+    let logger = AppLoggerDto {
+        measure: active.measure.as_str(),
+        weight,
+        reps,
+        seconds: active.seconds,
+        meters: active.meters,
+        unit: set_kind.unit_label(),
+        added: set_kind.load == gymclaw.domain.templates.LoadKind.Added,
+        per_side: set_kind.per_side,
+        reps_only: active.bodyweight && (weight ?? 0.0) == 0.0,
+    }
+    gymclaw.json_util.to_value(AppLiveActiveDto {
+        ref_id: r,
+        buttons: move buttons,
+        target,
+        swap: move swap,
+        queue: move queue,
+        equipment: equip,
+        logger: move logger,
+    })
 }
 
 /// Start any saved workout template directly from the Mini App.
@@ -296,7 +373,7 @@ pub fn app_start_template(
     let .Some(workout) = gymclaw.domain.workout.active_workout(db)? else {
         fail gymclaw.error.domain("NO_WORKOUT", "Workout did not start")
     }
-    let wname = gymclaw.json_util.get_str(workout.template_snapshot, "name") ?? "Workout"
+    let wname = (try { std.json.decode<SnapshotName>(workout.template_snapshot.encode())?.name } catch { _ => .None }) ?? "Workout"
     let view = gymclaw.domain.coach.acked("▶️ Started $wname", [gymclaw.domain.coach.exercise_card(db, workout.id, now)?])
     let _ = gymclaw.domain.core.emit(db, APP_VIEW, now, view.to_json())?
     view

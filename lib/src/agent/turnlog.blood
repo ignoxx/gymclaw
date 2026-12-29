@@ -167,23 +167,48 @@ pub fn redact(value: std.json.Value) -> std.json.Value {
     copy_value(value, .None, 0)
 }
 
+@derive(std.Json)
+priv struct BlobSummaryDto {
+    pub bytes: i64
+    pub sha: str
+}
+
+@derive(Copy, std.Json)
+priv struct BlobBytesDto {
+    pub bytes: i64
+}
+
+@derive(std.Json)
+priv struct ChangeRowDto {
+    pub table: str
+    pub op: str
+    pub pk: Vec<std.json.Value>
+}
+
+@derive(std.Json)
+priv struct ChangesDto {
+    pub rows: Vec<ChangeRowDto>
+    pub changeset: str
+    pub inverse: str
+}
+
 /// `cap` = (string length, nesting depth, 50 items) limits for previews; None copies everything.
 priv fn copy_value(value: std.json.Value, cap: Option<u64>, depth: u64) -> std.json.Value {
     match value {
         .Str { value: s } => {
             if is_blob_str(s) {
-                gymclaw.json_util.obj_val([
-                    ("bytes", gymclaw.json_util.i64_val(s.len().to_i64())),
-                    ("sha", gymclaw.json_util.str_val(sha(s))),
-                ])
+                gymclaw.json_util.to_value(BlobSummaryDto {
+                    bytes: s.len().to_i64(),
+                    sha: sha(s),
+                })
             } else {
                 let limit = cap ?? std.u64.MAX
-                gymclaw.json_util.str_val(scrub(s, limit))
+                std.json.Value.Str { value: scrub(s, limit) }
             }
         }
         .List { items } => {
             if cap is .Some(_) && depth > 4 {
-                return gymclaw.json_util.str_val("[deep]")
+                return std.json.Value.Str { value: "[deep]" }
             }
             let take = if cap is .Some(_) {
                 std.num.min(items.len(), 50u64)
@@ -194,11 +219,11 @@ priv fn copy_value(value: std.json.Value, cap: Option<u64>, depth: u64) -> std.j
             for i in 0..take {
                 out.push(copy_value(items[i], cap, depth + 1))
             }
-            gymclaw.json_util.list_val(move out)
+            std.json.Value.List { items: out.items }
         }
         .Object { keys, values } => {
             if cap is .Some(_) && depth > 4 {
-                return gymclaw.json_util.str_val("[deep]")
+                return std.json.Value.Str { value: "[deep]" }
             }
             let out_k: Vec<str> = Vec.with_capacity(keys.len())
             let out_v: Vec<std.json.Value> = Vec.with_capacity(values.len())
@@ -206,7 +231,7 @@ priv fn copy_value(value: std.json.Value, cap: Option<u64>, depth: u64) -> std.j
                 let k = keys[i]
                 out_k.push(k.clone())
                 if is_secret_key(k) {
-                    out_v.push(gymclaw.json_util.str_val("[redacted]"))
+                    out_v.push(std.json.Value.Str { value: "[redacted]" })
                 } else {
                     out_v.push(copy_value(values[i], cap, depth + 1))
                 }
@@ -321,7 +346,7 @@ pub fn TurnLog.log(t: TurnLog, event: std.json.Value) needs { std.sys.Clock, std
     let Some(dir) = t.dir else { return }
     let (day, ts) = utc_ts_millis()
     let keys: Vec<str> = ["ts"]
-    let values: Vec<std.json.Value> = [gymclaw.json_util.str_val(ts)]
+    let values: Vec<std.json.Value> = [std.json.Value.Str { value: ts }]
     match event {
         .Object { keys: ek, values: ev } => {
             for i in 0..ek.len() {
@@ -460,29 +485,29 @@ priv fn read_raw_bytes(addr: u64, len: u64) -> Vec<u8> needs { gymclaw.db.sqlite
 
 priv fn sqlite_val_to_json(val: u64) -> std.json.Value needs { gymclaw.db.sqlite.Sqlite3, SqliteSession } {
     if val == 0 {
-        return gymclaw.json_util.null_val()
+        return std.json.Value.Null
     }
     let kind = SqliteSession.value_type(val)
     if kind == SQLITE_NULL {
-        gymclaw.json_util.null_val()
+        std.json.Value.Null
     } else if kind == SQLITE_INTEGER {
-        gymclaw.json_util.i64_val(SqliteSession.value_int64(val))
+        std.json.Value.from_i64(SqliteSession.value_int64(val))
     } else if kind == SQLITE_FLOAT {
-        gymclaw.json_util.f64_val(SqliteSession.value_double(val))
+        std.json.Value.from_f64(SqliteSession.value_double(val))
     } else if kind == SQLITE_TEXT {
         let nbytes = SqliteSession.value_bytes(val)
         if nbytes <= 0 {
-            gymclaw.json_util.str_val("")
+            std.json.Value.Str { value: "" }
         } else {
             let n = nbytes.to_u64()
             let raw = Vec.filled<u8>(n, 0u8)
             let _ = gymclaw.db.sqlite.Sqlite3.value_copy(val, mut raw.items.slice_mut(0, n), n)
             let text = try { std.text.from_utf8(raw)? } catch { _ => "" }
-            gymclaw.json_util.str_val(text)
+            std.json.Value.Str { value: text }
         }
     } else {
         let nbytes = SqliteSession.value_bytes(val)
-        gymclaw.json_util.obj_val([("bytes", gymclaw.json_util.i64_val(nbytes.to_i64()))])
+        gymclaw.json_util.to_value(BlobBytesDto { bytes: nbytes.to_i64() })
     }
 }
 
@@ -528,7 +553,7 @@ pub fn changes(
         let _ = SqliteSession.changeset_finalize(iter)
     }
 
-    let rows: Vec<std.json.Value> = []
+    let rows: Vec<ChangeRowDto> = []
     loop {
         let nrc = SqliteSession.changeset_next(iter)
         if nrc == SQLITE_DONE {
@@ -580,20 +605,20 @@ pub fn changes(
         } else {
             "update"
         }
-        rows.push(gymclaw.json_util.obj_val([
-            ("table", gymclaw.json_util.str_val(table)),
-            ("op", gymclaw.json_util.str_val(op_str)),
-            ("pk", gymclaw.json_util.list_val(move pk_vals)),
-        ]))
+        rows.push(ChangeRowDto {
+            table,
+            op: op_str,
+            pk: move pk_vals,
+        })
     }
 
     let cs_b64 = std.enc.base64_str(cs_bytes.view_of(), std.enc.Base64.Standard)
     let inv_b64 = std.enc.base64_str(inv_bytes.view_of(), std.enc.Base64.Standard)
-    .Some(gymclaw.json_util.obj_val([
-        ("rows", gymclaw.json_util.list_val(move rows)),
-        ("changeset", gymclaw.json_util.str_val(cs_b64)),
-        ("inverse", gymclaw.json_util.str_val(inv_b64)),
-    ]))
+    .Some(gymclaw.json_util.to_value(ChangesDto {
+        rows: move rows,
+        changeset: cs_b64,
+        inverse: inv_b64,
+    }))
 }
 
 priv fn sqlite_val_to_sqlval(val: u64) -> gymclaw.db.sqlite.SqlVal needs { gymclaw.db.sqlite.Sqlite3, SqliteSession } {
@@ -791,35 +816,72 @@ pub fn rewind(
     count
 }
 
+@derive(std.Json)
+priv struct TestSecretArgs {
+    pub api_key: str
+    pub text: str
+    pub photo: str
+}
+
+@derive(std.Json)
+priv struct TestDeepFn {
+    pub arguments: str
+}
+
+@derive(std.Json)
+priv struct TestDeepCall {
+    pub function: TestDeepFn
+}
+
+@derive(std.Json)
+priv struct TestDeepMsg {
+    pub tool_calls: Vec<TestDeepCall>
+}
+
+@derive(std.Json)
+priv struct TestLogEvent {
+    pub ev: str
+    pub run: str
+    pub drop_me: Option<str>
+}
+
+@derive(std.Json)
+priv struct TestRewindEvent {
+    pub ev: str
+    pub run: str
+    pub changes: std.json.Value
+}
+
 test "redacts secrets and blobs" {
-    let args = gymclaw.json_util.obj_val([
-        ("api_key", gymclaw.json_util.str_val("x")),
-        ("text", gymclaw.json_util.str_val("Bearer abc.def sk-1234567890abcdefXYZ")),
-        ("photo", gymclaw.json_util.str_val("data:image/jpeg;base64,${std.text.repeat("A", 10)}")),
-    ])
+    let args = gymclaw.json_util.to_value(TestSecretArgs {
+        api_key: "x",
+        text: "Bearer abc.def sk-1234567890abcdefXYZ",
+        photo: "data:image/jpeg;base64,${std.text.repeat("A", 10)}",
+    })
     let cleaned = clean(args, 1000, 0)
     assert gymclaw.json_util.get_str(cleaned, "api_key") == .Some("[redacted]")
     assert gymclaw.json_util.get_str(cleaned, "text") == .Some("[redacted] [redacted]")
     let photo_obj = match cleaned.get_view("photo") {
         .Some(v) => v.to_owned()
-        .None => gymclaw.json_util.empty_obj()
+        .None => std.json.Value.Null
     }
     assert gymclaw.json_util.get_i64(photo_obj, "bytes") == .Some(33)
     assert scrub("abcdef", 4) == "abcd…[+2]"
 
     // Trajectories keep deep, long tool-call arguments whole; secrets still go.
     let prefix = std.text.repeat("x", 2000)
-    let deep = gymclaw.json_util.list_val([
-        gymclaw.json_util.obj_val([
-            ("tool_calls", gymclaw.json_util.list_val([
-                gymclaw.json_util.obj_val([
-                    ("function", gymclaw.json_util.obj_val([
-                        ("arguments", gymclaw.json_util.str_val("$prefix sk-1234567890abcdefXYZ")),
-                    ])),
-                ]),
-            ])),
-        ]),
-    ])
+    let deep_msgs: Vec<TestDeepMsg> = [
+        TestDeepMsg {
+            tool_calls: [
+                TestDeepCall {
+                    function: TestDeepFn {
+                        arguments: "$prefix sk-1234567890abcdefXYZ",
+                    },
+                },
+            ],
+        },
+    ]
+    let deep = gymclaw.json_util.to_value(deep_msgs)
     let kept_v = redact(deep)
     let kept = kept_v.encode()
     assert kept.contains(prefix)
@@ -840,14 +902,14 @@ test "turnlog writes jsonl and deduplicates blobs" {
         let tmp = std.r#test.TempDir.with_prefix("gymclaw-turnlog-")?
         defer { try { std.r#test.TempDir.close(move tmp)? } catch { _ => {} } }
         let log = TurnLog.new(.Some(tmp.path()))
-        let h1 = log.blob(gymclaw.json_util.str_val("system prompt"))
-        let h2 = log.blob(gymclaw.json_util.str_val("system prompt"))
+        let h1 = log.blob(std.json.Value.Str { value: "system prompt" })
+        let h2 = log.blob(std.json.Value.Str { value: "system prompt" })
         assert h1 == h2 && h1.len() == 12
-        log.log(gymclaw.json_util.obj_val([
-            ("ev", gymclaw.json_util.str_val("llm_input")),
-            ("run", gymclaw.json_util.str_val("r1")),
-            ("drop_me", gymclaw.json_util.null_val()),
-        ]))
+        log.log(gymclaw.json_util.to_value(TestLogEvent {
+            ev: "llm_input",
+            run: "r1",
+            drop_me: .None,
+        }))
         let events = read(tmp.path())?
         assert events.len() == 1
         assert gymclaw.json_util.get_str(events[0], "ev") == .Some("llm_input")
@@ -891,11 +953,11 @@ test "changes rewind and skip secrets" {
         assert rows_json == "[{\"table\":\"agent_note\",\"op\":\"update\",\"pk\":[1]},{\"table\":\"agent_note\",\"op\":\"insert\",\"pk\":[2]}]"
         assert !rows_json.contains("personal_calendar_state")
 
-        let events: Vec<std.json.Value> = [gymclaw.json_util.obj_val([
-            ("ev", gymclaw.json_util.str_val("tool")),
-            ("run", gymclaw.json_util.str_val("r1")),
-            ("changes", changed.clone()),
-        ])]
+        let events: Vec<std.json.Value> = [gymclaw.json_util.to_value(TestRewindEvent {
+            ev: "tool",
+            run: "r1",
+            changes: changed.clone(),
+        })]
         let undone = rewind(db, events.view_of(), "r1")?
         assert undone == 1
         let notes = db.query("SELECT text FROM agent_note", [])?

@@ -10,7 +10,7 @@ priv const DATE_ONLY_HOUR: u8 = 8u8
 /// No weigh-in for this long: the Sunday briefing asks for one. Never a separate message.
 priv const NUDGE_AFTER_DAYS: i64 = 7
 
-@derive(Eq, Show)
+@derive(Eq, Show, std.Json)
 pub struct WeighIn {
     /// The weight on the scale, 20-400 kg.
     pub kg: f64
@@ -614,21 +614,74 @@ priv fn signed(value: f64) -> str {
     if value < 0.0 { fmt_num(value) } else { "+${fmt_num(value)}" }
 }
 
-priv fn entry_data(row: gymclaw.db.models.BodyWeight, tz: time.TimeZone) -> std.json.Value {
-    gymclaw.json_util.obj_val([
-        ("id", gymclaw.json_util.str_val(row.id)),
-        ("kg", gymclaw.json_util.f64_val(row.kg)),
-        ("measured_at", gymclaw.json_util.str_val(row.measured_at.iso())),
-        ("local_date", gymclaw.json_util.str_val(gymclaw.time.local_date_str(row.measured_at, tz))),
-    ])
+@derive(std.Json)
+priv struct EntryData {
+    pub id: str
+    pub kg: f64
+    pub measured_at: str
+    pub local_date: str
 }
 
-priv fn weigh_in_json(w: WeighIn) -> std.json.Value {
-    gymclaw.json_util.obj_val([
-        ("kg", gymclaw.json_util.f64_val(w.kg)),
-        ("at", gymclaw.json_util.opt_str_val(w.at)),
-        ("photo", gymclaw.json_util.opt_str_val(w.photo)),
-    ])
+@derive(std.Json)
+priv struct IdemRequest {
+    pub operation: str
+    pub intent: std.json.Value
+}
+
+@derive(std.Json)
+priv struct IdemResult {
+    pub data: std.json.Value
+}
+
+@derive(std.Json)
+priv struct IdemEventPayload {
+    pub request: IdemRequest
+    pub result: IdemResult
+}
+
+@derive(std.Json)
+priv struct TrendData {
+    pub latest: Option<EntryData>
+    pub change_kg: Option<f64>
+    pub days_since: Option<i64>
+}
+
+@derive(std.Json)
+priv struct LogIntent {
+    pub entries: Vec<WeighIn>
+}
+
+@derive(std.Json)
+priv struct DuplicateEntry {
+    pub kg: f64
+    pub measured_at: str
+}
+
+@derive(std.Json)
+priv struct LogData {
+    pub logged: Vec<EntryData>
+    pub duplicates: Vec<DuplicateEntry>
+    pub trend: TrendData
+    pub instruction: str
+}
+
+@derive(std.Json)
+priv struct DeleteIntent {
+    pub entry_id: str
+}
+
+@derive(std.Json)
+priv struct DeleteData {
+    pub deleted: EntryData
+}
+
+priv fn entry_dto(row: gymclaw.db.models.BodyWeight, tz: time.TimeZone) -> EntryData {
+    EntryData {
+        id: row.id.clone(),
+        kg: row.kg,
+        measured_at: row.measured_at.iso(),
+        local_date: gymclaw.time.local_date_str(row.measured_at, tz),
+    }
 }
 
 /// Idempotent mutation recorded in `agent_event` (matches `domain::core::mutate`).
@@ -643,10 +696,11 @@ priv fn mutate(
     if request_id.is_empty() || request_id.len() > 200 {
         fail gymclaw.error.domain("REQUEST_ID_REQUIRED", "Mutation requires request ID (1–200 characters)")
     }
-    let request = gymclaw.json_util.obj_val([
-        ("operation", gymclaw.json_util.str_val(operation)),
-        ("intent", intent.clone()),
-    ])
+    let req_dto = IdemRequest {
+        operation: operation.clone(),
+        intent: intent.clone(),
+    }
+    let req_enc = std.json.encode(req_dto)
     let prev = conn.query_opt(
         "SELECT payload_json FROM agent_event WHERE correlation_id = ?1 LIMIT 1",
         [gymclaw.db.sqlite.val_text(request_id)],
@@ -657,31 +711,31 @@ priv fn mutate(
             .Some(v) => v.encode()
             .None => ""
         }
-        if prev_req != request.encode() {
+        if prev_req != req_enc {
             fail gymclaw.error.domain("IDEMPOTENCY_CONFLICT", "Request ID already used with different intent")
         }
         if payload.get_view("result") is .Some(v) {
             return v.to_owned()
         }
-        return gymclaw.json_util.null_val()
+        return std.json.Value.Null
     }
     let data = action()?
-    let result = gymclaw.json_util.obj_val([("data", data)])
-    let payload = gymclaw.json_util.obj_val([
-        ("request", request),
-        ("result", result.clone()),
-    ])
+    let res_dto = IdemResult { data }
+    let payload = IdemEventPayload {
+        request: move req_dto,
+        result: res_dto.clone(),
+    }
     let _ = conn.execute(
         "INSERT INTO agent_event (id, type, created_at, payload_json, handled_at, correlation_id) VALUES (?1, ?2, ?3, ?4, NULL, ?5)",
         [
             gymclaw.db.sqlite.val_text(gymclaw.db.new_id()),
             gymclaw.db.sqlite.val_text(operation),
             gymclaw.db.sqlite.val_ts(now),
-            gymclaw.db.sqlite.val_text(payload.encode()),
+            gymclaw.db.sqlite.val_text(std.json.encode(payload)),
             gymclaw.db.sqlite.val_text(request_id),
         ],
     )?
-    result
+    gymclaw.json_util.to_value(res_dto)
 }
 
 /// All weigh-ins, oldest first.
@@ -699,9 +753,7 @@ pub fn entries(conn: gymclaw.db.sqlite.Connection) -> Vec<gymclaw.db.models.Body
     out
 }
 
-/// Latest weigh-in, and the 7-day average versus the 7 days before it. Daily weight swings by 1–2 kg,
-/// so weeks are compared, not single readings. With weekly logging it's simply last vs previous.
-pub fn trend(conn: gymclaw.db.sqlite.Connection, now: gymclaw.time.Ts) -> std.json.Value needs { std.sys.Fs, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
+priv fn compute_trend(conn: gymclaw.db.sqlite.Connection, now: gymclaw.time.Ts) -> TrendData needs { std.sys.Fs, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let all = entries(conn)?
     let rows: Vec<gymclaw.db.models.BodyWeight> = []
     for i in 0..all.len() {
@@ -710,11 +762,11 @@ pub fn trend(conn: gymclaw.db.sqlite.Connection, now: gymclaw.time.Ts) -> std.js
         }
     }
     if rows.is_empty() {
-        return gymclaw.json_util.obj_val([
-            ("latest", gymclaw.json_util.null_val()),
-            ("change_kg", gymclaw.json_util.null_val()),
-            ("days_since", gymclaw.json_util.null_val()),
-        ])
+        return TrendData {
+            latest: .None,
+            change_kg: .None,
+            days_since: .None,
+        }
     }
     let latest = rows[rows.len() - 1].clone()
     let week_ago = latest.measured_at.hours(-24 * 7)
@@ -740,11 +792,17 @@ pub fn trend(conn: gymclaw.db.sqlite.Connection, now: gymclaw.time.Ts) -> std.js
     }
     let days_since = div_euclid(now.diff_secs(latest.measured_at), 86400)
     let tz = profile_tz(conn)?
-    gymclaw.json_util.obj_val([
-        ("latest", entry_data(latest, tz)),
-        ("change_kg", gymclaw.json_util.opt_f64_val(change)),
-        ("days_since", gymclaw.json_util.i64_val(days_since)),
-    ])
+    TrendData {
+        latest: .Some(entry_dto(latest, tz)),
+        change_kg: change,
+        days_since: .Some(days_since),
+    }
+}
+
+/// Latest weigh-in, and the 7-day average versus the 7 days before it. Daily weight swings by 1–2 kg,
+/// so weeks are compared, not single readings. With weekly logging it's simply last vs previous.
+pub fn trend(conn: gymclaw.db.sqlite.Connection, now: gymclaw.time.Ts) -> std.json.Value needs { std.sys.Fs, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
+    gymclaw.json_util.to_value(compute_trend(conn, now)?)
 }
 
 /// Save one or more weigh-ins (a whole backfill in one call). Same time as a saved entry: skipped as a duplicate.
@@ -757,15 +815,15 @@ pub fn log(
     if items.is_empty() {
         fail invalid("No weigh-ins given")
     }
-    let intent_items: Vec<std.json.Value> = []
+    let intent_items: Vec<WeighIn> = []
     for i in 0..items.len() {
-        intent_items.push(weigh_in_json(items[i]))
+        intent_items.push(items[i].clone())
     }
-    let intent = gymclaw.json_util.obj_val([("entries", gymclaw.json_util.list_val(move intent_items))])
+    let intent = gymclaw.json_util.to_value(LogIntent { entries: move intent_items })
     mutate(conn, "body.weight_logged", request_id, intent, now) {
         let tz = profile_tz(conn)?
-        let logged: Vec<std.json.Value> = []
-        let duplicates: Vec<std.json.Value> = []
+        let logged: Vec<EntryData> = []
+        let duplicates: Vec<DuplicateEntry> = []
         for i in 0..items.len() {
             let entry = items[i]
             let at = measured_at(entry, now, tz)?
@@ -774,10 +832,10 @@ pub fn log(
                 [gymclaw.db.sqlite.val_ts(at)],
             )?
             if exists is .Some(_) {
-                duplicates.push(gymclaw.json_util.obj_val([
-                    ("kg", gymclaw.json_util.f64_val(entry.kg)),
-                    ("measured_at", gymclaw.json_util.str_val(at.iso())),
-                ]))
+                duplicates.push(DuplicateEntry {
+                    kg: entry.kg,
+                    measured_at: at.iso(),
+                })
                 continue
             }
             let row = gymclaw.db.models.BodyWeight {
@@ -795,28 +853,27 @@ pub fn log(
                     gymclaw.db.sqlite.val_ts(row.created_at),
                 ],
             )?
-            logged.push(entry_data(row, tz))
+            logged.push(entry_dto(row, tz))
         }
-        let summary = trend(conn, now)?
+        let summary = compute_trend(conn, now)?
         let hint = if logged.is_empty() {
             "Already logged."
         } else if logged.len() == 1 {
-            let kg = gymclaw.json_util.get_f64(logged[0], "kg") ?? 0.0
-            "${fmt_num(kg)} kg logged"
+            "${fmt_num(logged[0].kg)} kg logged"
         } else {
             "${logged.len()} weigh-ins logged"
         }
         if !logged.is_empty() {
-            if gymclaw.json_util.get_f64(summary, "change_kg") is .Some(change) {
+            if summary.change_kg is .Some(change) {
                 hint.push(" · ${signed(change)} kg vs the week before")
             }
         }
-        gymclaw.json_util.obj_val([
-            ("logged", gymclaw.json_util.list_val(move logged)),
-            ("duplicates", gymclaw.json_util.list_val(move duplicates)),
-            ("trend", summary),
-            ("instruction", gymclaw.json_util.str_val(hint)),
-        ])
+        gymclaw.json_util.to_value(LogData {
+            logged: move logged,
+            duplicates: move duplicates,
+            trend: move summary,
+            instruction: move hint,
+        })
     }?
 }
 
@@ -827,7 +884,7 @@ pub fn delete(
     now: gymclaw.time.Ts,
     request_id: str,
 ) -> std.json.Value needs { std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
-    let intent = gymclaw.json_util.obj_val([("entry_id", gymclaw.json_util.str_val(entry_id))])
+    let intent = gymclaw.json_util.to_value(DeleteIntent { entry_id: entry_id.clone() })
     mutate(conn, "body.weight_deleted", request_id, intent, now) {
         let .Some(r) = conn.query_opt(
             "SELECT id, measured_at, kg, created_at FROM body_weight WHERE id = ?1",
@@ -842,32 +899,28 @@ pub fn delete(
             created_at: r.get_ts(3)?,
         }
         let tz = profile_tz(conn)?
-        let data = entry_data(row, tz)
+        let data = entry_dto(row, tz)
         let _ = conn.execute("DELETE FROM body_weight WHERE id = ?1", [gymclaw.db.sqlite.val_text(entry_id)])?
-        gymclaw.json_util.obj_val([("deleted", data)])
+        gymclaw.json_util.to_value(DeleteData { deleted: move data })
     }?
 }
 
 /// Weekly briefing line: the weight trend, a nudge when the last weigh-in is a week old, or an
 /// invitation when there is none yet. Always Some.
 pub fn briefing_line(conn: gymclaw.db.sqlite.Connection, now: gymclaw.time.Ts) -> Option<str> needs { std.sys.Fs, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
-    let summary = trend(conn, now)?
-    let kg_opt: Option<f64> = match summary.get_view("latest") {
-        .Some(latest) => gymclaw.json_util.get_f64(latest.to_owned(), "kg")
-        .None => Option<f64>.None
-    }
-    let .Some(kg) = kg_opt else {
+    let summary = compute_trend(conn, now)?
+    let .Some(latest) = summary.latest else {
         return .Some("⚖️ Snap a photo of your scale anytime and I'll track your weight.")
     }
-    let days = gymclaw.json_util.get_i64(summary, "days_since") ?? 0
+    let days = summary.days_since ?? 0
     if days >= NUDGE_AFTER_DAYS {
         return .Some("⚖️ Last weigh-in $days days ago. Send a scale photo when you get a chance.")
     }
-    let change_str = match gymclaw.json_util.get_f64(summary, "change_kg") {
+    let change_str = match summary.change_kg {
         .Some(c) => " · ${signed(c)} kg vs the week before"
         .None => ""
     }
-    .Some("⚖️ ${fmt_num(kg)} kg$change_str")
+    .Some("⚖️ ${fmt_num(latest.kg)} kg$change_str")
 }
 
 test "capture time from exif for jpeg, heic, and plain png" {

@@ -268,6 +268,19 @@ priv fn read_workout_session(r: gymclaw.db.sqlite.Row) -> gymclaw.db.models.Work
     }
 }
 
+@derive(std.Json)
+priv struct SnapshotName {
+    pub name: Option<str> = .None
+}
+
+@derive(std.Json)
+priv struct ExerciseConfig {
+    pub name: Option<str> = .None
+    pub measure: Option<str> = .None
+    pub load: Option<str> = .None
+    pub per_side: Option<bool> = .None
+}
+
 pub fn workout(conn: gymclaw.db.sqlite.Connection, workout_id: str) -> Highlights needs { gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let .Some(s_row) = conn.query_opt(
         "SELECT id, planned_session_id, template_id, template_snapshot, last_action_at, started_at, started_by_button, completed_at, status, initial_eta, final_eta, actual_duration_seconds, crowd_feedback, waited_for_equipment_count FROM workout_session WHERE id = ?1",
@@ -279,7 +292,12 @@ pub fn workout(conn: gymclaw.db.sqlite.Connection, workout_id: str) -> Highlight
     let .Some(start) = session.started_at else {
         fail gymclaw.error.domain("WORKOUT_NOT_STARTED", "Workout has no start time")
     }
-    let name = gymclaw.json_util.get_str(session.template_snapshot, "name") ?? "Workout"
+    let snap_name = try {
+        std.json.decode<SnapshotName>(session.template_snapshot.encode())?.name
+    } catch {
+        _ => .None
+    }
+    let name = snap_name ?? "Workout"
     let unit = profile_weight_unit(conn)?
 
     let lifts: Vec<Lift> = []
@@ -294,11 +312,16 @@ pub fn workout(conn: gymclaw.db.sqlite.Connection, workout_id: str) -> Highlight
     for i in 0..ex_rows.len() {
         let ex_row_id = ex_rows[i].get_str(0)?
         let exercise_id = ex_rows[i].get_str(1)?
-        let cfg = ex_rows[i].get_json(2)?
-        let ex_name = gymclaw.json_util.get_str(cfg, "name") ?? exercise_id.clone()
-        let ex_measure = Measure.parse(gymclaw.json_util.get_str(cfg, "measure") ?? "reps")
-        let ex_load = Load.parse(gymclaw.json_util.get_str(cfg, "load") ?? "external")
-        let ex_per_side = gymclaw.json_util.get_bool(cfg, "per_side") ?? false
+        let cfg_raw = ex_rows[i].get_str(2)?
+        let cfg = try {
+            std.json.decode<ExerciseConfig>(cfg_raw)?
+        } catch {
+            e => fail gymclaw.error.json(e.format())
+        }
+        let ex_name = cfg.name ?? exercise_id.clone()
+        let ex_measure = Measure.parse(cfg.measure ?? "reps")
+        let ex_load = Load.parse(cfg.load ?? "external")
+        let ex_per_side = cfg.per_side ?? false
 
         let raw_logged = conn.query(
             "SELECT id, workout_exercise_id, set_number, set_type, weight, reps, logged_at, rest_due_at, seconds, meters FROM set_log WHERE set_type = 'WORKING' AND workout_exercise_id = ?1",

@@ -36,19 +36,66 @@ priv fn validate_set(s: PastSet) -> bool {
     }
 }
 
-priv fn past_set_json(s: PastSet) -> std.json.Value {
-    let pairs: Vec<(str, std.json.Value)> = [
-        ("exercise", gymclaw.json_util.str_val(s.exercise)),
-        ("reps", gymclaw.json_util.i64_val(s.reps)),
-        ("weight", gymclaw.json_util.f64_val(s.weight)),
-    ]
-    if s.minutes is .Some(m) {
-        pairs.push(("minutes", gymclaw.json_util.f64_val(m)))
+@derive(std.Json)
+priv struct PastSetDto {
+    pub exercise: str
+    pub reps: i64
+    pub weight: f64
+    @std.Json(omit_empty)
+    pub minutes: Option<f64> = .None
+    @std.Json(omit_empty)
+    pub meters: Option<f64> = .None
+}
+
+@derive(std.Json)
+priv struct MutateRequestDto {
+    pub operation: str
+    pub intent: std.json.Value
+}
+
+@derive(std.Json)
+priv struct MutateResultDto {
+    pub data: std.json.Value
+}
+
+@derive(std.Json)
+priv struct MutatePayloadDto {
+    pub request: MutateRequestDto
+    pub result: MutateResultDto
+}
+
+@derive(std.Json)
+priv struct LogPastIntentDto {
+    pub at: str
+    pub template_id: Option<str>
+    pub sets: Vec<PastSetDto>
+}
+
+@derive(std.Json)
+priv struct OffPlanConfigDto {
+    pub id: str
+    pub name: str
+    @std.Json(omit_empty)
+    pub guide_id: Option<str> = .None
+}
+
+@derive(std.Json)
+priv struct LogPastDataDto {
+    pub workout_id: str
+    pub template_id: Option<str>
+    pub planned_session_id: Option<str>
+    pub sets: i64
+    pub summary: str
+}
+
+priv fn past_set_to_dto(s: PastSet) -> PastSetDto {
+    PastSetDto {
+        exercise: s.exercise.clone(),
+        reps: s.reps,
+        weight: s.weight,
+        minutes: s.minutes,
+        meters: s.meters,
     }
-    if s.meters is .Some(d) {
-        pairs.push(("meters", gymclaw.json_util.f64_val(d)))
-    }
-    gymclaw.json_util.obj_val(move pairs)
 }
 
 priv fn profile_tz(conn: gymclaw.db.sqlite.Connection) -> time.TimeZone needs { std.sys.Fs, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
@@ -78,10 +125,11 @@ priv fn mutate(
     if request_id.is_empty() || request_id.len() > 200 {
         fail gymclaw.error.domain("REQUEST_ID_REQUIRED", "Mutation requires request ID (1–200 characters)")
     }
-    let request = gymclaw.json_util.obj_val([
-        ("operation", gymclaw.json_util.str_val(operation)),
-        ("intent", intent.clone()),
-    ])
+    let request = MutateRequestDto {
+        operation: operation.clone(),
+        intent: intent.clone(),
+    }
+    let request_enc = std.json.encode(request)
     let prev = conn.query_opt(
         "SELECT payload_json FROM agent_event WHERE correlation_id = ?1 LIMIT 1",
         [gymclaw.db.sqlite.val_text(request_id)],
@@ -92,7 +140,7 @@ priv fn mutate(
             .Some(v) => v.encode()
             .None => ""
         }
-        if prev_req != request.encode() {
+        if prev_req != request_enc {
             fail gymclaw.error.domain("IDEMPOTENCY_CONFLICT", "Request ID already used with different intent")
         }
         if payload.get_view("result") is .Some(v) {
@@ -101,18 +149,19 @@ priv fn mutate(
         return gymclaw.json_util.null_val()
     }
     let data = action()?
-    let result = gymclaw.json_util.obj_val([("data", data)])
-    let payload = gymclaw.json_util.obj_val([
-        ("request", request),
-        ("result", result.clone()),
-    ])
+    let result_dto = MutateResultDto { data }
+    let result = gymclaw.json_util.to_value(result_dto)
+    let payload_enc = std.json.encode(MutatePayloadDto {
+        request,
+        result: result_dto,
+    })
     let _ = conn.execute(
         "INSERT INTO agent_event (id, type, created_at, payload_json, handled_at, correlation_id) VALUES (?1, ?2, ?3, ?4, NULL, ?5)",
         [
             gymclaw.db.sqlite.val_text(gymclaw.db.new_id()),
             gymclaw.db.sqlite.val_text(operation),
             gymclaw.db.sqlite.val_ts(now),
-            gymclaw.db.sqlite.val_text(payload.encode()),
+            gymclaw.db.sqlite.val_text(payload_enc),
             gymclaw.db.sqlite.val_text(request_id),
         ],
     )?
@@ -258,15 +307,15 @@ pub fn log_past(
             )
         }
     }
-    let set_vals: Vec<std.json.Value> = []
+    let set_dtos: Vec<PastSetDto> = []
     for i in 0..sets.len() {
-        set_vals.push(past_set_json(sets[i]))
+        set_dtos.push(past_set_to_dto(sets[i]))
     }
-    let intent = gymclaw.json_util.obj_val([
-        ("at", gymclaw.json_util.str_val(at.iso())),
-        ("template_id", gymclaw.json_util.opt_str_val(template_id)),
-        ("sets", gymclaw.json_util.list_val(move set_vals)),
-    ])
+    let intent = gymclaw.json_util.to_value(LogPastIntentDto {
+        at: at.iso(),
+        template_id: template_id.clone(),
+        sets: move set_dtos,
+    })
     mutate(conn, "workout.logged_past", request_id, intent, now) {
         if sets.is_empty() {
             fail gymclaw.error.domain("ARGUMENT_REQUIRED", "Pass at least one set")
@@ -466,14 +515,11 @@ pub fn log_past(
                         }
                         .None => (item.exercise.clone(), item.exercise.clone(), Option<str>.None)
                     }
-                    let cfg_pairs: Vec<(str, std.json.Value)> = [
-                        ("id", gymclaw.json_util.str_val(ex_id)),
-                        ("name", gymclaw.json_util.str_val(ex_name)),
-                    ]
-                    if guide_opt is .Some(g) {
-                        cfg_pairs.push(("guide_id", gymclaw.json_util.str_val(g)))
-                    }
-                    let cfg = gymclaw.json_util.obj_val(move cfg_pairs)
+                    let cfg_str = std.json.encode(OffPlanConfigDto {
+                        id: ex_id.clone(),
+                        name: ex_name,
+                        guide_id: guide_opt,
+                    })
                     let new_row_id = gymclaw.db.new_id()
                     let next_pos = rows.len().to_i64()
                     let _ = conn.execute(
@@ -485,7 +531,7 @@ pub fn log_past(
                             gymclaw.db.sqlite.val_int(next_pos),
                             gymclaw.db.sqlite.val_real(item.weight),
                             gymclaw.db.sqlite.val_int(default_rest),
-                            gymclaw.db.sqlite.val_text(cfg.encode()),
+                            gymclaw.db.sqlite.val_text(cfg_str),
                         ],
                     )?
                     new_row_id
@@ -601,13 +647,13 @@ pub fn log_past(
 
         let hl = gymclaw.domain.highlights.workout(conn, workout_id)?
         let summary = "${hl.name} complete · ${hl.sets} sets"
-        gymclaw.json_util.obj_val([
-            ("workout_id", gymclaw.json_util.str_val(workout_id)),
-            ("template_id", gymclaw.json_util.opt_str_val(chosen)),
-            ("planned_session_id", gymclaw.json_util.opt_str_val(planned_id)),
-            ("sets", gymclaw.json_util.i64_val(sets.len().to_i64())),
-            ("summary", gymclaw.json_util.str_val(summary)),
-        ])
+        gymclaw.json_util.to_value(LogPastDataDto {
+            workout_id,
+            template_id: chosen,
+            planned_session_id: planned_id,
+            sets: sets.len().to_i64(),
+            summary,
+        })
     }?
 }
 

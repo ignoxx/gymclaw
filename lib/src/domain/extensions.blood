@@ -342,42 +342,106 @@ priv fn When.slot(w: When) -> Slot fails { gymclaw.error.Error } {
     }
 }
 
-pub fn When.to_json(w: When) -> std.json.Value {
-    let pairs: Vec<(str, std.json.Value)> = [
-        ("on", gymclaw.json_util.str_val(w.on.as_str())),
-    ]
-    if w.at is .Some(a) {
-        pairs.push(("at", gymclaw.json_util.str_val(a)))
-    }
-    if w.day is .Some(d) {
-        pairs.push(("day", gymclaw.json_util.str_val(d.as_str())))
-    }
-    if w.date is .Some(dt) {
-        pairs.push(("date", gymclaw.json_util.str_val(dt)))
-    }
-    if w.minutes is .Some(m) {
-        pairs.push(("minutes", gymclaw.json_util.i64_val(m)))
-    }
-    if w.workout is .Some(wk) {
-        pairs.push(("workout", gymclaw.json_util.str_val(wk)))
-    }
-    gymclaw.json_util.obj_val(move pairs)
+@derive(std.Json)
+priv struct WhenJson {
+    pub on: str
+    @std.Json(omit_empty)
+    pub at: Option<str> = .None
+    @std.Json(omit_empty)
+    pub day: Option<str> = .None
+    @std.Json(omit_empty)
+    pub date: Option<str> = .None
+    @std.Json(omit_empty)
+    pub minutes: Option<i64> = .None
+    @std.Json(omit_empty)
+    pub workout: Option<str> = .None
 }
 
-pub fn When.from_json(v: std.json.Value) -> When fails { gymclaw.error.Error } {
-    let Some(on_s) = gymclaw.json_util.get_str(v, "on") else {
-        fail gymclaw.error.domain("INVALID_EXTENSION", "Trigger `when` requires `on`")
+@derive(std.Json)
+priv struct SpecJson {
+    pub when: WhenJson
+    pub instruction: str = ""
+    @std.Json(omit_empty)
+    pub message: Option<str> = .None
+    @std.Json(omit_empty)
+    pub skip_on_workout_day: Option<bool> = .None
+    @std.Json(omit_empty)
+    pub mid_workout: Option<bool> = .None
+}
+
+@derive(std.Json)
+priv struct DirectTriggerPayload {
+    pub trigger_id: i64
+    pub trigger: str
+    pub direct: bool
+    pub skipped: bool
+}
+
+priv struct DueExtra {
+    priv session_id: Option<str>
+    priv starts_at: Option<str>
+    priv workout_id: Option<str>
+    priv status: Option<str>
+}
+
+@derive(std.Json)
+priv struct TriggerEventPayload {
+    pub trigger_id: i64
+    pub trigger: str
+    pub instruction: str
+    @std.Json(omit_empty)
+    pub mid_workout: Option<bool> = .None
+    @std.Json(omit_empty)
+    pub session_id: Option<str> = .None
+    @std.Json(omit_empty)
+    pub starts_at: Option<str> = .None
+    @std.Json(omit_empty)
+    pub workout_id: Option<str> = .None
+    @std.Json(omit_empty)
+    pub status: Option<str> = .None
+}
+
+priv fn When.to_dto(w: When) -> WhenJson {
+    WhenJson {
+        on: w.on.as_str(),
+        at: w.at.clone(),
+        day: match w.day {
+            .Some(d) => .Some(d.as_str())
+            .None => .None
+        },
+        date: w.date.clone(),
+        minutes: w.minutes,
+        workout: w.workout.clone(),
     }
-    let on = Repeat.parse(on_s)?
-    let at = gymclaw.json_util.get_str(v, "at")
-    let day = match gymclaw.json_util.get_str(v, "day") {
+}
+
+priv fn When.from_dto(raw: WhenJson) -> When fails { gymclaw.error.Error } {
+    let on = Repeat.parse(raw.on)?
+    let day = match raw.day {
         .Some(ds) => Option<Day>.Some(Day.parse(ds)?)
         .None => Option<Day>.None
     }
-    let date = gymclaw.json_util.get_str(v, "date")
-    let minutes = gymclaw.json_util.get_i64(v, "minutes")
-    let workout = gymclaw.json_util.get_str(v, "workout")
-    When { on, at, day, date, minutes, workout }
+    When {
+        on,
+        at: raw.at.clone(),
+        day,
+        date: raw.date.clone(),
+        minutes: raw.minutes,
+        workout: raw.workout.clone(),
+    }
+}
+
+pub fn When.to_json(w: When) -> std.json.Value {
+    gymclaw.json_util.to_value(w.to_dto())
+}
+
+pub fn When.from_json(v: std.json.Value) -> When fails { gymclaw.error.Error } {
+    let raw = try {
+        std.json.decode<WhenJson>(v.encode())?
+    } catch {
+        _ => fail gymclaw.error.domain("INVALID_EXTENSION", "Trigger `when` requires `on`")
+    }
+    When.from_dto(raw)?
 }
 
 pub fn Spec.summary(s: Spec) -> str {
@@ -418,32 +482,29 @@ pub fn Spec.check(s: Spec) fails { gymclaw.error.Error } {
 }
 
 pub fn Spec.to_json(s: Spec) -> std.json.Value {
-    let pairs: Vec<(str, std.json.Value)> = [
-        ("when", s.when.to_json()),
-        ("instruction", gymclaw.json_util.str_val(s.instruction)),
-    ]
-    if s.message is .Some(m) {
-        pairs.push(("message", gymclaw.json_util.str_val(m)))
-    }
-    if s.skip_on_workout_day {
-        pairs.push(("skip_on_workout_day", gymclaw.json_util.bool_val(true)))
-    }
-    if s.mid_workout {
-        pairs.push(("mid_workout", gymclaw.json_util.bool_val(true)))
-    }
-    gymclaw.json_util.obj_val(move pairs)
+    gymclaw.json_util.to_value(SpecJson {
+        when: s.when.to_dto(),
+        instruction: s.instruction.clone(),
+        message: s.message.clone(),
+        skip_on_workout_day: if s.skip_on_workout_day { .Some(true) } else { .None },
+        mid_workout: if s.mid_workout { .Some(true) } else { .None },
+    })
 }
 
 pub fn Spec.from_json(v: std.json.Value) -> Spec fails { gymclaw.error.Error } {
-    let Some(when_v) = v.get_view("when") else {
-        fail gymclaw.error.domain("INVALID_EXTENSION", "Trigger spec requires `when`")
+    let raw = try {
+        std.json.decode<SpecJson>(v.encode())?
+    } catch {
+        _ => fail gymclaw.error.domain("INVALID_EXTENSION", "Trigger spec requires `when`")
     }
-    let when = When.from_json(when_v.to_owned())?
-    let instruction = gymclaw.json_util.get_str(v, "instruction") ?? ""
-    let message = gymclaw.json_util.get_str(v, "message")
-    let skip_on_workout_day = gymclaw.json_util.get_bool(v, "skip_on_workout_day") ?? false
-    let mid_workout = gymclaw.json_util.get_bool(v, "mid_workout") ?? false
-    Spec { when, instruction, message, skip_on_workout_day, mid_workout }
+    let when = When.from_dto(raw.when)?
+    Spec {
+        when,
+        instruction: raw.instruction,
+        message: raw.message,
+        skip_on_workout_day: raw.skip_on_workout_day ?? false,
+        mid_workout: raw.mid_workout ?? false,
+    }
 }
 
 @derive(Eq, Show)
@@ -788,7 +849,8 @@ pub fn fire_due_with_outbox(
         let since = if trigger.updated_at.ns > grace_start.ns { trigger.updated_at } else { grace_start }
 
         let due_keys: Vec<str> = []
-        let due_extras: Vec<std.json.Value> = []
+        let due_extras: Vec<DueExtra> = []
+        let empty_extra = DueExtra { session_id: .None, starts_at: .None, workout_id: .None, status: .None }
         let spent = false
         let yesterday = std.time.add_days(local.date, -1)
         let slot = spec.when.slot()?
@@ -798,7 +860,7 @@ pub fn fire_due_with_outbox(
                     if gymclaw.time.resolve_local(cand.year, cand.month, cand.day, time.hour, time.minute, time.second, 0, tz) is .Some(slot_ts) {
                         if since.ns <= slot_ts.ns && slot_ts.ns <= now.ns {
                             due_keys.push(format_date(cand))
-                            due_extras.push(gymclaw.json_util.empty_obj())
+                            due_extras.push(empty_extra.clone())
                         }
                     }
                 }
@@ -809,7 +871,7 @@ pub fn fire_due_with_outbox(
                         if gymclaw.time.resolve_local(cand.year, cand.month, cand.day, time.hour, time.minute, time.second, 0, tz) is .Some(slot_ts) {
                             if since.ns <= slot_ts.ns && slot_ts.ns <= now.ns {
                                 due_keys.push(format_date(cand))
-                                due_extras.push(gymclaw.json_util.empty_obj())
+                                due_extras.push(empty_extra.clone())
                             }
                         }
                     }
@@ -819,7 +881,7 @@ pub fn fire_due_with_outbox(
                 if gymclaw.time.resolve_local(date.year, date.month, date.day, time.hour, time.minute, time.second, 0, tz) is .Some(slot_ts) {
                     if since.ns <= slot_ts.ns && slot_ts.ns <= now.ns {
                         due_keys.push(format_dt(date, time))
-                        due_extras.push(gymclaw.json_util.empty_obj())
+                        due_extras.push(empty_extra.clone())
                     }
                     spent = slot_ts.secs(grace_secs).ns < now.ns
                 }
@@ -850,11 +912,12 @@ pub fn fire_due_with_outbox(
                         }
                         if match_tpl {
                             due_keys.push("$sid@${sstart.unix_secs()}")
-                            due_extras.push(gymclaw.json_util.obj_val([
-                                ("session_id", gymclaw.json_util.str_val(sid)),
-                                ("starts_at", gymclaw.json_util.str_val(sstart.iso())),
-                                ("status", gymclaw.json_util.str_val(sstat)),
-                            ]))
+                            due_extras.push(DueExtra {
+                                session_id: .Some(sid),
+                                starts_at: .Some(sstart.iso()),
+                                workout_id: .None,
+                                status: .Some(sstat),
+                            })
                         }
                     }
                 } else {
@@ -877,10 +940,12 @@ pub fn fire_due_with_outbox(
                         }
                         if match_tpl {
                             due_keys.push(wid.clone())
-                            due_extras.push(gymclaw.json_util.obj_val([
-                                ("workout_id", gymclaw.json_util.str_val(wid)),
-                                ("status", gymclaw.json_util.str_val(wstat)),
-                            ]))
+                            due_extras.push(DueExtra {
+                                session_id: .None,
+                                starts_at: .None,
+                                workout_id: .Some(wid),
+                                status: .Some(wstat),
+                            })
                         }
                     }
                 }
@@ -902,19 +967,19 @@ pub fn fire_due_with_outbox(
                     }
                     let skipped = spec.skip_on_workout_day && has_workout_today(db, now, tz)?
                     let ev_id = gymclaw.db.new_id()
-                    let payload = gymclaw.json_util.obj_val([
-                        ("trigger_id", gymclaw.json_util.i64_val(trigger.id)),
-                        ("trigger", gymclaw.json_util.str_val(trigger.name)),
-                        ("direct", gymclaw.json_util.bool_val(true)),
-                        ("skipped", gymclaw.json_util.bool_val(skipped)),
-                    ])
+                    let payload = DirectTriggerPayload {
+                        trigger_id: trigger.id,
+                        trigger: trigger.name.clone(),
+                        direct: true,
+                        skipped,
+                    }
                     let _ = db.execute(
                         "INSERT INTO agent_event (id, type, created_at, payload_json, handled_at, correlation_id) VALUES (?1, ?2, ?3, ?4, ?3, ?5)",
                         [
                             gymclaw.db.sqlite.val_text(ev_id),
                             gymclaw.db.sqlite.val_text(TRIGGER_EVENT),
                             gymclaw.db.sqlite.val_ts(now),
-                            gymclaw.db.sqlite.val_text(payload.encode()),
+                            gymclaw.db.sqlite.val_text(std.json.encode(payload)),
                             gymclaw.db.sqlite.val_text(key),
                         ],
                     )?
@@ -939,18 +1004,16 @@ pub fn fire_due_with_outbox(
                     continue
                 }
             }
-            let base_pairs: Vec<(str, std.json.Value)> = [
-                ("trigger_id", gymclaw.json_util.i64_val(trigger.id)),
-                ("trigger", gymclaw.json_util.str_val(trigger.name)),
-                ("instruction", gymclaw.json_util.str_val(spec.instruction)),
-            ]
-            if spec.mid_workout {
-                base_pairs.push(("mid_workout", gymclaw.json_util.bool_val(true)))
+            let payload = TriggerEventPayload {
+                trigger_id: trigger.id,
+                trigger: trigger.name.clone(),
+                instruction: spec.instruction.clone(),
+                mid_workout: if spec.mid_workout { .Some(true) } else { .None },
+                session_id: due_extras[di].session_id.clone(),
+                starts_at: due_extras[di].starts_at.clone(),
+                workout_id: due_extras[di].workout_id.clone(),
+                status: due_extras[di].status.clone(),
             }
-            let payload = gymclaw.json_util.merge_objects(
-                gymclaw.json_util.obj_val(move base_pairs),
-                due_extras[di],
-            )
             let ev_id = gymclaw.db.new_id()
             let _ = db.execute(
                 "INSERT INTO agent_event (id, type, created_at, payload_json, handled_at, correlation_id) VALUES (?1, ?2, ?3, ?4, NULL, ?5)",
@@ -958,7 +1021,7 @@ pub fn fire_due_with_outbox(
                     gymclaw.db.sqlite.val_text(ev_id),
                     gymclaw.db.sqlite.val_text(TRIGGER_EVENT),
                     gymclaw.db.sqlite.val_ts(now),
-                    gymclaw.db.sqlite.val_text(payload.encode()),
+                    gymclaw.db.sqlite.val_text(std.json.encode(payload)),
                     gymclaw.db.sqlite.val_text(key),
                 ],
             )?

@@ -10,7 +10,7 @@
 /// Once a resend would no longer go out (`settle_unknown`), it closes itself without asking.
 namespace gymclaw.runtime.outbox
 
-@derive(Eq, Show)
+@derive(Eq, Show, std.Json)
 pub struct Authority {
     pub configured: bool
     pub enabled: bool
@@ -30,12 +30,88 @@ pub fn Authority.state(a: Authority) -> str {
 }
 
 pub fn Authority.to_json(a: Authority) -> std.json.Value {
-    gymclaw.json_util.obj_val([
-        ("configured", gymclaw.json_util.bool_val(a.configured)),
-        ("enabled", gymclaw.json_util.bool_val(a.enabled)),
-        ("template_id", gymclaw.json_util.opt_str_val(a.template_id)),
-        ("crowd_polling_enabled", gymclaw.json_util.bool_val(a.crowd_polling_enabled)),
-    ])
+    gymclaw.json_util.to_value(a)
+}
+
+@derive(std.Json)
+priv struct DeliveryDataDto {
+    pub id: str
+    pub job_id: Option<str>
+    pub status: str
+    pub created_at: str
+    pub handled_at: Option<str>
+    pub external_message_id: Option<str>
+    pub event_id: Option<str>
+}
+
+@derive(std.Json)
+priv struct JobSuppressedPayload {
+    pub job_id: str
+    pub reason: str
+}
+
+@derive(std.Json)
+priv struct JobDuePayload {
+    pub job_id: str
+    pub session_id: Option<str>
+}
+
+@derive(std.Json)
+priv struct JobDueData {
+    pub job_id: str
+}
+
+@derive(std.Json)
+priv struct JobDueEventRef {
+    pub id: str
+    pub r#type: str
+}
+
+@derive(std.Json)
+priv struct JobDueResult {
+    pub data: JobDueData
+    pub events: Vec<JobDueEventRef>
+    pub user_message_hint: std.json.Value
+}
+
+@derive(std.Json)
+priv struct DeliverySuppressedPayload {
+    pub delivery_id: str
+    pub reason: str
+}
+
+@derive(std.Json)
+priv struct DeliveryFailedPayload {
+    pub delivery_id: str
+    pub status: i64
+    pub error: str
+}
+
+@derive(std.Json)
+priv struct DeliveryUnknownPayload {
+    pub delivery_id: str
+    pub instruction: str
+}
+
+@derive(std.Json)
+priv struct DeliverySentPayload {
+    pub delivery_id: str
+    pub message_id: str
+}
+
+@derive(std.Json)
+priv struct DeliveryChatMeta {
+    pub kind: str
+    pub delivery_id: str
+    pub session_id: Option<str>
+    pub buttons: bool
+}
+
+@derive(std.Json)
+priv struct DeliveryResolvedPayload {
+    pub delivery_id: str
+    pub outcome: str
+    pub source: str
 }
 
 /// The first template of the owner's confirmed split: what default drafts start from.
@@ -310,7 +386,7 @@ priv fn stale_reason(
             let actual = gymclaw.domain.workout.current(db, w.id, now)?
             let expected = match deliv.result_json.get_view("data") {
                 .Some(d) => d.to_owned()
-                .None => gymclaw.json_util.null_val()
+                .None => std.json.Value.Null
             }
             let keys: Vec<str> = ["status", "active_exercise", "queue", "rest_job"]
             let moved = for k in keys {
@@ -384,19 +460,19 @@ priv fn event_stale_reason(
 
 /// The delivery as tools and the CLI show it.
 pub fn delivery_data(row: gymclaw.db.models.NotificationDelivery) -> std.json.Value {
-    let handled_val = match row.handled_at {
-        .Some(ts) => gymclaw.json_util.str_val(ts.iso())
-        .None => gymclaw.json_util.null_val()
+    let handled_at: Option<str> = match row.handled_at {
+        .Some(ts) => .Some(ts.iso())
+        .None => .None
     }
-    gymclaw.json_util.obj_val([
-        ("id", gymclaw.json_util.str_val(row.id)),
-        ("job_id", gymclaw.json_util.opt_str_val(row.notification_job_id)),
-        ("status", gymclaw.json_util.str_val(row.status.as_str())),
-        ("created_at", gymclaw.json_util.str_val(row.created_at.iso())),
-        ("handled_at", handled_val),
-        ("external_message_id", gymclaw.json_util.opt_str_val(row.external_message_id)),
-        ("event_id", gymclaw.json_util.opt_str_val(row.agent_event_id)),
-    ])
+    gymclaw.json_util.to_value(DeliveryDataDto {
+        id: row.id.clone(),
+        job_id: row.notification_job_id.clone(),
+        status: row.status.as_str(),
+        created_at: row.created_at.iso(),
+        handled_at,
+        external_message_id: row.external_message_id.clone(),
+        event_id: row.agent_event_id.clone(),
+    })
 }
 
 /// Mark the event a delivery was sent for handled: the owner has it, or it no longer applies.
@@ -471,10 +547,10 @@ pub fn prepare_notification(
             db,
             "notifications.suppressed",
             now,
-            gymclaw.json_util.obj_val([
-                ("job_id", gymclaw.json_util.str_val(job.id)),
-                ("reason", gymclaw.json_util.str_val(reason)),
-            ]),
+            gymclaw.json_util.to_value(JobSuppressedPayload {
+                job_id: job.id.clone(),
+                reason: reason.clone(),
+            }),
         )?
         return .None
     }
@@ -489,25 +565,20 @@ pub fn prepare_notification(
             db,
             "notifications.due",
             now,
-            gymclaw.json_util.obj_val([
-                ("job_id", gymclaw.json_util.str_val(job.id)),
-                ("session_id", gymclaw.json_util.opt_str_val(job.planned_session_id)),
-            ]),
+            gymclaw.json_util.to_value(JobDuePayload {
+                job_id: job.id.clone(),
+                session_id: job.planned_session_id.clone(),
+            }),
         )?
         let instr = match job.payload_json.get_view("instruction") {
             .Some(iv) => iv.to_owned()
-            .None => gymclaw.json_util.null_val()
+            .None => std.json.Value.Null
         }
-        gymclaw.json_util.obj_val([
-            ("data", gymclaw.json_util.obj_val([("job_id", gymclaw.json_util.str_val(job.id))])),
-            ("events", gymclaw.json_util.list_val([
-                gymclaw.json_util.obj_val([
-                    ("id", gymclaw.json_util.str_val(event.id)),
-                    ("type", gymclaw.json_util.str_val(event.kind)),
-                ]),
-            ])),
-            ("user_message_hint", instr),
-        ])
+        gymclaw.json_util.to_value(JobDueResult {
+            data: JobDueData { job_id: job.id.clone() },
+            events: [JobDueEventRef { id: event.id.clone(), r#type: event.kind.clone() }],
+            user_message_hint: instr,
+        })
     }
     let Some(message) = gymclaw.json_util.get_str(result, "user_message_hint") else {
         return .None
@@ -615,10 +686,10 @@ priv fn suppress(
         db,
         "notifications.delivery_suppressed",
         now,
-        gymclaw.json_util.obj_val([
-            ("delivery_id", gymclaw.json_util.str_val(row.id)),
-            ("reason", gymclaw.json_util.str_val(reason)),
-        ]),
+        gymclaw.json_util.to_value(DeliverySuppressedPayload {
+            delivery_id: row.id.clone(),
+            reason: reason.clone(),
+        }),
     )?
 }
 
@@ -904,11 +975,11 @@ pub fn deliver(
                                     conn,
                                     ev_kind,
                                     now,
-                                    gymclaw.json_util.obj_val([
-                                        ("delivery_id", gymclaw.json_util.str_val(row.id)),
-                                        ("status", gymclaw.json_util.i64_val(status.to_i64())),
-                                        ("error", gymclaw.json_util.str_val(err_msg)),
-                                    ]),
+                                    gymclaw.json_util.to_value(DeliveryFailedPayload {
+                                        delivery_id: row.id.clone(),
+                                        status: status.to_i64(),
+                                        error: err_msg.clone(),
+                                    }),
                                 )?
                             }
                         }
@@ -927,10 +998,10 @@ pub fn deliver(
                             conn,
                             "notifications.delivery_unknown",
                             now,
-                            gymclaw.json_util.obj_val([
-                                ("delivery_id", gymclaw.json_util.str_val(delivery_id)),
-                                ("instruction", gymclaw.json_util.str_val("Check Telegram before explicitly resolving; do not auto-retry.")),
-                            ]),
+                            gymclaw.json_util.to_value(DeliveryUnknownPayload {
+                                delivery_id: delivery_id.clone(),
+                                instruction: "Check Telegram before explicitly resolving; do not auto-retry.",
+                            }),
                         )?
                     }?
                     fail gymclaw.error.domain(
@@ -957,10 +1028,10 @@ pub fn deliver(
                         conn,
                         "notifications.sent",
                         now,
-                        gymclaw.json_util.obj_val([
-                            ("delivery_id", gymclaw.json_util.str_val(delivery_id)),
-                            ("message_id", gymclaw.json_util.str_val("$message_id")),
-                        ]),
+                        gymclaw.json_util.to_value(DeliverySentPayload {
+                            delivery_id: delivery_id.clone(),
+                            message_id: "$message_id",
+                        }),
                     )?
                     // A session keeps one message in the chat: each step replaces the one before.
                     let replaced: Vec<i64> = match session {
@@ -972,19 +1043,19 @@ pub fn deliver(
                         )?
                         .None => []
                     }
-                    let meta = gymclaw.json_util.obj_val([
-                        ("kind", gymclaw.json_util.str_val("delivery")),
-                        ("delivery_id", gymclaw.json_util.str_val(delivery_id)),
-                        ("session_id", gymclaw.json_util.opt_str_val(session)),
-                        ("buttons", gymclaw.json_util.bool_val(has_buttons)),
-                    ])
+                    let meta_json = std.json.encode(DeliveryChatMeta {
+                        kind: "delivery",
+                        delivery_id: delivery_id.clone(),
+                        session_id: session.clone(),
+                        buttons: has_buttons,
+                    })
                     let _ = conn.execute(
                         "INSERT INTO chat_message (at, role, text, telegram_message_id, meta_json) VALUES (?1, 'bot', ?2, ?3, ?4)",
                         [
                             gymclaw.db.sqlite.val_ts(now),
                             gymclaw.db.sqlite.val_text(row.message),
                             gymclaw.db.sqlite.val_int(message_id),
-                            gymclaw.db.sqlite.val_text(meta.encode()),
+                            gymclaw.db.sqlite.val_text(meta_json),
                         ],
                     )?
                     (delivery_data(row), replaced)
@@ -1159,11 +1230,11 @@ pub fn resolve_delivery(
         db,
         "notifications.delivery_resolved",
         now,
-        gymclaw.json_util.obj_val([
-            ("delivery_id", gymclaw.json_util.str_val(row.id)),
-            ("outcome", gymclaw.json_util.str_val(outcome)),
-            ("source", gymclaw.json_util.str_val("operator_confirmation")),
-        ]),
+        gymclaw.json_util.to_value(DeliveryResolvedPayload {
+            delivery_id: row.id.clone(),
+            outcome,
+            source: "operator_confirmation",
+        }),
     )?
     delivery_data(row)
 }

@@ -13,30 +13,46 @@ pub struct Case {
 }
 
 /// Outcome of one evaluated scenario.
-@derive(Eq, Show)
+@derive(Eq, Show, std.Json)
 pub struct CaseResult {
     pub name: str
     pub passed: bool
-    pub error: Option<str>
+    @std.Json(omit_empty)
+    pub error: Option<str> = .None
     pub ms: u64
     pub cost_usd: f64
-    pub reply: Option<str>
+    @std.Json(omit_empty)
+    pub reply: Option<str> = .None
 }
 
 pub fn CaseResult.to_json(r: CaseResult) -> std.json.Value {
-    let pairs: Vec<(str, std.json.Value)> = [
-        ("name", gymclaw.json_util.str_val(r.name)),
-        ("passed", gymclaw.json_util.bool_val(r.passed)),
-    ]
-    if r.error is .Some(e) {
-        pairs.push(("error", gymclaw.json_util.str_val(e)))
-    }
-    pairs.push(("ms", gymclaw.json_util.i64_val(r.ms.to_i64())))
-    pairs.push(("cost_usd", gymclaw.json_util.f64_val(r.cost_usd)))
-    if r.reply is .Some(rep) {
-        pairs.push(("reply", gymclaw.json_util.str_val(rep)))
-    }
-    gymclaw.json_util.obj_val(move pairs)
+    gymclaw.json_util.to_value(r)
+}
+
+@derive(std.Json)
+priv struct TimezonePatch {
+    pub timezone: str
+}
+
+@derive(std.Json)
+priv struct SeedExerciseDto {
+    pub id: str
+    pub name: str
+    pub role: str
+    pub guide_id: str
+    pub working_sets: i64
+    pub rep_min: i64
+    pub rep_max: i64
+    pub target_weight: f64
+    @std.Json(omit_empty)
+    pub rest_seconds: Option<i64> = .None
+}
+
+@derive(std.Json)
+priv struct SeedTemplateDto {
+    pub id: str
+    pub name: str
+    pub exercises: Vec<SeedExerciseDto>
 }
 
 /// Built-in scenarios covering recurring agent failure modes.
@@ -121,25 +137,25 @@ priv fn seed_profile_and_push(
 ) needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let _ = gymclaw.domain.profile.update_profile(
         db,
-        gymclaw.json_util.obj_val([("timezone", gymclaw.json_util.str_val("Europe/Berlin"))]),
+        gymclaw.json_util.to_value(TimezonePatch { timezone: "Europe/Berlin" }),
     )?
-    let tpl = gymclaw.domain.templates.TemplateDef.from_json(gymclaw.json_util.obj_val([
-        ("id", gymclaw.json_util.str_val("push")),
-        ("name", gymclaw.json_util.str_val("Push")),
-        ("exercises", gymclaw.json_util.list_val([
-            gymclaw.json_util.obj_val([
-                ("id", gymclaw.json_util.str_val("bench")),
-                ("name", gymclaw.json_util.str_val("Bench press")),
-                ("role", gymclaw.json_util.str_val("press")),
-                ("guide_id", gymclaw.json_util.str_val("barbell-bench-press")),
-                ("working_sets", gymclaw.json_util.i64_val(3)),
-                ("rep_min", gymclaw.json_util.i64_val(8)),
-                ("rep_max", gymclaw.json_util.i64_val(10)),
-                ("target_weight", gymclaw.json_util.f64_val(80.0)),
-                ("rest_seconds", gymclaw.json_util.i64_val(90)),
-            ]),
-        ])),
-    ]))?
+    let tpl = gymclaw.domain.templates.TemplateDef.from_json(gymclaw.json_util.to_value(SeedTemplateDto {
+        id: "push",
+        name: "Push",
+        exercises: [
+            SeedExerciseDto {
+                id: "bench",
+                name: "Bench press",
+                role: "press",
+                guide_id: "barbell-bench-press",
+                working_sets: 3,
+                rep_min: 8,
+                rep_max: 10,
+                target_weight: 80.0,
+                rest_seconds: .Some(90),
+            },
+        ],
+    }))?
     let _ = gymclaw.domain.templates.upsert_template(db, tpl)?
     let _ = db.execute(
         "INSERT OR REPLACE INTO onboarding_state (id, completed_fingerprint, interview_json, split_json, plan_text) VALUES (1, 'eval-seeded', '{\"goal\":\"Strength\",\"routine\":\"3x/week\",\"locale\":\"Berlin\"}', '[\"push\"]', '3 sessions a week: Push')",
@@ -170,22 +186,22 @@ priv fn setup_case(
         insert_planned(db, "2026-11-09", "push", "COMMITTED", s, e)?
     } else if name == "dec13_plan_change_syncs_profile" {
         seed_profile_and_push(db)?
-        let cardio = gymclaw.domain.templates.TemplateDef.from_json(gymclaw.json_util.obj_val([
-            ("id", gymclaw.json_util.str_val("cardio")),
-            ("name", gymclaw.json_util.str_val("Cardio")),
-            ("exercises", gymclaw.json_util.list_val([
-                gymclaw.json_util.obj_val([
-                    ("id", gymclaw.json_util.str_val("treadmill")),
-                    ("name", gymclaw.json_util.str_val("Treadmill")),
-                    ("role", gymclaw.json_util.str_val("cardio")),
-                    ("guide_id", gymclaw.json_util.str_val("treadmill-running")),
-                    ("working_sets", gymclaw.json_util.i64_val(1)),
-                    ("rep_min", gymclaw.json_util.i64_val(1)),
-                    ("rep_max", gymclaw.json_util.i64_val(1)),
-                    ("target_weight", gymclaw.json_util.f64_val(0.0)),
-                ]),
-            ])),
-        ]))?
+        let cardio = gymclaw.domain.templates.TemplateDef.from_json(gymclaw.json_util.to_value(SeedTemplateDto {
+            id: "cardio",
+            name: "Cardio",
+            exercises: [
+                SeedExerciseDto {
+                    id: "treadmill",
+                    name: "Treadmill",
+                    role: "cardio",
+                    guide_id: "treadmill-running",
+                    working_sets: 1,
+                    rep_min: 1,
+                    rep_max: 1,
+                    target_weight: 0.0,
+                },
+            ],
+        }))?
         let _ = gymclaw.domain.templates.upsert_template(db, cardio)?
         push_owner_message(
             db,
@@ -419,23 +435,52 @@ priv fn eval_script_store(replies: Vec<gymclaw.agent.openrouter.ModelReply>) -> 
     std.sync.Shared.new(std.sync.Mutex.new(EvalScriptState { replies: replies.clone(), cursor: 0 }))
 }
 
+@derive(std.Json)
+priv struct EvalToolFn {
+    pub name: str
+    pub arguments: str
+}
+
+@derive(std.Json)
+priv struct EvalToolCall {
+    pub id: str
+    pub r#type: str
+    pub function: EvalToolFn
+}
+
+@derive(std.Json)
+priv struct EvalAssistantMsg {
+    pub role: str
+    pub tool_calls: Vec<EvalToolCall>
+}
+
+@derive(std.Json)
+priv struct EvalReplyMessage {
+    pub text: str
+}
+
+@derive(std.Json)
+priv struct EvalReplyArgs {
+    pub message: EvalReplyMessage
+}
+
 priv fn reply_call(args: std.json.Value) -> gymclaw.agent.openrouter.ModelReply {
     let def = gymclaw.agent.openrouter.ModelReply.default()
     let u = gymclaw.agent.openrouter.Usage.default()
     gymclaw.agent.openrouter.ModelReply {
-        message: gymclaw.json_util.obj_val([
-            ("role", gymclaw.json_util.str_val("assistant")),
-            ("tool_calls", gymclaw.json_util.list_val([
-                gymclaw.json_util.obj_val([
-                    ("id", gymclaw.json_util.str_val("call-reply")),
-                    ("type", gymclaw.json_util.str_val("function")),
-                    ("function", gymclaw.json_util.obj_val([
-                        ("name", gymclaw.json_util.str_val("reply")),
-                        ("arguments", gymclaw.json_util.str_val(args.encode())),
-                    ])),
-                ]),
-            ])),
-        ]),
+        message: gymclaw.json_util.to_value(EvalAssistantMsg {
+            role: "assistant",
+            tool_calls: [
+                EvalToolCall {
+                    id: "call-reply",
+                    r#type: "function",
+                    function: EvalToolFn {
+                        name: "reply",
+                        arguments: args.encode(),
+                    },
+                },
+            ],
+        }),
         finish_reason: .Some("stop"),
         usage: gymclaw.agent.openrouter.Usage {
             input: u.input,
@@ -477,11 +522,11 @@ priv layer EvalScripted(replies: Vec<gymclaw.agent.openrouter.ModelReply>): gymc
 
 test "eval harness grades passing and failing cases deterministically" {
     provide { std.sys.Host, gymclaw.db.sqlite.Sqlite3, gymclaw.agent.turnlog.SqliteSession, gymclaw.providers.photo.LibHeif } {
-        provide { EvalScripted([reply_call(gymclaw.json_util.obj_val([
-            ("message", gymclaw.json_util.obj_val([
-                ("text", gymclaw.json_util.str_val("Great goal! Which days of the week work best for you?")),
-            ])),
-        ]))]) } {
+        provide { EvalScripted([reply_call(gymclaw.json_util.to_value(EvalReplyArgs {
+            message: EvalReplyMessage {
+                text: "Great goal! Which days of the week work best for you?",
+            },
+        }))]) } {
             let res = run_suite("test-model", .Some("onboarding_no_raw_json"))?
             assert res.len() == 1
             assert res[0].passed
@@ -496,11 +541,11 @@ test "eval harness grades passing and failing cases deterministically" {
         }
 
         // A noisy background wake must fail the grader.
-        provide { EvalScripted([reply_call(gymclaw.json_util.obj_val([
-            ("message", gymclaw.json_util.obj_val([
-                ("text", gymclaw.json_util.str_val("Just checking in, nothing changed!")),
-            ])),
-        ]))]) } {
+        provide { EvalScripted([reply_call(gymclaw.json_util.to_value(EvalReplyArgs {
+            message: EvalReplyMessage {
+                text: "Just checking in, nothing changed!",
+            },
+        }))]) } {
             let noisy = run_suite("test-model", .Some("no_valueless_wake"))?
             assert noisy.len() == 1 && !noisy[0].passed
             let err = noisy[0].error ?? ""

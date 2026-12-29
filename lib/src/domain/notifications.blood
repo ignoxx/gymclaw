@@ -1,6 +1,18 @@
 /// Durable session reminders. The runtime scheduler fires them.
 namespace gymclaw.domain.notifications
 
+@derive(std.Json)
+priv struct SessionJobPayload {
+    pub session_id: str
+    pub revision: i64
+    pub instruction: str
+}
+
+@derive(std.Json)
+priv struct RemindersPatchDto {
+    pub session_reminders: Vec<str>
+}
+
 priv struct JobSpec {
     reminder: gymclaw.db.models.SessionReminder
     kind: gymclaw.db.models.JobKind
@@ -140,11 +152,11 @@ pub fn schedule_session_jobs(
         if already {
             continue
         }
-        let payload = gymclaw.json_util.obj_val([
-            ("session_id", gymclaw.json_util.str_val(session.id)),
-            ("revision", gymclaw.json_util.i64_val(session.source_revision)),
-            ("instruction", gymclaw.json_util.str_val(spec.message)),
-        ])
+        let payload_str = std.json.encode(SessionJobPayload {
+            session_id: session.id.clone(),
+            revision: session.source_revision,
+            instruction: spec.message.clone(),
+        })
         let _ = db.execute(
             "INSERT INTO notification_job (id, kind, workout_session_id, planned_session_id, set_log_id, due_at, status, payload_json, handled_at) VALUES (?1, ?2, NULL, ?3, NULL, ?4, 'PENDING', ?5, NULL)",
             [
@@ -152,7 +164,7 @@ pub fn schedule_session_jobs(
                 gymclaw.db.sqlite.val_text(spec.kind.as_str()),
                 gymclaw.db.sqlite.val_text(session.id),
                 gymclaw.db.sqlite.val_ts(spec.due_at),
-                gymclaw.db.sqlite.val_text(payload.encode()),
+                gymclaw.db.sqlite.val_text(payload_str),
             ],
         )?
     }
@@ -206,14 +218,9 @@ test "schedule_session_jobs reconciles revisions, reminders, and blocks" {
         // Enable all 3 reminders -> creates GET_READY and SESSION_START alongside LEAVE.
         let _ = gymclaw.domain.profile.update_profile(
             db,
-            gymclaw.json_util.obj_val([(
-                "session_reminders",
-                gymclaw.json_util.list_val([
-                    gymclaw.json_util.str_val("get_ready"),
-                    gymclaw.json_util.str_val("leave"),
-                    gymclaw.json_util.str_val("start"),
-                ]),
-            )]),
+            gymclaw.json_util.to_value(RemindersPatchDto {
+                session_reminders: ["get_ready", "leave", "start"],
+            }),
         )?
         schedule_session_jobs(db, session, now)?
         assert db.query_i64("SELECT count(*) FROM notification_job WHERE planned_session_id = 'sess-1' AND status = 'PENDING'", [])? == 3

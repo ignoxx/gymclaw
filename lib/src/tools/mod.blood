@@ -238,15 +238,33 @@ pub struct ToolDef {
     pub schema: std.json.Value
 }
 
+@derive(std.Json)
+priv struct OpenAiFunction {
+    pub name: str
+    pub description: str
+    pub parameters: std.json.Value
+}
+
+@derive(std.Json)
+priv struct OpenAiToolSpec {
+    pub r#type: str
+    pub function: OpenAiFunction
+}
+
+@derive(std.Json)
+priv struct SchemaDescOnly {
+    pub description: Option<str> = .None
+}
+
 pub fn openai_spec(t: ToolDef) -> std.json.Value {
-    gymclaw.json_util.obj_val([
-        ("type", gymclaw.json_util.str_val("function")),
-        ("function", gymclaw.json_util.obj_val([
-            ("name", gymclaw.json_util.str_val(t.name)),
-            ("description", gymclaw.json_util.str_val(t.description)),
-            ("parameters", t.schema.clone()),
-        ])),
-    ])
+    gymclaw.json_util.to_value(OpenAiToolSpec {
+        r#type: "function",
+        function: OpenAiFunction {
+            name: t.name.clone(),
+            description: t.description.clone(),
+            parameters: t.schema.clone(),
+        },
+    })
 }
 
 pub fn all() -> Vec<ToolDef> {
@@ -437,7 +455,8 @@ priv fn usage(schema: std.json.Value, depth: u64) -> str {
                 let field = keys[i]
                 let spec = values[i]
                 let need = if req.contains(field) { "required" } else { "optional" }
-                let desc = match gymclaw.json_util.get_str(spec, "description") {
+                let desc_opt = try { std.json.decode<SchemaDescOnly>(spec.encode())?.description } catch { _ => .None }
+                let desc = match desc_opt {
                     .Some(d) => ": ${d.replace("\n", " ")}"
                     .None => ""
                 }

@@ -408,6 +408,11 @@ pub fn Scheduler.fire_due(
     }
 }
 
+@derive(std.Json)
+priv struct WeeklyRanPayload {
+    pub week_start: str
+}
+
 /// Run `ticks.weekly` once per week, on Sunday from 23:00 profile-local (late, so a Sunday evening
 /// workout makes the recap; a restart before midnight still catches up), then wake the agent for
 /// its weekly review (`weekly.announce`); the recap follows it (`weekly.release_recap`).
@@ -439,7 +444,7 @@ pub fn weekly_if_due(
             db,
             "runtime.weekly_ran",
             now,
-            gymclaw.json_util.obj_val([("week_start", gymclaw.json_util.str_val(week))]),
+            gymclaw.json_util.to_value(WeeklyRanPayload { week_start: week.clone() }),
         )?
     }?
     true
@@ -601,7 +606,7 @@ test "weekly waits for sunday night" {
             db,
             "runtime.weekly_ran",
             now,
-            gymclaw.json_util.obj_val([("week_start", gymclaw.json_util.str_val("2026-10-19"))]),
+            gymclaw.json_util.to_value(WeeklyRanPayload { week_start: "2026-10-19" }),
         )?
         assert !weekly_if_due(db, now)?
     }

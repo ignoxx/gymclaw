@@ -172,137 +172,151 @@ pub shareable service Telegram {
     fn download(file_id: str) -> Vec<u8> fails { gymclaw.error.Error }
 }
 
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq, Show, std.Json)
 pub struct User {
     pub id: i64
 }
 
 pub fn User.from_json(v: std.json.Value) -> User fails { gymclaw.error.Error } {
-    let Some(id) = gymclaw.json_util.get_i64(v, "id") else {
-        fail gymclaw.error.json("telegram User missing id")
+    try {
+        std.json.decode<User>(v.encode())?
+    } catch {
+        _ => fail gymclaw.error.json("telegram User missing id")
     }
-    User { id }
 }
 
-@derive(Eq, Show)
+@derive(Eq, Show, std.Json)
 pub struct Chat {
     pub id: i64
+    @std.Json(rename: "type")
     pub kind: str
 }
 
 pub fn Chat.from_json(v: std.json.Value) -> Chat fails { gymclaw.error.Error } {
-    let Some(id) = gymclaw.json_util.get_i64(v, "id") else {
-        fail gymclaw.error.json("telegram Chat missing id")
+    try {
+        std.json.decode<Chat>(v.encode())?
+    } catch {
+        _ => fail gymclaw.error.json("telegram Chat missing id or type")
     }
-    let Some(kind) = gymclaw.json_util.get_str(v, "type") else {
-        fail gymclaw.error.json("telegram Chat missing type")
-    }
-    Chat { id, kind }
 }
 
-@derive(Eq, Show)
+@derive(Eq, Show, std.Json)
 pub struct PhotoSize {
     pub file_id: str
     pub file_unique_id: str
-    pub width: i64
+    pub width: i64 = 0
 }
 
 pub fn PhotoSize.from_json(v: std.json.Value) -> PhotoSize fails { gymclaw.error.Error } {
-    let Some(file_id) = gymclaw.json_util.get_str(v, "file_id") else {
-        fail gymclaw.error.json("telegram PhotoSize missing file_id")
+    try {
+        std.json.decode<PhotoSize>(v.encode())?
+    } catch {
+        _ => fail gymclaw.error.json("telegram PhotoSize missing file_id or file_unique_id")
     }
-    let Some(file_unique_id) = gymclaw.json_util.get_str(v, "file_unique_id") else {
-        fail gymclaw.error.json("telegram PhotoSize missing file_unique_id")
-    }
-    let width = gymclaw.json_util.get_i64(v, "width") ?? 0
-    PhotoSize { file_id, file_unique_id, width }
 }
 
-@derive(Eq, Show)
+@derive(Eq, Show, std.Json)
 pub struct Document {
     pub file_id: str
     pub file_unique_id: str
-    pub file_name: Option<str>
-    pub mime_type: Option<str>
+    pub file_name: Option<str> = .None
+    pub mime_type: Option<str> = .None
 }
 
 pub fn Document.from_json(v: std.json.Value) -> Document fails { gymclaw.error.Error } {
-    let Some(file_id) = gymclaw.json_util.get_str(v, "file_id") else {
-        fail gymclaw.error.json("telegram Document missing file_id")
+    try {
+        std.json.decode<Document>(v.encode())?
+    } catch {
+        _ => fail gymclaw.error.json("telegram Document missing file_id or file_unique_id")
     }
-    let Some(file_unique_id) = gymclaw.json_util.get_str(v, "file_unique_id") else {
-        fail gymclaw.error.json("telegram Document missing file_unique_id")
-    }
-    let file_name = gymclaw.json_util.get_str(v, "file_name")
-    let mime_type = gymclaw.json_util.get_str(v, "mime_type")
-    Document { file_id, file_unique_id, file_name, mime_type }
 }
 
 /// A voice note or an audio file.
-@derive(Eq, Show)
+@derive(Eq, Show, std.Json)
 pub struct Audio {
     pub file_id: str
-    pub duration: i64
-    pub mime_type: Option<str>
+    pub duration: i64 = 0
+    pub mime_type: Option<str> = .None
 }
 
 pub fn Audio.from_json(v: std.json.Value) -> Audio fails { gymclaw.error.Error } {
-    let Some(file_id) = gymclaw.json_util.get_str(v, "file_id") else {
-        fail gymclaw.error.json("telegram Audio missing file_id")
+    try {
+        std.json.decode<Audio>(v.encode())?
+    } catch {
+        _ => fail gymclaw.error.json("telegram Audio missing file_id")
     }
-    let duration = gymclaw.json_util.get_i64(v, "duration") ?? 0
-    let mime_type = gymclaw.json_util.get_str(v, "mime_type")
-    Audio { file_id, duration, mime_type }
 }
 
 /// One reaction; only emoji ones carry `emoji` (custom emoji and paid stars don't).
-@derive(Eq, Show)
+@derive(Eq, Show, std.Json)
 pub struct Reaction {
-    pub emoji: Option<str>
+    pub emoji: Option<str> = .None
 }
 
 pub fn Reaction.from_json(v: std.json.Value) -> Reaction {
-    Reaction { emoji: gymclaw.json_util.get_str(v, "emoji") }
+    try {
+        std.json.decode<Reaction>(v.encode())?
+    } catch {
+        _ => Reaction { emoji: .None }
+    }
 }
 
 /// The owner changed their reactions on a message: `new_reaction` is the full set now.
-@derive(Eq, Show)
+@derive(Eq, Show, std.Json)
 pub struct MessageReaction {
     pub chat: Chat
     pub message_id: i64
-    pub user: Option<User>
-    pub new_reaction: Vec<Reaction>
+    pub user: Option<User> = .None
+    pub new_reaction: Vec<Reaction> = []
 }
 
 pub fn MessageReaction.from_json(v: std.json.Value) -> MessageReaction fails { gymclaw.error.Error } {
-    let Some(chat_v) = v.get_view("chat") else {
-        fail gymclaw.error.json("telegram MessageReaction missing chat")
+    try {
+        std.json.decode<MessageReaction>(v.encode())?
+    } catch {
+        e => fail gymclaw.error.json("telegram MessageReaction invalid: ${e.format()}")
     }
-    let chat = Chat.from_json(chat_v.to_owned())?
-    let Some(message_id) = gymclaw.json_util.get_i64(v, "message_id") else {
-        fail gymclaw.error.json("telegram MessageReaction missing message_id")
-    }
-    let user: Option<User> = match v.get_view("user") {
-        .Some(uv) => {
-            match uv {
-                .Null => .None
-                _ => .Some(User.from_json(uv.to_owned())?)
+}
+
+@derive(std.Json)
+priv struct MessageWire {
+    pub message_id: i64
+    pub from: Option<User> = .None
+    pub chat: Chat
+    pub text: Option<str> = .None
+    pub caption: Option<str> = .None
+    pub photo: Option<Vec<PhotoSize>> = .None
+    pub document: Option<Document> = .None
+    pub voice: Option<Audio> = .None
+    pub audio: Option<Audio> = .None
+    pub reply_to_message: Option<std.json.Value> = .None
+    pub media_group_id: Option<str> = .None
+}
+
+priv fn MessageWire.into_message(move w: MessageWire) -> Message fails { gymclaw.error.Error } {
+    let reply_to_message: Option<Box<Message>> = match w.reply_to_message {
+        .Some(rv) => {
+            if rv.is_null() {
+                .None
+            } else {
+                .Some(Box.new(Message.from_json(rv)?))
             }
         }
         .None => .None
     }
-    let new_reaction: Vec<Reaction> = []
-    if v.get_view("new_reaction") is .Some(rv) {
-        match rv {
-            .List { items } => {
-                for i in 0..items.len() {
-                    new_reaction.push(Reaction.from_json(items[i].clone()))
-                }
-            }
-            _ => {}
-        }
+    Message {
+        message_id: w.message_id,
+        from: w.from,
+        chat: w.chat,
+        text: w.text,
+        caption: w.caption,
+        photo: w.photo,
+        document: w.document,
+        voice: w.voice,
+        audio: w.audio,
+        reply_to_message,
+        media_group_id: w.media_group_id,
     }
-    MessageReaction { chat, message_id, user, new_reaction }
 }
 
 @derive(Eq, Show)
@@ -334,92 +348,28 @@ pub fn Message.body(m: Message) -> Option<str> {
 }
 
 pub fn Message.from_json(v: std.json.Value) -> Message fails { gymclaw.error.Error } {
-    let Some(message_id) = gymclaw.json_util.get_i64(v, "message_id") else {
-        fail gymclaw.error.json("telegram Message missing message_id")
+    let wire = try {
+        std.json.decode<MessageWire>(v.encode())?
+    } catch {
+        e => fail gymclaw.error.json("telegram Message invalid: ${e.format()}")
     }
-    let Some(chat_v) = v.get_view("chat") else {
-        fail gymclaw.error.json("telegram Message missing chat")
-    }
-    let chat = Chat.from_json(chat_v.to_owned())?
-    let from: Option<User> = match v.get_view("from") {
-        .Some(uv) => {
-            match uv {
-                .Null => .None
-                _ => .Some(User.from_json(uv.to_owned())?)
-            }
-        }
+    wire.into_message()?
+}
+
+@derive(std.Json)
+priv struct CallbackQueryWire {
+    pub id: str
+    pub from: User
+    pub message: Option<MessageWire> = .None
+    pub data: Option<str> = .None
+}
+
+priv fn CallbackQueryWire.into_callback_query(move w: CallbackQueryWire) -> CallbackQuery fails { gymclaw.error.Error } {
+    let message: Option<Message> = match w.message {
+        .Some(mw) => .Some(mw.into_message()?)
         .None => .None
     }
-    let text = gymclaw.json_util.get_str(v, "text")
-    let caption = gymclaw.json_util.get_str(v, "caption")
-    let photo: Option<Vec<PhotoSize>> = match v.get_view("photo") {
-        .Some(pv) => {
-            match pv {
-                .List { items } => {
-                    let list: Vec<PhotoSize> = []
-                    for i in 0..items.len() {
-                        list.push(PhotoSize.from_json(items[i].clone())?)
-                    }
-                    .Some(move list)
-                }
-                _ => .None
-            }
-        }
-        .None => .None
-    }
-    let document: Option<Document> = match v.get_view("document") {
-        .Some(dv) => {
-            match dv {
-                .Null => .None
-                _ => .Some(Document.from_json(dv.to_owned())?)
-            }
-        }
-        .None => .None
-    }
-    let voice: Option<Audio> = match v.get_view("voice") {
-        .Some(vv) => {
-            match vv {
-                .Null => .None
-                _ => .Some(Audio.from_json(vv.to_owned())?)
-            }
-        }
-        .None => .None
-    }
-    let audio: Option<Audio> = match v.get_view("audio") {
-        .Some(av) => {
-            match av {
-                .Null => .None
-                _ => .Some(Audio.from_json(av.to_owned())?)
-            }
-        }
-        .None => .None
-    }
-    let reply_to_message: Option<Box<Message>> = match v.get_view("reply_to_message") {
-        .Some(rv) => {
-            match rv {
-                .Null => .None
-                _ => {
-                    let inner = Message.from_json(rv.to_owned())?
-                    .Some(Box.new(move inner))
-                }
-            }
-        }
-        .None => .None
-    }
-    let media_group_id = gymclaw.json_util.get_str(v, "media_group_id")
-    Message {
-        message_id,
-        from,
-        chat,
-        text,
-        caption,
-        photo,
-        document,
-        voice,
-        audio,
-        reply_to_message,
-        media_group_id,
-    }
+    CallbackQuery { id: w.id, from: w.from, message, data: w.data }
 }
 
 @derive(Eq, Show)
@@ -431,24 +381,37 @@ pub struct CallbackQuery {
 }
 
 pub fn CallbackQuery.from_json(v: std.json.Value) -> CallbackQuery fails { gymclaw.error.Error } {
-    let Some(id) = gymclaw.json_util.get_str(v, "id") else {
-        fail gymclaw.error.json("telegram CallbackQuery missing id")
+    let wire = try {
+        std.json.decode<CallbackQueryWire>(v.encode())?
+    } catch {
+        e => fail gymclaw.error.json("telegram CallbackQuery invalid: ${e.format()}")
     }
-    let Some(from_v) = v.get_view("from") else {
-        fail gymclaw.error.json("telegram CallbackQuery missing from")
-    }
-    let from = User.from_json(from_v.to_owned())?
-    let message: Option<Message> = match v.get_view("message") {
-        .Some(mv) => {
-            match mv {
-                .Null => .None
-                _ => .Some(Message.from_json(mv.to_owned())?)
-            }
-        }
+    wire.into_callback_query()?
+}
+
+@derive(std.Json)
+priv struct UpdateWire {
+    pub update_id: i64
+    pub message: Option<MessageWire> = .None
+    pub callback_query: Option<CallbackQueryWire> = .None
+    pub message_reaction: Option<MessageReaction> = .None
+}
+
+priv fn UpdateWire.into_update(move w: UpdateWire) -> Update fails { gymclaw.error.Error } {
+    let message: Option<Message> = match w.message {
+        .Some(mw) => .Some(mw.into_message()?)
         .None => .None
     }
-    let data = gymclaw.json_util.get_str(v, "data")
-    CallbackQuery { id, from, message, data }
+    let callback_query: Option<CallbackQuery> = match w.callback_query {
+        .Some(cw) => .Some(cw.into_callback_query()?)
+        .None => .None
+    }
+    Update {
+        update_id: w.update_id,
+        message,
+        callback_query,
+        message_reaction: w.message_reaction,
+    }
 }
 
 @derive(Eq, Show)
@@ -460,48 +423,23 @@ pub struct Update {
 }
 
 pub fn Update.from_json(v: std.json.Value) -> Update fails { gymclaw.error.Error } {
-    let Some(update_id) = gymclaw.json_util.get_i64(v, "update_id") else {
-        fail gymclaw.error.json("telegram Update missing update_id")
+    let wire = try {
+        std.json.decode<UpdateWire>(v.encode())?
+    } catch {
+        e => fail gymclaw.error.json("telegram Update invalid: ${e.format()}")
     }
-    let message: Option<Message> = match v.get_view("message") {
-        .Some(mv) => {
-            match mv {
-                .Null => .None
-                _ => .Some(Message.from_json(mv.to_owned())?)
-            }
-        }
-        .None => .None
-    }
-    let callback_query: Option<CallbackQuery> = match v.get_view("callback_query") {
-        .Some(cv) => {
-            match cv {
-                .Null => .None
-                _ => .Some(CallbackQuery.from_json(cv.to_owned())?)
-            }
-        }
-        .None => .None
-    }
-    let message_reaction: Option<MessageReaction> = match v.get_view("message_reaction") {
-        .Some(rv) => {
-            match rv {
-                .Null => .None
-                _ => .Some(MessageReaction.from_json(rv.to_owned())?)
-            }
-        }
-        .None => .None
-    }
-    Update { update_id, message, callback_query, message_reaction }
+    wire.into_update()?
 }
 
 pub fn parse_updates_json(v: std.json.Value) -> Vec<Update> fails { gymclaw.error.Error } {
-    let out: Vec<Update> = []
-    match v {
-        .List { items } => {
-            for i in 0..items.len() {
-                out.push(Update.from_json(items[i].clone())?)
-            }
-        }
+    let wires = try {
+        std.json.decode<Vec<UpdateWire>>(v.encode())?
+    } catch {
         _ => fail gymclaw.error.json("telegram getUpdates result is not a JSON array")
+    }
+    let out: Vec<Update> = []
+    for w in move wires {
+        out.push(w.into_update()?)
     }
     out
 }

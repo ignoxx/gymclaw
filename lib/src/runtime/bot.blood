@@ -495,6 +495,168 @@ priv fn Bot.send_chunks(
     (sent, .None)
 }
 
+@derive(std.Json)
+priv struct KindMeta {
+    pub kind: str
+}
+
+@derive(std.Json)
+priv struct ButtonMeta {
+    pub kind: str
+    pub label: str
+}
+
+@derive(std.Json)
+priv struct ReactionMeta {
+    pub kind: str
+    pub emoji: str
+    pub target_msg: i64
+}
+
+@derive(std.Json)
+priv struct AppSetMeta {
+    pub kind: str
+    pub source: str
+}
+
+@derive(std.Json)
+priv struct RunMeta {
+    pub kind: str
+    pub run: str
+}
+
+@derive(std.Json)
+priv struct ReplyMeta {
+    pub kind: str
+    pub run: str
+    pub buttons: Vec<str>
+    pub actions: Vec<str>
+}
+
+@derive(std.Json)
+priv struct VoiceLogEvent {
+    pub ev: str
+    pub msg: i64
+    pub model: str
+    pub seconds: i64
+    pub ok: bool
+    pub error: Option<str>
+    pub text: Option<str>
+}
+
+@derive(std.Json)
+priv struct InboundLogEvent {
+    pub ev: str
+    pub session: str
+    pub channel: str
+    pub msg: Option<str>
+    pub sentAt: i64
+    pub chars: i64
+    pub text: str
+}
+
+@derive(std.Json)
+priv struct LabelLogEvent {
+    pub ev: str
+    pub source: str
+    pub run: Option<str>
+    pub kind: Option<str>
+    pub msg: i64
+    pub emoji: Vec<str>
+    pub label: Option<str>
+}
+
+@derive(std.Json)
+priv struct FastTapDupEvent {
+    pub ev: str
+    pub flow: str
+    pub action: str
+    pub msg: Option<i64>
+    pub dup: bool
+    pub ok: bool
+}
+
+@derive(std.Json)
+priv struct FastTapEvent {
+    pub ev: str
+    pub flow: str
+    pub action: str
+    pub msg: Option<i64>
+    pub ok: bool
+    pub error: Option<str>
+}
+
+@derive(std.Json)
+priv struct FastTextHandledEvent {
+    pub ev: str
+    pub flow: str
+    pub text: str
+    pub msg: str
+    pub handled: bool
+    pub ok: bool
+}
+
+@derive(std.Json)
+priv struct FastTextFallbackEvent {
+    pub ev: str
+    pub flow: str
+    pub text: str
+    pub msg: str
+    pub handled: bool
+    pub error: Option<str>
+}
+
+@derive(std.Json)
+priv struct OutboundLogEvent {
+    pub ev: str
+    pub session: str
+    pub run: str
+    pub channel: str
+    pub msg: Option<i64>
+    pub photo: bool
+    pub ok: bool
+    pub error: Option<str>
+    pub text: str
+}
+
+@derive(std.Json)
+priv struct CardDto {
+    pub text: str = ""
+    pub photo: Option<str> = .None
+    pub buttons: Option<std.json.Value> = .None
+    pub rest_until: Option<str> = .None
+    pub kind: Option<str> = .None
+    pub effect: Option<str> = .None
+    pub workout_id: Option<str> = .None
+    pub exercise_id: Option<str> = .None
+}
+
+@derive(std.Json)
+priv struct EditDto {
+    pub message_id: Option<i64> = .None
+    pub card: Option<CardDto> = .None
+}
+
+@derive(std.Json)
+priv struct CoachViewDto {
+    pub handled: bool = false
+    pub react: Option<str> = .None
+    pub ack: Option<str> = .None
+    pub cards: Vec<CardDto> = []
+    pub delete: bool = false
+    pub refresh: bool = false
+    pub keep: bool = false
+    pub restore: bool = false
+    pub standalone: bool = false
+    pub live_buttons: Option<std.json.Value> = .None
+    pub edits: Vec<EditDto> = []
+}
+
+@derive(std.Json)
+priv struct WarningsPayload {
+    pub warnings: Vec<str>
+}
+
 priv fn Bot.send_bot(
     b: Bot,
     text: str,
@@ -508,7 +670,7 @@ priv fn Bot.send_bot(
             gymclaw.db.models.ChatRole.Bot,
             pair.1,
             .Some(pair.0),
-            gymclaw.json_util.obj_val([("kind", gymclaw.json_util.str_val(kind))]),
+            gymclaw.json_util.to_value(KindMeta { kind: kind.clone() }),
             now,
         )
     }
@@ -585,10 +747,7 @@ priv fn Bot.callback(
         "tg-cb:${q.id}",
         value,
         [],
-        gymclaw.json_util.obj_val([
-            ("kind", gymclaw.json_util.str_val("button")),
-            ("label", gymclaw.json_util.str_val(label)),
-        ]),
+        gymclaw.json_util.to_value(ButtonMeta { kind: "button", label: label.clone() }),
         now,
     )
 }
@@ -712,15 +871,15 @@ priv fn Bot.transcribe(
         .Ok(t) => .Some(t.clone())
         .Err(_) => .None
     }
-    TurnRunner.log_event(gymclaw.json_util.obj_val([
-        ("ev", gymclaw.json_util.str_val("voice")),
-        ("msg", gymclaw.json_util.i64_val(message_id)),
-        ("model", gymclaw.json_util.str_val(b.audio_model)),
-        ("seconds", gymclaw.json_util.i64_val(audio.duration)),
-        ("ok", gymclaw.json_util.bool_val(ok)),
-        ("error", gymclaw.json_util.opt_str_val(err_str)),
-        ("text", gymclaw.json_util.opt_str_val(txt_str)),
-    ]))
+    TurnRunner.log_event(gymclaw.json_util.to_value(VoiceLogEvent {
+        ev: "voice",
+        msg: message_id,
+        model: b.audio_model.clone(),
+        seconds: audio.duration,
+        ok,
+        error: err_str,
+        text: txt_str,
+    }))
     match heard {
         .Ok(text) => .Some(text)
         .Err(e) => {
@@ -794,7 +953,7 @@ pub fn Bot.message(
         body.push("\n[a file that isn't an image; it wasn't saved]")
     }
     let meta = if voice_opt.is_some() {
-        gymclaw.json_util.obj_val([("kind", gymclaw.json_util.str_val("voice"))])
+        gymclaw.json_util.to_value(KindMeta { kind: "voice" })
     } else {
         gymclaw.json_util.empty_obj()
     }
@@ -822,15 +981,15 @@ pub fn Bot.to_agent(
         .Some(mid) => .Some("$mid")
         .None => .None
     }
-    TurnRunner.log_event(gymclaw.json_util.obj_val([
-        ("ev", gymclaw.json_util.str_val("inbound")),
-        ("session", gymclaw.json_util.str_val(SESSION)),
-        ("channel", gymclaw.json_util.str_val("telegram")),
-        ("msg", gymclaw.json_util.opt_str_val(msg_str)),
-        ("sentAt", gymclaw.json_util.i64_val(now.ns / 1_000_000)),
-        ("chars", gymclaw.json_util.i64_val(char_count(text).to_i64())),
-        ("text", gymclaw.json_util.str_val(text)),
-    ]))
+    TurnRunner.log_event(gymclaw.json_util.to_value(InboundLogEvent {
+        ev: "inbound",
+        session: SESSION,
+        channel: "telegram",
+        msg: msg_str,
+        sentAt: now.ns / 1_000_000,
+        chars: char_count(text).to_i64(),
+        text: text.clone(),
+    }))
     let kind_str = gymclaw.json_util.get_str(meta, "kind")
     let emoji_str = gymclaw.json_util.get_str(meta, "emoji")
     let curate_hint = kind_str == .Some("voice")
@@ -871,11 +1030,9 @@ pub fn Bot.reaction(
     }
     let Some((sent_id, role_str, sent_text, meta)) = sent_opt else { return }
     let emojis: Vec<str> = []
-    let emoji_vals: Vec<std.json.Value> = []
     for r in reaction.new_reaction {
         if r.emoji is .Some(em) {
             emojis.push(em.clone())
-            emoji_vals.push(gymclaw.json_util.str_val(em))
         }
     }
     let label: Option<str> = if emojis.contains("👎") {
@@ -885,15 +1042,15 @@ pub fn Bot.reaction(
     } else {
         .None
     }
-    TurnRunner.log_event(gymclaw.json_util.obj_val([
-        ("ev", gymclaw.json_util.str_val("label")),
-        ("source", gymclaw.json_util.str_val("reaction")),
-        ("run", gymclaw.json_util.opt_str_val(gymclaw.json_util.get_str(meta, "run"))),
-        ("kind", gymclaw.json_util.opt_str_val(gymclaw.json_util.get_str(meta, "kind"))),
-        ("msg", gymclaw.json_util.i64_val(message_id)),
-        ("emoji", gymclaw.json_util.list_val(move emoji_vals)),
-        ("label", gymclaw.json_util.opt_str_val(label)),
-    ]))
+    TurnRunner.log_event(gymclaw.json_util.to_value(LabelLogEvent {
+        ev: "label",
+        source: "reaction",
+        run: gymclaw.json_util.get_str(meta, "run"),
+        kind: gymclaw.json_util.get_str(meta, "kind"),
+        msg: message_id,
+        emoji: emojis,
+        label: label.clone(),
+    }))
     if label == .Some("bad") && role_str == "assistant" {
         let is_latest: bool = try {
             let conn = gymclaw.db.open(b.db_path)?
@@ -913,11 +1070,11 @@ pub fn Bot.reaction(
                 "tg-react:$message_id-$ms",
                 "[reacted 👎 to: \"$preview\"; find what was wrong, fix it if you can, and save a learned note so it won't repeat]",
                 [],
-                gymclaw.json_util.obj_val([
-                    ("kind", gymclaw.json_util.str_val("reaction")),
-                    ("emoji", gymclaw.json_util.str_val("👎")),
-                    ("target_msg", gymclaw.json_util.i64_val(message_id)),
-                ]),
+                gymclaw.json_util.to_value(ReactionMeta {
+                    kind: "reaction",
+                    emoji: "👎",
+                    target_msg: message_id,
+                }),
                 now,
             )
         }
@@ -1018,7 +1175,7 @@ priv fn Bot.send_start(
             gymclaw.db.models.ChatRole.Assistant,
             text,
             .Some(id),
-            gymclaw.json_util.obj_val([("kind", gymclaw.json_util.str_val("start"))]),
+            gymclaw.json_util.to_value(KindMeta { kind: "start" }),
             now,
         )
     }
@@ -1109,14 +1266,14 @@ priv fn Bot.tap(
     if message_id is .Some(mid) {
         if b.coach.consumed(mid) {
             try { gymclaw.telegram.Telegram.answer_callback(q.id, .Some("Already done."))? } catch { _ => {} }
-            TurnRunner.log_event(gymclaw.json_util.obj_val([
-                ("ev", gymclaw.json_util.str_val("fast")),
-                ("flow", gymclaw.json_util.str_val("tap")),
-                ("action", gymclaw.json_util.str_val(action)),
-                ("msg", gymclaw.json_util.opt_i64_val(message_id)),
-                ("dup", gymclaw.json_util.bool_val(true)),
-                ("ok", gymclaw.json_util.bool_val(true)),
-            ]))
+            TurnRunner.log_event(gymclaw.json_util.to_value(FastTapDupEvent {
+                ev: "fast",
+                flow: "tap",
+                action: action.clone(),
+                msg: message_id,
+                dup: true,
+                ok: true,
+            }))
             return
         }
     }
@@ -1147,7 +1304,7 @@ priv fn Bot.tap(
                     "fallback:${q.id}",
                     "Coach button $data could not apply: $ack_str. Card: $card_body. Inspect current state and resolve the owner's intent; never replay an old set button as a new log.",
                     [],
-                    gymclaw.json_util.obj_val([("kind", gymclaw.json_util.str_val("coach_fallback"))]),
+                    gymclaw.json_util.to_value(KindMeta { kind: "coach_fallback" }),
                     now,
                 )
                 .Some("COACH_UNHANDLED")
@@ -1175,7 +1332,7 @@ priv fn Bot.tap(
                             "render:${q.id}",
                             "Coach button $action was saved successfully, but rendering failed (${e.code()}): ${e.message()}. Do not replay it; inspect workout status and resend the card. Card: $t_text",
                             [],
-                            gymclaw.json_util.obj_val([("kind", gymclaw.json_util.str_val("coach_fallback"))]),
+                            gymclaw.json_util.to_value(KindMeta { kind: "coach_fallback" }),
                             now,
                         )
                     }
@@ -1189,20 +1346,20 @@ priv fn Bot.tap(
                 "fallback:${q.id}",
                 "Coach button $action could not be handled (${e.code()}): ${e.message()}. Card: $card_body. Resolve the owner's intent with the available tools.",
                 [],
-                gymclaw.json_util.obj_val([("kind", gymclaw.json_util.str_val("coach_fallback"))]),
+                gymclaw.json_util.to_value(KindMeta { kind: "coach_fallback" }),
                 now,
             )
             .Some(e.code())
         }
     }
-    TurnRunner.log_event(gymclaw.json_util.obj_val([
-        ("ev", gymclaw.json_util.str_val("fast")),
-        ("flow", gymclaw.json_util.str_val("tap")),
-        ("action", gymclaw.json_util.str_val(action)),
-        ("msg", gymclaw.json_util.opt_i64_val(message_id)),
-        ("ok", gymclaw.json_util.bool_val(err_code.is_none())),
-        ("error", gymclaw.json_util.opt_str_val(err_code)),
-    ]))
+    TurnRunner.log_event(gymclaw.json_util.to_value(FastTapEvent {
+        ev: "fast",
+        flow: "tap",
+        action: action.clone(),
+        msg: message_id,
+        ok: err_code.is_none(),
+        error: err_code,
+    }))
 }
 
 /// Fast model-free coach path for typed sets (falls back to agent when unhandled).
@@ -1242,7 +1399,7 @@ priv fn Bot.set_text(
                         "render:tg-$message_id",
                         "Typed set $text was saved successfully, but rendering failed (${e.code()}): ${e.message()}. Do not log it again; inspect workout status and resend the card.",
                         [],
-                        gymclaw.json_util.obj_val([("kind", gymclaw.json_util.str_val("coach_fallback"))]),
+                        gymclaw.json_util.to_value(KindMeta { kind: "coach_fallback" }),
                         now,
                     )
                 }
@@ -1252,17 +1409,17 @@ priv fn Bot.set_text(
                 gymclaw.db.models.ChatRole.Owner,
                 text,
                 .Some(message_id),
-                gymclaw.json_util.obj_val([("kind", gymclaw.json_util.str_val("set"))]),
+                gymclaw.json_util.to_value(KindMeta { kind: "set" }),
                 now,
             )
-            TurnRunner.log_event(gymclaw.json_util.obj_val([
-                ("ev", gymclaw.json_util.str_val("fast")),
-                ("flow", gymclaw.json_util.str_val("text")),
-                ("text", gymclaw.json_util.str_val(text)),
-                ("msg", gymclaw.json_util.str_val("$message_id")),
-                ("handled", gymclaw.json_util.bool_val(true)),
-                ("ok", gymclaw.json_util.bool_val(true)),
-            ]))
+            TurnRunner.log_event(gymclaw.json_util.to_value(FastTextHandledEvent {
+                ev: "fast",
+                flow: "text",
+                text: text.clone(),
+                msg: "$message_id",
+                handled: true,
+                ok: true,
+            }))
         }
         other => {
             let err_code: Option<str> = match other {
@@ -1279,17 +1436,17 @@ priv fn Bot.set_text(
                 "tg-$message_id",
                 full,
                 [],
-                gymclaw.json_util.obj_val([("kind", gymclaw.json_util.str_val("coach_fallback"))]),
+                gymclaw.json_util.to_value(KindMeta { kind: "coach_fallback" }),
                 now,
             )
-            TurnRunner.log_event(gymclaw.json_util.obj_val([
-                ("ev", gymclaw.json_util.str_val("fast")),
-                ("flow", gymclaw.json_util.str_val("text")),
-                ("text", gymclaw.json_util.str_val(text)),
-                ("msg", gymclaw.json_util.str_val("$message_id")),
-                ("handled", gymclaw.json_util.bool_val(false)),
-                ("error", gymclaw.json_util.opt_str_val(err_code)),
-            ]))
+            TurnRunner.log_event(gymclaw.json_util.to_value(FastTextFallbackEvent {
+                ev: "fast",
+                flow: "text",
+                text: text.clone(),
+                msg: "$message_id",
+                handled: false,
+                error: err_code,
+            }))
         }
     }
 }
@@ -1316,67 +1473,59 @@ priv fn parse_buttons_grid(v: std.json.Value) -> Vec<Vec<gymclaw.domain.view.But
     rows
 }
 
-priv fn parse_card(v: std.json.Value) -> gymclaw.domain.view.Card {
+priv fn card_from_dto(dto: CardDto) -> gymclaw.domain.view.Card {
     let c = gymclaw.domain.view.Card.default()
-    c.text = gymclaw.json_util.get_str(v, "text") ?? ""
-    c.photo = gymclaw.json_util.get_str(v, "photo")
-    if v.get_view("buttons") is .Some(bv) {
-        c.buttons = parse_buttons_grid(bv.to_owned())
+    c.text = dto.text.clone()
+    c.photo = dto.photo.clone()
+    if dto.buttons is .Some(bv) {
+        c.buttons = parse_buttons_grid(bv)
     }
-    if gymclaw.json_util.get_str(v, "rest_until") is .Some(rs) {
+    if dto.rest_until is .Some(rs) {
         c.rest_until = try { Option<gymclaw.time.Ts>.Some(gymclaw.time.Ts.parse(rs, .None)?) } catch { _ => .None }
     }
-    if gymclaw.json_util.get_str(v, "kind") is .Some(ks) {
+    if dto.kind is .Some(ks) {
         c.kind = gymclaw.domain.view.CardKind.parse(ks)
     }
-    c.effect = gymclaw.json_util.get_str(v, "effect")
-    c.workout_id = gymclaw.json_util.get_str(v, "workout_id")
-    c.exercise_id = gymclaw.json_util.get_str(v, "exercise_id")
+    c.effect = dto.effect.clone()
+    c.workout_id = dto.workout_id.clone()
+    c.exercise_id = dto.exercise_id.clone()
     c
 }
 
 priv fn parse_coach_view(v: std.json.Value) -> gymclaw.domain.view.CoachView {
+    let dto_opt: Option<CoachViewDto> = try {
+        Option<CoachViewDto>.Some(std.json.decode<CoachViewDto>(v.encode())?)
+    } catch {
+        _ => Option<CoachViewDto>.None
+    }
+    let Some(dto) = dto_opt else {
+        return gymclaw.domain.view.CoachView.default()
+    }
     let view = gymclaw.domain.view.CoachView.default()
-    view.handled = gymclaw.json_util.get_bool(v, "handled") ?? false
-    view.react = gymclaw.json_util.get_str(v, "react")
-    view.ack = gymclaw.json_util.get_str(v, "ack")
-    if v.get_view("cards") is .Some(cv) {
-        match cv {
-            .List { items } => {
-                for i in 0..items.len() {
-                    view.cards.push(parse_card(items[i].clone()))
-                }
-            }
-            _ => {}
+    view.handled = dto.handled
+    view.react = dto.react
+    view.ack = dto.ack
+    for cd in dto.cards {
+        view.cards.push(card_from_dto(cd))
+    }
+    view.delete = dto.delete
+    view.refresh = dto.refresh
+    view.keep = dto.keep
+    view.restore = dto.restore
+    view.standalone = dto.standalone
+    if dto.live_buttons is .Some(lb) {
+        if !lb.is_null() {
+            view.live_buttons = .Some(parse_buttons_grid(lb))
         }
     }
-    view.delete = gymclaw.json_util.get_bool(v, "delete") ?? false
-    view.refresh = gymclaw.json_util.get_bool(v, "refresh") ?? false
-    view.keep = gymclaw.json_util.get_bool(v, "keep") ?? false
-    view.restore = gymclaw.json_util.get_bool(v, "restore") ?? false
-    view.standalone = gymclaw.json_util.get_bool(v, "standalone") ?? false
-    if v.get_view("live_buttons") is .Some(lb) {
-        match lb {
-            .Null => {}
-            _ => view.live_buttons = .Some(parse_buttons_grid(lb.to_owned()))
-        }
-    }
-    if v.get_view("edits") is .Some(ev) {
-        match ev {
-            .List { items } => {
-                for i in 0..items.len() {
-                    let item = items[i].clone()
-                    if gymclaw.json_util.get_i64(item, "message_id") is .Some(mid) {
-                        if item.get_view("card") is .Some(card_v) {
-                            view.edits.push(gymclaw.domain.view.Edit {
-                                message_id: mid,
-                                card: parse_card(card_v.to_owned()),
-                            })
-                        }
-                    }
-                }
+    for ed in dto.edits {
+        if ed.message_id is .Some(mid) {
+            if ed.card is .Some(cd) {
+                view.edits.push(gymclaw.domain.view.Edit {
+                    message_id: mid,
+                    card: card_from_dto(cd),
+                })
             }
-            _ => {}
         }
     }
     view
@@ -1438,10 +1587,7 @@ pub fn Bot.poll_app_views(
                 gymclaw.db.models.ChatRole.Owner,
                 "$ack (in the app)",
                 .None,
-                gymclaw.json_util.obj_val([
-                    ("kind", gymclaw.json_util.str_val("set")),
-                    ("source", gymclaw.json_util.str_val("app")),
-                ]),
+                gymclaw.json_util.to_value(AppSetMeta { kind: "set", source: "app" }),
                 now,
             )
         }
@@ -1509,22 +1655,23 @@ pub fn Bot.event_turn(
     let Some(batch) = batch_opt else { return }
     let events_val = match batch.payload_json.get_view("events") {
         .Some(ev) => ev.to_owned()
-        .None => gymclaw.json_util.list_val([])
+        .None => {
+            let empty_items: Vec<std.json.Value> = []
+            std.json.Value.List { items: empty_items.items }
+        }
     }
     let ids: Vec<str> = []
-    let id_json_vals: Vec<std.json.Value> = []
     match events_val {
         .List { items } => {
             for i in 0..items.len() {
                 if gymclaw.json_util.get_str(items[i].clone(), "id") is .Some(eid) {
                     ids.push(eid.clone())
-                    id_json_vals.push(gymclaw.json_util.str_val(eid))
                 }
             }
         }
         _ => {}
     }
-    let frozen = gymclaw.json_util.list_val(move id_json_vals).encode()
+    let frozen = std.json.encode(ids)
     let (tz, settled) = {
         let conn = gymclaw.db.open(b.db_path)?
         defer conn.close()
@@ -1768,10 +1915,10 @@ priv fn Bot.answer(
     }
     if reply.message.is_none() && !outcome.actions.is_empty() {
         let joined = std.text.join(outcome.actions, ", ")
-        let meta = gymclaw.json_util.obj_val([
-            ("kind", gymclaw.json_util.str_val("silent_actions")),
-            ("run", gymclaw.json_util.str_val(outcome.run_id)),
-        ])
+        let meta = gymclaw.json_util.to_value(RunMeta {
+            kind: "silent_actions",
+            run: outcome.run_id.clone(),
+        })
         remember_msg(b.db_path, gymclaw.db.models.ChatRole.Bot, "Silent turn. Saved: $joined", .None, meta, now)
     }
     if reply.message is .Some(msg) {
@@ -1868,17 +2015,17 @@ priv fn Bot.send_reply(
         .Some(e) => .Some(e.message())
         .None => .None
     }
-    TurnRunner.log_event(gymclaw.json_util.obj_val([
-        ("ev", gymclaw.json_util.str_val("outbound")),
-        ("session", gymclaw.json_util.str_val(SESSION)),
-        ("run", gymclaw.json_util.str_val(outcome.run_id)),
-        ("channel", gymclaw.json_util.str_val("telegram")),
-        ("msg", gymclaw.json_util.opt_i64_val(last_id)),
-        ("photo", gymclaw.json_util.bool_val(photo.is_some())),
-        ("ok", gymclaw.json_util.bool_val(send_err.is_none())),
-        ("error", gymclaw.json_util.opt_str_val(err_msg)),
-        ("text", gymclaw.json_util.str_val(text)),
-    ]))
+    TurnRunner.log_event(gymclaw.json_util.to_value(OutboundLogEvent {
+        ev: "outbound",
+        session: SESSION,
+        run: outcome.run_id.clone(),
+        channel: "telegram",
+        msg: last_id,
+        photo: photo.is_some(),
+        ok: send_err.is_none(),
+        error: err_msg,
+        text: text.clone(),
+    }))
     let kind = if outcome.failed {
         "failure"
     } else if scoped_trigger {
@@ -1889,25 +2036,21 @@ priv fn Bot.send_reply(
     let last_part = if sent_parts.len() > 0 { sent_parts.len() - 1 } else { 0 }
     for i in 0..sent_parts.len() {
         let meta = if i == last_part {
-            let btn_vals: Vec<std.json.Value> = []
+            let btn_labels: Vec<str> = []
             for btn in buttons {
-                btn_vals.push(gymclaw.json_util.str_val(btn.label))
+                btn_labels.push(btn.label.clone())
             }
-            let act_vals: Vec<std.json.Value> = []
-            for a in outcome.actions {
-                act_vals.push(gymclaw.json_util.str_val(a))
-            }
-            gymclaw.json_util.obj_val([
-                ("kind", gymclaw.json_util.str_val(kind)),
-                ("run", gymclaw.json_util.str_val(outcome.run_id)),
-                ("buttons", gymclaw.json_util.list_val(move btn_vals)),
-                ("actions", gymclaw.json_util.list_val(move act_vals)),
-            ])
+            gymclaw.json_util.to_value(ReplyMeta {
+                kind: kind.clone(),
+                run: outcome.run_id.clone(),
+                buttons: btn_labels,
+                actions: outcome.actions.clone(),
+            })
         } else {
-            gymclaw.json_util.obj_val([
-                ("kind", gymclaw.json_util.str_val(kind)),
-                ("run", gymclaw.json_util.str_val(outcome.run_id)),
-            ])
+            gymclaw.json_util.to_value(RunMeta {
+                kind: kind.clone(),
+                run: outcome.run_id.clone(),
+            })
         }
         remember_msg(b.db_path, gymclaw.db.models.ChatRole.Assistant, sent_parts[i].1, .Some(sent_parts[i].0), meta, now)
     }
@@ -2171,7 +2314,7 @@ test "event wake obeys authority, retries failure, acks success, and skips typin
             gymclaw.domain.events.request(
                 db,
                 "planning.attention",
-                gymclaw.json_util.obj_val([("warnings", gymclaw.json_util.list_val([gymclaw.json_util.str_val("clash $i")]))]),
+                gymclaw.json_util.to_value(WarningsPayload { warnings: ["clash $i"] }),
                 now,
             )?
         }
@@ -2237,7 +2380,7 @@ test "owner activity defers background events and shows typing on owner turn" {
         gymclaw.domain.events.request(
             db2,
             "planning.attention",
-            gymclaw.json_util.obj_val([("warnings", gymclaw.json_util.list_val([gymclaw.json_util.str_val("4 sessions")]))]),
+            gymclaw.json_util.to_value(WarningsPayload { warnings: ["4 sessions"] }),
             now,
         )?
         db2.close()
@@ -2259,7 +2402,7 @@ test "owner activity defers background events and shows typing on owner turn" {
         gymclaw.domain.events.request(
             db3,
             "planning.attention",
-            gymclaw.json_util.obj_val([("warnings", gymclaw.json_util.list_val([gymclaw.json_util.str_val("skips rest")]))]),
+            gymclaw.json_util.to_value(WarningsPayload { warnings: ["skips rest"] }),
             later.mins(10),
         )?
         db3.close()

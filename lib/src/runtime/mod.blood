@@ -115,6 +115,12 @@ pub fn run_until_stopped(
     }
 }
 
+@derive(std.Json)
+priv struct CurateUserMessage {
+    pub role: str
+    pub content: str
+}
+
 /// Adapter layer wiring `gymclaw.runtime.bot.TurnRunner` to `gymclaw.agent.Agent`.
 pub layer AgentTurnRunner(
     move agent: gymclaw.agent.Agent,
@@ -182,10 +188,10 @@ pub layer AgentTurnRunner(
         if gymclaw.agent.should_curate(owner_texts, actions, curate_hint) {
             let msgs: Vec<std.json.Value> = []
             for t in owner_texts {
-                msgs.push(gymclaw.json_util.obj_val([
-                    ("role", gymclaw.json_util.str_val("user")),
-                    ("content", gymclaw.json_util.str_val(t)),
-                ]))
+                msgs.push(gymclaw.json_util.to_value(CurateUserMessage {
+                    role: "user",
+                    content: t.clone(),
+                }))
             }
             try {
                 let _ = agent.curate_memory(key, msgs.view_of())?

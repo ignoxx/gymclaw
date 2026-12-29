@@ -1339,76 +1339,74 @@ priv fn format_civil_iso(dt: std.time.DateTime) -> str {
     "$y-$mo-${d}T$h:$mi:$s"
 }
 
+@derive(std.Json)
+priv struct RecurrenceTestCase {
+    pub zoned: bool = false
+    pub dtstart: str
+    pub lower: str
+    pub upper: str
+    pub lines: Vec<str> = []
+    pub expected: std.json.Value
+}
+
+@derive(std.Json)
+priv struct RecurrenceTestError {
+    pub error: str
+}
+
 test "recurrence expands to expected occurrences" {
     provide { std.sys.Host } {
         let raw = std.sys.Fs.read_text("lib/src/providers/testdata/ics/recurrence.json")?
-        let root = std.json.Value.parse(raw)?
+        let cases = std.json.decode<Vec<RecurrenceTestCase>>(raw)?
         let berlin = gymclaw.time.zone("Europe/Berlin")?
-        match root {
-            .List { items } => {
-                assert items.len() > 0
-                for idx in 0..items.len() {
-                    let case = items[idx]
-                    let zoned = gymclaw.json_util.get_bool(case, "zoned") ?? false
-                    let dtstart_s = gymclaw.json_util.get_str(case, "dtstart") ?? ""
-                    let lower_s = gymclaw.json_util.get_str(case, "lower") ?? ""
-                    let upper_s = gymclaw.json_util.get_str(case, "upper") ?? ""
-                    let dtstart = if zoned {
-                        When.Zoned { dt: parse_iso_civil(dtstart_s), tz: berlin.clone(), tz_name: "Europe/Berlin" }
-                    } else {
-                        When.Floating { dt: parse_iso_civil(dtstart_s) }
-                    }
-                    let lower = if zoned {
-                        When.Zoned { dt: parse_iso_civil(lower_s), tz: berlin.clone(), tz_name: "Europe/Berlin" }
-                    } else {
-                        When.Floating { dt: parse_iso_civil(lower_s) }
-                    }
-                    let upper = if zoned {
-                        When.Zoned { dt: parse_iso_civil(upper_s), tz: berlin.clone(), tz_name: "Europe/Berlin" }
-                    } else {
-                        When.Floating { dt: parse_iso_civil(upper_s) }
-                    }
-                    let lines: Vec<str> = []
-                    if case.get_view("lines") is .Some(lv) {
-                        if lv is .List { items: litems } {
-                            for j in 0..litems.len() {
-                                if litems[j].as_str() is .Some(s) {
-                                    lines.push(s.clone())
-                                }
-                            }
-                        }
-                    }
-                    let actual: std.json.Value = try {
-                        let found = test_occurrences(lines, dtstart, lower, upper, 5000)?
-                        let strs: Vec<std.json.Value> = []
-                        for w in found {
-                            let formatted = match w {
-                                .Zoned { dt, tz, .. } => {
-                                    let ts = instant(dt, tz)?
-                                    gymclaw.time.iso_in(ts, tz)
-                                }
-                                other => format_civil_iso(other.civil())
-                            }
-                            strs.push(gymclaw.json_util.str_val(formatted))
-                        }
-                        gymclaw.json_util.list_val(move strs)
-                    } catch {
-                        e => gymclaw.json_util.obj_val([("error", gymclaw.json_util.str_val(e.code()))])
-                    }
-                    let Some(expected) = case.get_view("expected") else {
-                        assert false
-                        return
-                    }
-                    if actual.encode() != expected.encode() {
-                        dbg("CASE $idx FAILED")
-                        dbg("lines: ${std.text.join(lines, " | ")}")
-                        dbg("expected: ${expected.encode()}")
-                        dbg("actual:   ${actual.encode()}")
-                        assert false
-                    }
-                }
+        assert cases.len() > 0
+        for idx in 0..cases.len() {
+            let case = cases[idx]
+            let zoned = case.zoned
+            let dtstart_s = case.dtstart
+            let lower_s = case.lower
+            let upper_s = case.upper
+            let dtstart = if zoned {
+                When.Zoned { dt: parse_iso_civil(dtstart_s), tz: berlin.clone(), tz_name: "Europe/Berlin" }
+            } else {
+                When.Floating { dt: parse_iso_civil(dtstart_s) }
             }
-            _ => assert false
+            let lower = if zoned {
+                When.Zoned { dt: parse_iso_civil(lower_s), tz: berlin.clone(), tz_name: "Europe/Berlin" }
+            } else {
+                When.Floating { dt: parse_iso_civil(lower_s) }
+            }
+            let upper = if zoned {
+                When.Zoned { dt: parse_iso_civil(upper_s), tz: berlin.clone(), tz_name: "Europe/Berlin" }
+            } else {
+                When.Floating { dt: parse_iso_civil(upper_s) }
+            }
+            let lines = case.lines
+            let actual_encoded: str = try {
+                let found = test_occurrences(lines, dtstart, lower, upper, 5000)?
+                let strs: Vec<str> = []
+                for w in found {
+                    let formatted = match w {
+                        .Zoned { dt, tz, .. } => {
+                            let ts = instant(dt, tz)?
+                            gymclaw.time.iso_in(ts, tz)
+                        }
+                        other => format_civil_iso(other.civil())
+                    }
+                    strs.push(move formatted)
+                }
+                std.json.encode(strs)
+            } catch {
+                e => std.json.encode(RecurrenceTestError { error: e.code() })
+            }
+            let expected_encoded = case.expected.encode()
+            if actual_encoded != expected_encoded {
+                dbg("CASE $idx FAILED")
+                dbg("lines: ${std.text.join(lines, " | ")}")
+                dbg("expected: $expected_encoded")
+                dbg("actual:   $actual_encoded")
+                assert false
+            }
         }
     }
 }

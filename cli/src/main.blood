@@ -37,6 +37,128 @@ pub layer TapChatModel(move inner: gymclaw.agent.openrouter.OpenRouter): gymclaw
     }
 }
 
+@derive(Copy, std.Json)
+priv struct OkDto {
+    pub ok: bool
+}
+
+@derive(std.Json)
+priv struct CallOkDto {
+    pub ok: bool
+    pub data: std.json.Value
+}
+
+@derive(std.Json)
+priv struct DoctorDbDto {
+    pub ok: bool
+    pub path: str
+    @std.Json(omit_empty)
+    pub schema_version: Option<i64> = .None
+    @std.Json(omit_empty)
+    pub expected_schema_version: Option<i64> = .None
+    @std.Json(omit_empty)
+    pub setup_done: Option<bool> = .None
+    @std.Json(omit_empty)
+    pub runtime_enabled: Option<bool> = .None
+    @std.Json(omit_empty)
+    pub personal_ics: Option<bool> = .None
+    @std.Json(omit_empty)
+    pub error: Option<str> = .None
+}
+
+@derive(std.Json)
+priv struct DoctorTgOkDto {
+    pub ok: bool
+    pub username: Option<str>
+}
+
+@derive(std.Json)
+priv struct DoctorTgErrDto {
+    pub ok: bool
+    pub error: str
+}
+
+@derive(Copy, std.Json)
+priv struct OpenRouterCheckDto {
+    pub ok: bool
+}
+
+@derive(std.Json)
+priv struct CrowdCheckDto {
+    pub configured: bool
+    pub path: str
+}
+
+@derive(std.Json)
+priv struct DoctorReportDto {
+    pub ok: bool
+    pub owner_id_set: bool
+    pub db: DoctorDbDto
+    pub telegram: std.json.Value
+    pub openrouter: OpenRouterCheckDto
+    pub crowd: CrowdCheckDto
+}
+
+@derive(std.Json)
+priv struct ToolDescDto {
+    pub name: str
+    pub description: str
+    pub parameters: std.json.Value
+}
+
+@derive(std.Json)
+priv struct OkPathDto {
+    pub ok: bool
+    pub path: str
+}
+
+@derive(std.Json)
+priv struct ReplayOutDto {
+    pub failed: bool
+    pub reply: Option<str>
+    pub react: Option<str>
+    pub saved: Vec<str>
+}
+
+@derive(std.Json)
+priv struct RewindOutDto {
+    pub ok: bool
+    pub run: str
+    pub tool_calls_undone: i64
+}
+
+@derive(std.Json)
+priv struct EvalReportDto {
+    pub ok: bool
+    pub passed: i64
+    pub total: i64
+    pub cost_usd: f64
+    pub results: Vec<std.json.Value>
+}
+
+@derive(std.Json)
+priv struct MissingIllustrationDto {
+    pub exercise_id: str
+    pub name: str
+    pub in_plan: bool
+    pub logged_sets: i64
+    pub stand_in: Option<str>
+}
+
+@derive(std.Json)
+priv struct CrowdTestDto {
+    pub ok: bool
+    pub provider_id: str
+    pub count: f64
+    pub freshness_seconds: Option<i64>
+}
+
+@derive(Copy, std.Json)
+priv struct CrowdResetDto {
+    pub ok: bool
+    pub cleared: bool
+}
+
 priv fn write_stdout(s: str) needs { std.sys.Stdio } {
     try {
         std.sys.Stdio.write_out(std.bytes.of_str(s).view_of())?
@@ -45,8 +167,8 @@ priv fn write_stdout(s: str) needs { std.sys.Stdio } {
     }
 }
 
-priv fn print_json(v: std.json.Value) needs { std.sys.Stdio } {
-    write_stdout("${v.encode()}\n")
+priv fn print_json_str(s: str) needs { std.sys.Stdio } {
+    write_stdout("$s\n")
 }
 
 priv fn read_stdin_str() -> str needs { std.sys.Stdio } fails { gymclaw.error.Error } {
@@ -126,7 +248,7 @@ priv fn positional_args(args: [str], value_flags: [str]) -> Vec<str> {
     out
 }
 
-priv fn cmd_call(sub_args: [str]) -> std.json.Value needs {
+priv fn cmd_call(sub_args: [str]) -> str needs {
     std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio,
     gymclaw.db.sqlite.Sqlite3,
 } fails { gymclaw.error.Error } {
@@ -176,29 +298,26 @@ priv fn cmd_call(sub_args: [str]) -> std.json.Value needs {
     }
     if has_data {
         gymclaw.json_util.merge_objects(
-            gymclaw.json_util.obj_val([("ok", gymclaw.json_util.bool_val(true))]),
+            gymclaw.json_util.to_value(OkDto { ok: true }),
             res,
-        )
+        ).encode()
     } else {
-        gymclaw.json_util.obj_val([
-            ("ok", gymclaw.json_util.bool_val(true)),
-            ("data", res),
-        ])
+        std.json.encode(CallOkDto { ok: true, data: res })
     }
 }
 
-priv fn cmd_doctor() -> std.json.Value needs {
+priv fn cmd_doctor() -> DoctorReportDto needs {
     std.sys.Env, std.sys.Fs, http.Client,
     gymclaw.db.sqlite.Sqlite3,
 } {
     let (_, db_path) = gymclaw.config.paths()
     let db_exists = std.sys.Fs.exists(db_path) ?? false
     let db_check = if !db_exists {
-        gymclaw.json_util.obj_val([
-            ("ok", gymclaw.json_util.bool_val(false)),
-            ("path", gymclaw.json_util.str_val(db_path)),
-            ("error", gymclaw.json_util.str_val("database file does not exist (run `gymclaw migrate`)")),
-        ])
+        DoctorDbDto {
+            ok: false,
+            path: db_path.clone(),
+            error: .Some("database file does not exist (run `gymclaw migrate`)"),
+        }
     } else {
         try {
             let conn = gymclaw.db.open_readonly(db_path)?
@@ -218,27 +337,29 @@ priv fn cmd_doctor() -> std.json.Value needs {
             } catch {
                 _ => false
             }
-            let pairs: Vec<(str, std.json.Value)> = [
-                ("ok", gymclaw.json_util.bool_val(version == expected)),
-                ("path", gymclaw.json_util.str_val(db_path)),
-                ("schema_version", gymclaw.json_util.i64_val(version)),
-                ("expected_schema_version", gymclaw.json_util.i64_val(expected)),
-                ("setup_done", gymclaw.json_util.bool_val(setup_done)),
-                ("runtime_enabled", gymclaw.json_util.bool_val(rt_enabled)),
-                ("personal_ics", gymclaw.json_util.bool_val(ics_ok)),
-            ]
-            if version < expected {
-                pairs.push(("error", gymclaw.json_util.str_val("database schema is behind ($version < $expected); run `gymclaw migrate`")))
+            let err_msg: Option<str> = if version < expected {
+                .Some("database schema is behind ($version < $expected); run `gymclaw migrate`")
             } else if version > expected {
-                pairs.push(("error", gymclaw.json_util.str_val("database schema is newer than this binary ($version > $expected)")))
+                .Some("database schema is newer than this binary ($version > $expected)")
+            } else {
+                .None
             }
-            gymclaw.json_util.obj_val(move pairs)
+            DoctorDbDto {
+                ok: version == expected,
+                path: db_path.clone(),
+                schema_version: .Some(version),
+                expected_schema_version: .Some(expected),
+                setup_done: .Some(setup_done),
+                runtime_enabled: .Some(rt_enabled),
+                personal_ics: .Some(ics_ok),
+                error: err_msg,
+            }
         } catch {
-            e => gymclaw.json_util.obj_val([
-                ("ok", gymclaw.json_util.bool_val(false)),
-                ("path", gymclaw.json_util.str_val(db_path)),
-                ("error", gymclaw.json_util.str_val(e.message())),
-            ])
+            e => DoctorDbDto {
+                ok: false,
+                path: db_path.clone(),
+                error: .Some(e.message()),
+            }
         }
     }
     let owner_ok = try {
@@ -247,43 +368,41 @@ priv fn cmd_doctor() -> std.json.Value needs {
     } catch {
         _ => false
     }
-    let tg_check = match gymclaw.config.telegram_token() {
-        .None => gymclaw.json_util.obj_val([
-            ("ok", gymclaw.json_util.bool_val(false)),
-            ("error", gymclaw.json_util.str_val("TELEGRAM_BOT_TOKEN not set")),
-        ])
+    let (tg_ok, tg_check) = match gymclaw.config.telegram_token() {
+        .None => (false, gymclaw.json_util.to_value(DoctorTgErrDto {
+            ok: false,
+            error: "TELEGRAM_BOT_TOKEN not set",
+        }))
         .Some(token) => {
             try {
                 let bot = gymclaw.telegram.client.Bot.new(token)
                 let me = bot.get_me()?
-                gymclaw.json_util.obj_val([
-                    ("ok", gymclaw.json_util.bool_val(true)),
-                    ("username", gymclaw.json_util.opt_str_val(me.username)),
-                ])
+                (true, gymclaw.json_util.to_value(DoctorTgOkDto {
+                    ok: true,
+                    username: me.username,
+                }))
             } catch {
-                e => gymclaw.json_util.obj_val([
-                    ("ok", gymclaw.json_util.bool_val(false)),
-                    ("error", gymclaw.json_util.str_val(e.message())),
-                ])
+                e => (false, gymclaw.json_util.to_value(DoctorTgErrDto {
+                    ok: false,
+                    error: e.message(),
+                }))
             }
         }
     }
     let or_ok = gymclaw.config.openrouter_key().is_some()
     let crowd_path = gymclaw.config.crowd_config()
-    let db_ok = gymclaw.json_util.get_bool(db_check, "ok") ?? false
-    let tg_ok = gymclaw.json_util.get_bool(tg_check, "ok") ?? false
-    let all_ok = db_ok && owner_ok && tg_ok && or_ok
-    gymclaw.json_util.obj_val([
-        ("ok", gymclaw.json_util.bool_val(all_ok)),
-        ("owner_id_set", gymclaw.json_util.bool_val(owner_ok)),
-        ("db", db_check),
-        ("telegram", tg_check),
-        ("openrouter", gymclaw.json_util.obj_val([("ok", gymclaw.json_util.bool_val(or_ok))])),
-        ("crowd", gymclaw.json_util.obj_val([
-            ("configured", gymclaw.json_util.bool_val(std.sys.Fs.exists(crowd_path) ?? false)),
-            ("path", gymclaw.json_util.str_val(crowd_path)),
-        ])),
-    ])
+    let all_ok = db_check.ok && owner_ok && tg_ok && or_ok
+    DoctorReportDto {
+        ok: all_ok,
+        owner_id_set: owner_ok,
+        db: move db_check,
+        telegram: move tg_check,
+        openrouter: OpenRouterCheckDto { ok: or_ok },
+        crowd: CrowdCheckDto {
+            configured: std.sys.Fs.exists(crowd_path) ?? false,
+            path: crowd_path,
+        },
+    }
 }
 
 priv fn cmd_serve() needs {
@@ -303,49 +422,41 @@ priv fn dispatch(args: [str]) -> u8 needs {
         return 0u8
     }
     let cmd = args[0]
-    let rest: Vec<str> = []
-    let i: u64 = 1
-    while i < args.len() {
-        rest.push(args[i].clone())
-        i += 1
-    }
+    let rest = args[1..args.len()]
 
     if cmd == "doctor" {
         let report = cmd_doctor()
-        print_json(report)
-        let ok = gymclaw.json_util.get_bool(report, "ok") ?? false
+        let ok = report.ok
+        print_json_str(std.json.encode(report))
         return if ok { 0u8 } else { 1u8 }
     }
 
-    let outcome: Option<std.json.Value> = try {
+    let outcome: Option<str> = try {
         match cmd {
             "serve" => {
                 cmd_serve()?
-                Option<std.json.Value>.None
+                Option<str>.None
             }
             "migrate" => {
                 let (_, path) = gymclaw.config.paths()
                 let conn = gymclaw.db.open(path)?
                 defer conn.close()
                 gymclaw.db.migrate(conn)?
-                .Some(gymclaw.json_util.obj_val([("ok", gymclaw.json_util.bool_val(true))]))
+                .Some(std.json.encode(OkDto { ok: true }))
             }
-            "call" => .Some(cmd_call(rest.view_of())?)
+            "call" => .Some(cmd_call(rest)?)
             "tools" => {
                 let listed = gymclaw.tools.all()
-                let arr: Vec<std.json.Value> = []
-                for t in listed {
-                    arr.push(gymclaw.json_util.obj_val([
-                        ("name", gymclaw.json_util.str_val(t.name)),
-                        ("description", gymclaw.json_util.str_val(t.description)),
-                        ("parameters", t.schema.clone()),
-                    ]))
-                }
-                .Some(gymclaw.json_util.list_val(move arr))
+                let arr: Vec<ToolDescDto> = [ToolDescDto {
+                    name: t.name.clone(),
+                    description: t.description.clone(),
+                    parameters: t.schema.clone(),
+                } for t in listed]
+                .Some(std.json.encode(arr))
             }
             "backup" => {
                 let (data_dir, path) = gymclaw.config.paths()
-                let pos = positional_args(rest.view_of(), [])
+                let pos = positional_args(rest, [])
                 let dest = if !pos.is_empty() {
                     pos[0].clone()
                 } else {
@@ -355,26 +466,23 @@ priv fn dispatch(args: [str]) -> u8 needs {
                 let conn = gymclaw.db.open(path)?
                 defer conn.close()
                 gymclaw.db.snapshot(conn, dest)?
-                .Some(gymclaw.json_util.obj_val([
-                    ("ok", gymclaw.json_util.bool_val(true)),
-                    ("path", gymclaw.json_util.str_val(dest)),
-                ]))
+                .Some(std.json.encode(OkPathDto { ok: true, path: dest }))
             }
             "replay" => {
-                let db_path = opt_flag(rest.view_of(), "--db") ?? gymclaw.config.paths().1
-                let key = match opt_flag(rest.view_of(), "--key") {
+                let db_path = opt_flag(rest, "--db") ?? gymclaw.config.paths().1
+                let key = match opt_flag(rest, "--key") {
                     .Some(k) => k
                     .None => match gymclaw.config.openrouter_key() {
                         .Some(k) => k
                         .None => fail gymclaw.error.domain("CONFIG", "OPENROUTER_API_KEY or --key is required")
                     }
                 }
-                let at = match opt_flag(rest.view_of(), "--at") {
+                let at = match opt_flag(rest, "--at") {
                     .Some(a) => a
                     .None => fail gymclaw.error.domain("USAGE", "--at <ISO8601> is required")
                 }
-                let model = opt_flag(rest.view_of(), "--model") ?? gymclaw.config.model()
-                let provider: Option<str> = match opt_flag(rest.view_of(), "--provider") {
+                let model = opt_flag(rest, "--model") ?? gymclaw.config.model()
+                let provider: Option<str> = match opt_flag(rest, "--provider") {
                     .Some(p) => .Some(p)
                     .None => gymclaw.config.provider()
                 }
@@ -413,25 +521,21 @@ priv fn dispatch(args: [str]) -> u8 needs {
                     .Some(m) => .Some(m.text)
                     .None => .None
                 }
-                let saved: Vec<std.json.Value> = []
-                for a in out.actions {
-                    saved.push(gymclaw.json_util.str_val(a))
-                }
-                .Some(gymclaw.json_util.obj_val([
-                    ("failed", gymclaw.json_util.bool_val(out.failed)),
-                    ("reply", gymclaw.json_util.opt_str_val(reply_txt)),
-                    ("react", gymclaw.json_util.opt_str_val(out.reply.react)),
-                    ("saved", gymclaw.json_util.list_val(move saved)),
-                ]))
+                .Some(std.json.encode(ReplayOutDto {
+                    failed: out.failed,
+                    reply: reply_txt,
+                    react: out.reply.react,
+                    saved: out.actions,
+                }))
             }
             "rewind" => {
-                let pos = positional_args(rest.view_of(), ["--db", "--turns"])
+                let pos = positional_args(rest, ["--db", "--turns"])
                 if pos.is_empty() {
                     fail gymclaw.error.domain("USAGE", "usage: gymclaw rewind <run> [--db PATH] [--turns DIR]")
                 }
-                let run_id = pos[0]
-                let db_path = opt_flag(rest.view_of(), "--db") ?? gymclaw.config.paths().1
-                let turns_dir = match opt_flag(rest.view_of(), "--turns") {
+                let run_id = pos[0].clone()
+                let db_path = opt_flag(rest, "--db") ?? gymclaw.config.paths().1
+                let turns_dir = match opt_flag(rest, "--turns") {
                     .Some(d) => d
                     .None => std.sys.Env.var("GYMCLAW_TURN_LOG_DIR") ?? "data/turns"
                 }
@@ -439,26 +543,26 @@ priv fn dispatch(args: [str]) -> u8 needs {
                 let conn = gymclaw.db.open(db_path)?
                 defer conn.close()
                 let undone = gymclaw.agent.turnlog.rewind(conn, events, run_id)?
-                .Some(gymclaw.json_util.obj_val([
-                    ("ok", gymclaw.json_util.bool_val(true)),
-                    ("run", gymclaw.json_util.str_val(run_id)),
-                    ("tool_calls_undone", gymclaw.json_util.i64_val(undone.to_i64())),
-                ]))
+                .Some(std.json.encode(RewindOutDto {
+                    ok: true,
+                    run: run_id,
+                    tool_calls_undone: undone.to_i64(),
+                }))
             }
             "eval" => {
-                let key = match opt_flag(rest.view_of(), "--key") {
+                let key = match opt_flag(rest, "--key") {
                     .Some(k) => k
                     .None => match gymclaw.config.openrouter_key() {
                         .Some(k) => k
                         .None => fail gymclaw.error.domain("CONFIG", "OPENROUTER_API_KEY or --key is required")
                     }
                 }
-                let model = opt_flag(rest.view_of(), "--model") ?? gymclaw.config.model()
-                let provider: Option<str> = match opt_flag(rest.view_of(), "--provider") {
+                let model = opt_flag(rest, "--model") ?? gymclaw.config.model()
+                let provider: Option<str> = match opt_flag(rest, "--provider") {
                     .Some(p) => .Some(p)
                     .None => gymclaw.config.provider()
                 }
-                let filter = opt_flag(rest.view_of(), "--filter")
+                let filter = opt_flag(rest, "--filter")
                 let or_client = gymclaw.agent.openrouter.OpenRouter.new(key, provider)
                 let results = provide { gymclaw.agent.openrouter.OpenRouterChat(or_client) } {
                     gymclaw.agent.eval.run_suite(model, filter)?
@@ -473,14 +577,14 @@ priv fn dispatch(args: [str]) -> u8 needs {
                 }
                 let total = res_json.len()
                 let ok = passed == total
-                let report = gymclaw.json_util.obj_val([
-                    ("ok", gymclaw.json_util.bool_val(ok)),
-                    ("passed", gymclaw.json_util.i64_val(passed.to_i64())),
-                    ("total", gymclaw.json_util.i64_val(total.to_i64())),
-                    ("cost_usd", gymclaw.json_util.f64_val(cost)),
-                    ("results", gymclaw.json_util.list_val(move res_json)),
-                ])
-                print_json(report)
+                let report = EvalReportDto {
+                    ok,
+                    passed: passed.to_i64(),
+                    total: total.to_i64(),
+                    cost_usd: cost,
+                    results: move res_json,
+                }
+                print_json_str(std.json.encode(report))
                 return if ok { 0u8 } else { 1u8 }
             }
             "export" => {
@@ -488,18 +592,15 @@ priv fn dispatch(args: [str]) -> u8 needs {
                 let conn = gymclaw.db.open(db_path)?
                 defer conn.close()
                 let csv = gymclaw.domain.import.export_csv(conn)?
-                let pos = positional_args(rest.view_of(), [])
+                let pos = positional_args(rest, [])
                 if !pos.is_empty() {
-                    let dest = pos[0]
+                    let dest = pos[0].clone()
                     try {
                         std.sys.write_text(dest, csv)?
                     } catch {
                         e => fail gymclaw.error.io_err("write $dest failed: $e")
                     }
-                    .Some(gymclaw.json_util.obj_val([
-                        ("ok", gymclaw.json_util.bool_val(true)),
-                        ("path", gymclaw.json_util.str_val(dest)),
-                    ]))
+                    .Some(std.json.encode(OkPathDto { ok: true, path: dest }))
                 } else {
                     write_stdout(csv)
                     .None
@@ -513,21 +614,18 @@ priv fn dispatch(args: [str]) -> u8 needs {
                 let conn = gymclaw.db.open(db_path)?
                 defer conn.close()
                 let miss = gymclaw.domain.illustrations.missing(conn)?
-                let arr: Vec<std.json.Value> = []
-                for m in miss {
-                    arr.push(gymclaw.json_util.obj_val([
-                        ("exercise_id", gymclaw.json_util.str_val(m.exercise_id)),
-                        ("name", gymclaw.json_util.str_val(m.name)),
-                        ("in_plan", gymclaw.json_util.bool_val(m.in_plan)),
-                        ("logged_sets", gymclaw.json_util.i64_val(m.logged_sets)),
-                        ("stand_in", gymclaw.json_util.opt_str_val(m.stand_in)),
-                    ]))
-                }
-                .Some(gymclaw.json_util.list_val(move arr))
+                let arr: Vec<MissingIllustrationDto> = [MissingIllustrationDto {
+                    exercise_id: m.exercise_id.clone(),
+                    name: m.name.clone(),
+                    in_plan: m.in_plan,
+                    logged_sets: m.logged_sets,
+                    stand_in: m.stand_in.clone(),
+                } for m in miss]
+                .Some(std.json.encode(arr))
             }
             "dashboard" => {
-                let addr = opt_flag(rest.view_of(), "--addr") ?? "127.0.0.1:8766"
-                let allowed = opt_flag(rest.view_of(), "--allowed-host") ?? "gymclaw.localhost"
+                let addr = opt_flag(rest, "--addr") ?? "127.0.0.1:8766"
+                let allowed = opt_flag(rest, "--allowed-host") ?? "gymclaw.localhost"
                 let auth: Option<gymclaw.web.WebAuth> = match gymclaw.config.telegram_token() {
                     .Some(bot_token) => {
                         let owner_id = gymclaw.config.owner_id()?
@@ -552,12 +650,12 @@ priv fn dispatch(args: [str]) -> u8 needs {
                     .Some(s) => .Some(s.to_i64())
                     .None => .None
                 }
-                .Some(gymclaw.json_util.obj_val([
-                    ("ok", gymclaw.json_util.bool_val(true)),
-                    ("provider_id", gymclaw.json_util.str_val(prov.provider_id())),
-                    ("count", gymclaw.json_util.f64_val(reading.raw_value.to_f64())),
-                    ("freshness_seconds", gymclaw.json_util.opt_i64_val(fresh)),
-                ]))
+                .Some(std.json.encode(CrowdTestDto {
+                    ok: true,
+                    provider_id: prov.provider_id(),
+                    count: reading.raw_value.to_f64(),
+                    freshness_seconds: fresh,
+                }))
             }
             "crowd-reset" => {
                 let (_, path) = gymclaw.config.paths()
@@ -566,10 +664,7 @@ priv fn dispatch(args: [str]) -> u8 needs {
                 let cleared = gymclaw.db.in_tx(conn) {
                     gymclaw.domain.crowd.reset_source(conn)?
                 }?
-                .Some(gymclaw.json_util.obj_val([
-                    ("ok", gymclaw.json_util.bool_val(true)),
-                    ("cleared", gymclaw.json_util.bool_val(cleared)),
-                ]))
+                .Some(std.json.encode(CrowdResetDto { ok: true, cleared }))
             }
             _ => fail gymclaw.error.domain("USAGE", "Unknown command: $cmd")
         }
@@ -580,8 +675,8 @@ priv fn dispatch(args: [str]) -> u8 needs {
         }
     }
 
-    if outcome is .Some(v) {
-        print_json(v)
+    if outcome is .Some(s) {
+        print_json_str(s)
     }
     0u8
 }
@@ -612,4 +707,27 @@ test "cli arg parsing and tools subcommand" {
     assert pos.len() == 2
     assert pos[0] == "get_week"
     assert pos[1] == "{\"week\":\"2026-10-12\"}"
+
+    // Verify omit_empty preserves Some(false) and Some(0) while omitting None.
+    let db_ok_json = std.json.encode(DoctorDbDto {
+        ok: true,
+        path: "/tmp/g.db",
+        schema_version: .Some(0),
+        expected_schema_version: .Some(0),
+        setup_done: .Some(false),
+        runtime_enabled: .Some(false),
+        personal_ics: .Some(false),
+        error: .None,
+    })
+    assert db_ok_json.contains("\"schema_version\":0")
+    assert db_ok_json.contains("\"setup_done\":false")
+    assert !db_ok_json.contains("\"error\"")
+
+    let db_err_json = std.json.encode(DoctorDbDto {
+        ok: false,
+        path: "/tmp/g.db",
+        error: .Some("missing"),
+    })
+    assert !db_err_json.contains("\"schema_version\"")
+    assert db_err_json.contains("\"error\":\"missing\"")
 }

@@ -134,48 +134,69 @@ priv fn sorted_words(name: str) -> Vec<str> {
     list
 }
 
-priv fn extract_artwork_url(v: std.json.Value) -> Option<str> {
-    let .Some(frames) = v.get_view("frames") else { return .None }
-    match frames {
-        .List { items } => {
-            if items.len() == 0 { return .None }
-            let .Some(attr) = items[0].get_view("attribution") else { return .None }
-            let .Some(src) = attr.get_view("source") else { return .None }
-            gymclaw.json_util.get_str(src.clone(), "url")
-        }
-        _ => .None
-    }
+@derive(std.Json)
+priv struct ManifestSource {
+    pub url: Option<str> = .None
 }
 
-priv fn parse_item(v: std.json.Value) -> Option<Item> {
-    let slug = gymclaw.json_util.get_str(v, "slug")?
-    let name = gymclaw.json_util.get_str(v, "name")?
-    let exercise_type = gymclaw.json_util.get_str(v, "exerciseType") ?? ""
-    let equipment = gymclaw.json_util.get_str(v, "equipment") ?? ""
-    let primary_muscle = gymclaw.json_util.get_str(v, "primaryMuscle") ?? ""
-    let is_stretch = gymclaw.json_util.get_bool(v, "isStretch") ?? false
-    let secondary_muscles: Vec<str> = []
-    if v.get_view("secondaryMuscles") is .Some(sec) {
-        match sec {
-            .List { items } => {
-                for i in 0..items.len() {
-                    if items[i].as_str() is .Some(m) {
-                        secondary_muscles.push(m)
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-    let artwork_url = extract_artwork_url(v)
+@derive(std.Json)
+priv struct ManifestAttribution {
+    pub source: Option<ManifestSource> = .None
+}
+
+@derive(std.Json)
+priv struct ManifestFrame {
+    pub attribution: Option<ManifestAttribution> = .None
+}
+
+@derive(std.Json)
+priv struct ManifestItem {
+    pub slug: Option<str> = .None
+    pub name: Option<str> = .None
+    @std.Json(rename: "exerciseType")
+    pub exercise_type: str = ""
+    pub equipment: str = ""
+    @std.Json(rename: "primaryMuscle")
+    pub primary_muscle: str = ""
+    @std.Json(rename: "isStretch")
+    pub is_stretch: bool = false
+    @std.Json(rename: "secondaryMuscles")
+    pub secondary_muscles: Vec<str> = []
+    pub frames: Vec<ManifestFrame> = []
+}
+
+@derive(std.Json)
+priv struct TemplateExRef {
+    pub id: Option<str> = .None
+    pub name: str = ""
+    pub guide_id: Option<str> = .None
+}
+
+@derive(std.Json)
+priv struct TemplateDefRefs {
+    pub exercises: Vec<TemplateExRef> = []
+    pub alternatives: Vec<TemplateExRef> = []
+}
+
+priv fn extract_artwork_url(frames: [ManifestFrame]) -> Option<str> {
+    if frames.is_empty() { return .None }
+    let .Some(attr) = frames[0].attribution else { return .None }
+    let .Some(src) = attr.source else { return .None }
+    src.url.clone()
+}
+
+priv fn manifest_to_item(raw: ManifestItem) -> Option<Item> {
+    let slug = raw.slug.clone()?
+    let name = raw.name.clone()?
+    let artwork_url = extract_artwork_url(raw.frames.view_of())
     .Some(Item {
         slug,
         name,
-        exercise_type,
-        equipment,
-        primary_muscle,
-        secondary_muscles,
-        is_stretch,
+        exercise_type: raw.exercise_type.clone(),
+        equipment: raw.equipment.clone(),
+        primary_muscle: raw.primary_muscle.clone(),
+        secondary_muscles: raw.secondary_muscles.clone(),
+        is_stretch: raw.is_stretch,
         artwork_url,
     })
 }
@@ -189,22 +210,21 @@ pub fn Catalog.load_from(assets_dir: str) -> Catalog needs { std.sys.Fs } fails 
         std.sys.IoError { .. } => fail gymclaw.error.io_err("workout guide manifest $manifest_path: io error")
         std.Malformed { .. } => fail gymclaw.error.io_err("workout guide manifest $manifest_path: invalid utf-8")
     }
-    let parsed = gymclaw.json_util.parse(text)?
+    let raw_items = try {
+        std.json.decode<Vec<ManifestItem>>(text)?
+    } catch {
+        e => fail gymclaw.error.json("workout guide manifest: ${e.format()}")
+    }
     let items: Map<str, Item> = Map.new()
     let slugs: Vec<str> = []
-    match parsed {
-        .List { items: arr } => {
-            for i in 0..arr.len() {
-                if parse_item(arr[i]) is .Some(item) {
-                    let slug = item.slug.clone()
-                    if !items.contains(slug) {
-                        slugs.push(slug.clone())
-                    }
-                    items.insert(move slug, move item)
-                }
+    for i in 0..raw_items.len() {
+        if manifest_to_item(raw_items[i]) is .Some(item) {
+            let slug = item.slug.clone()
+            if !items.contains(slug) {
+                slugs.push(slug.clone())
             }
+            items.insert(move slug, move item)
         }
-        _ => fail gymclaw.error.json("workout guide manifest must be a JSON array")
     }
     slugs.sort()
 
@@ -728,56 +748,54 @@ pub fn Catalog.missing(cat: Catalog, conn: gymclaw.db.sqlite.Connection) -> Vec<
         [],
     )?
     for r in 0..tpl_rows.len() {
-        let def = tpl_rows[r].get_json(0)?
-        let keys = ["exercises", "alternatives"]
-        for ki in 0..keys.len() {
-            if def.get_view(keys[ki]) is .Some(arr_v) {
-                match arr_v {
-                    .List { items } => {
-                        for j in 0..items.len() {
-                            let spec = items[j]
-                            let .Some(id) = gymclaw.json_util.get_str(spec, "id") else { continue }
-                            let name = gymclaw.json_util.get_str(spec, "name") ?? ""
-                            match gymclaw.json_util.get_str(spec, "guide_id") {
-                                .Some(_) => {
-                                    let _ = pictured.insert(id)
+        let def_raw = tpl_rows[r].get_str(0)?
+        let def = try {
+            std.json.decode<TemplateDefRefs>(def_raw)?
+        } catch {
+            e => fail gymclaw.error.json(e.format())
+        }
+        let all_specs: Vec<TemplateExRef> = []
+        for j in 0..def.exercises.len() { all_specs.push(def.exercises[j].clone()) }
+        for j in 0..def.alternatives.len() { all_specs.push(def.alternatives[j].clone()) }
+        for j in 0..all_specs.len() {
+            let .Some(id_v) = all_specs[j].id else { continue }
+            let id = id_v.clone()
+            let name = all_specs[j].name.clone()
+            match all_specs[j].guide_id {
+                .Some(_) => {
+                    let _ = pictured.insert(id)
+                }
+                .None => {
+                    if !named.contains(sorted_words_key(name)) {
+                        match found.lookup(id) {
+                            .Some(existing) => {
+                                let updated = Missing {
+                                    exercise_id: existing.exercise_id,
+                                    name: existing.name,
+                                    in_plan: true,
+                                    logged_sets: existing.logged_sets,
+                                    stand_in: existing.stand_in,
                                 }
-                                .None => {
-                                    if !named.contains(sorted_words_key(name)) {
-                                        match found.lookup(id) {
-                                            .Some(existing) => {
-                                                let updated = Missing {
-                                                    exercise_id: existing.exercise_id,
-                                                    name: existing.name,
-                                                    in_plan: true,
-                                                    logged_sets: existing.logged_sets,
-                                                    stand_in: existing.stand_in,
-                                                }
-                                                found.insert(id, move updated)
-                                            }
-                                            .None => {
-                                                let stand_in: Option<str> = match cat.closest(name) {
-                                                    .Some(e) => Option<str>.Some(e.guide_id)
-                                                    .None => Option<str>.None
-                                                }
-                                                found.insert(
-                                                    id.clone(),
-                                                    Missing {
-                                                        exercise_id: id,
-                                                        name,
-                                                        in_plan: true,
-                                                        logged_sets: 0,
-                                                        stand_in,
-                                                    },
-                                                )
-                                            }
-                                        }
-                                    }
+                                found.insert(id, move updated)
+                            }
+                            .None => {
+                                let stand_in: Option<str> = match cat.closest(name) {
+                                    .Some(e) => Option<str>.Some(e.guide_id)
+                                    .None => Option<str>.None
                                 }
+                                found.insert(
+                                    id.clone(),
+                                    Missing {
+                                        exercise_id: id,
+                                        name,
+                                        in_plan: true,
+                                        logged_sets: 0,
+                                        stand_in,
+                                    },
+                                )
                             }
                         }
                     }
-                    _ => {}
                 }
             }
         }

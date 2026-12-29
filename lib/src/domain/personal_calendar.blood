@@ -133,11 +133,70 @@ priv fn stored(
     out
 }
 
-priv fn opt_ts_json(o: Option<gymclaw.time.Ts>) -> std.json.Value {
-    match o {
-        .Some(ts) => gymclaw.json_util.str_val(ts.iso())
-        .None => gymclaw.json_util.null_val()
-    }
+@derive(Copy, std.Json)
+priv struct DisconnectedStatusDto {
+    pub connected: bool
+}
+
+@derive(std.Json)
+priv struct ConnectedStatusDto {
+    pub connected: bool
+    pub host: str
+    pub last_success_at: Option<str>
+    pub last_error_code: Option<str>
+    pub blockers: i64
+}
+
+@derive(std.Json)
+priv struct EventSummaryDto {
+    pub id: str
+    pub r#type: str
+}
+
+@derive(std.Json)
+priv struct InspectChangesResultDto {
+    pub warnings: Vec<str>
+    pub events: Vec<EventSummaryDto>
+    pub user_message_hint: Option<str>
+}
+
+@derive(std.Json)
+priv struct DisconnectResultDto {
+    pub warnings: Vec<str>
+    pub events: Vec<EventSummaryDto>
+    pub user_message_hint: Option<str>
+    pub connected: bool
+}
+
+@derive(std.Json)
+priv struct QuietRefreshResultDto {
+    pub refreshed: bool
+    pub warnings: Vec<str>
+    pub events: Vec<EventSummaryDto>
+    pub user_message_hint: Option<str>
+    @std.Json(omit_empty)
+    pub error_code: Option<str> = .None
+}
+
+@derive(std.Json)
+priv struct RefreshOkResultDto {
+    pub warnings: Vec<str>
+    pub events: Vec<EventSummaryDto>
+    pub user_message_hint: Option<str>
+    pub refreshed: bool
+    pub blockers: i64
+}
+
+@derive(std.Json)
+priv struct PlanningAttentionDto {
+    pub warnings: Vec<str>
+}
+
+@derive(std.Json)
+priv struct BlockersChangedPayloadDto {
+    pub added: i64
+    pub removed: i64
+    pub warnings: Vec<str>
 }
 
 /// Connection status without the URL (a capability secret): only its host.
@@ -145,16 +204,20 @@ pub fn status(
     db: gymclaw.db.sqlite.Connection,
 ) -> std.json.Value needs { gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let Some(st) = load_state(db)? else {
-        return gymclaw.json_util.obj_val([("connected", gymclaw.json_util.bool_val(false))])
+        return gymclaw.json_util.to_value(DisconnectedStatusDto { connected: false })
     }
     let count = stored(db)?.len().to_i64()
-    gymclaw.json_util.obj_val([
-        ("connected", gymclaw.json_util.bool_val(true)),
-        ("host", gymclaw.json_util.str_val(url_host(st.url))),
-        ("last_success_at", opt_ts_json(st.last_success_at)),
-        ("last_error_code", gymclaw.json_util.opt_str_val(st.last_error_code)),
-        ("blockers", gymclaw.json_util.i64_val(count)),
-    ])
+    let last_ok: Option<str> = match st.last_success_at {
+        .Some(ts) => .Some(ts.iso())
+        .None => .None
+    }
+    gymclaw.json_util.to_value(ConnectedStatusDto {
+        connected: true,
+        host: url_host(st.url),
+        last_success_at: last_ok,
+        last_error_code: st.last_error_code.clone(),
+        blockers: count,
+    })
 }
 
 /// Store the feed and fetch it now; a bad URL or failing feed is an error, nothing half-connected.
@@ -211,20 +274,22 @@ pub fn disconnect(
     let _ = db.execute("DELETE FROM personal_calendar_state WHERE id = 1", [])?
     let empty: Vec<gymclaw.providers.ics.Interval> = []
     let result = inspect_changes(db, old.view_of(), empty.view_of(), now)?
-    gymclaw.json_util.merge_objects(
-        result,
-        gymclaw.json_util.obj_val([("connected", gymclaw.json_util.bool_val(false))]),
-    )
+    gymclaw.json_util.to_value(DisconnectResultDto {
+        warnings: result.warnings,
+        events: result.events,
+        user_message_hint: result.user_message_hint,
+        connected: false,
+    })
 }
 
-priv fn quiet_result(extra: std.json.Value) -> std.json.Value {
-    let base = gymclaw.json_util.obj_val([
-        ("refreshed", gymclaw.json_util.bool_val(false)),
-        ("warnings", gymclaw.json_util.list_val([])),
-        ("events", gymclaw.json_util.list_val([])),
-        ("user_message_hint", gymclaw.json_util.null_val()),
-    ])
-    gymclaw.json_util.merge_objects(base, extra)
+priv fn quiet_result(error_code: Option<str>) -> std.json.Value {
+    gymclaw.json_util.to_value(QuietRefreshResultDto {
+        refreshed: false,
+        warnings: [],
+        events: [],
+        user_message_hint: .None,
+        error_code: error_code.clone(),
+    })
 }
 
 priv fn intervals_equal(a: [gymclaw.providers.ics.Interval], b: [gymclaw.providers.ics.Interval]) -> bool {
@@ -249,12 +314,12 @@ pub fn refresh(
     send: (gymclaw.providers.ics.FetchRequest) -> Result<gymclaw.providers.ics.FetchResponse, gymclaw.error.Error>,
 ) -> std.json.Value needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let Some(st) = load_state(db)? else {
-        return quiet_result(gymclaw.json_util.empty_obj())
+        return quiet_result(.None)
     }
     if !options.force {
         if st.fetched_at is .Some(at) {
             if now.ns - at.ns < REFRESH_EVERY_NS {
-                return quiet_result(gymclaw.json_util.empty_obj())
+                return quiet_result(.None)
             }
         }
     }
@@ -280,9 +345,7 @@ pub fn refresh(
             if options.strict {
                 fail err
             }
-            return quiet_result(gymclaw.json_util.obj_val([
-                ("error_code", gymclaw.json_util.str_val(err.code())),
-            ]))
+            return quiet_result(.Some(err.code()))
         }
     }
     st.last_success_at = .Some(now)
@@ -310,20 +373,20 @@ pub fn refresh(
         }
     }
     let result = inspect_changes(db, old.view_of(), dedup.view_of(), now)?
-    gymclaw.json_util.merge_objects(
-        result,
-        gymclaw.json_util.obj_val([
-            ("refreshed", gymclaw.json_util.bool_val(true)),
-            ("blockers", gymclaw.json_util.i64_val(dedup.len().to_i64())),
-        ]),
-    )
+    gymclaw.json_util.to_value(RefreshOkResultDto {
+        warnings: result.warnings,
+        events: result.events,
+        user_message_hint: result.user_message_hint,
+        refreshed: true,
+        blockers: dedup.len().to_i64(),
+    })
 }
 
 priv fn emit_event(
     db: gymclaw.db.sqlite.Connection,
     kind: str,
     now: gymclaw.time.Ts,
-    payload: std.json.Value,
+    payload_str: str,
 ) -> str needs { std.sys.Random, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let id = gymclaw.db.new_id()
     let _ = db.execute(
@@ -332,7 +395,7 @@ priv fn emit_event(
             gymclaw.db.sqlite.val_text(id),
             gymclaw.db.sqlite.val_text(kind),
             gymclaw.db.sqlite.val_ts(now),
-            gymclaw.db.sqlite.val_text(payload.encode()),
+            gymclaw.db.sqlite.val_text(payload_str),
         ],
     )?
     id
@@ -352,7 +415,7 @@ priv fn inspect_changes(
     old: [gymclaw.providers.ics.Interval],
     new_ivs: [gymclaw.providers.ics.Interval],
     now: gymclaw.time.Ts,
-) -> std.json.Value needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
+) -> InspectChangesResultDto needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let profile = gymclaw.domain.profile.get_profile(db)?
     let tz = profile.tz()
 
@@ -393,11 +456,11 @@ priv fn inspect_changes(
         }
     }
     if changed.is_empty() {
-        return gymclaw.json_util.obj_val([
-            ("warnings", gymclaw.json_util.list_val([])),
-            ("events", gymclaw.json_util.list_val([])),
-            ("user_message_hint", gymclaw.json_util.null_val()),
-        ])
+        return InspectChangesResultDto {
+            warnings: [],
+            events: [],
+            user_message_hint: .None,
+        }
     }
 
     let weeks: Vec<str> = []
@@ -444,54 +507,36 @@ priv fn inspect_changes(
     }
 
     if !warnings.is_empty() {
-        let w_vals: Vec<std.json.Value> = []
-        for i in 0..warnings.len() {
-            w_vals.push(gymclaw.json_util.str_val(warnings[i]))
-        }
         let _ = emit_event(
             db,
             "planning.attention",
             now,
-            gymclaw.json_util.obj_val([
-                ("warnings", gymclaw.json_util.list_val(move w_vals)),
-            ]),
+            std.json.encode(PlanningAttentionDto { warnings: warnings.clone() }),
         )?
     }
 
-    let warn_json: Vec<std.json.Value> = []
-    for i in 0..warnings.len() {
-        warn_json.push(gymclaw.json_util.str_val(warnings[i]))
-    }
     let ev_id = emit_event(
         db,
         "calendar.personal_blockers_changed",
         now,
-        gymclaw.json_util.obj_val([
-            ("added", gymclaw.json_util.i64_val(added)),
-            ("removed", gymclaw.json_util.i64_val(removed)),
-            ("warnings", gymclaw.json_util.list_val(move warn_json)),
-        ]),
+        std.json.encode(BlockersChangedPayloadDto {
+            added,
+            removed,
+            warnings: warnings.clone(),
+        }),
     )?
 
-    let warn_out: Vec<std.json.Value> = []
-    for i in 0..warnings.len() {
-        warn_out.push(gymclaw.json_util.str_val(warnings[i]))
-    }
-    let hint = if warnings.is_empty() {
-        gymclaw.json_util.null_val()
+    let hint: Option<str> = if warnings.is_empty() {
+        .None
     } else {
         let joined = std.text.join(warnings, " ")
-        gymclaw.json_util.str_val("Personal calendar changed. $joined")
+        .Some("Personal calendar changed. $joined")
     }
-    let ev_obj = gymclaw.json_util.obj_val([
-        ("id", gymclaw.json_util.str_val(ev_id)),
-        ("type", gymclaw.json_util.str_val("calendar.personal_blockers_changed")),
-    ])
-    gymclaw.json_util.obj_val([
-        ("warnings", gymclaw.json_util.list_val(move warn_out)),
-        ("events", gymclaw.json_util.list_val([ev_obj])),
-        ("user_message_hint", hint),
-    ])
+    InspectChangesResultDto {
+        warnings: move warnings,
+        events: [EventSummaryDto { id: ev_id, r#type: "calendar.personal_blockers_changed" }],
+        user_message_hint: hint,
+    }
 }
 
 test "personal blocker reports conflict, throttles, and outage keeps blockers" {

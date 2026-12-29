@@ -139,61 +139,416 @@ pub fn Agent.now(a: Agent) -> gymclaw.time.Ts needs { std.sys.Clock } {
     a.fixed_now ?? gymclaw.time.Ts.now()
 }
 
+@derive(std.Json)
+priv struct JsonTypeOnly {
+    pub r#type: str
+}
+
+@derive(std.Json)
+priv struct JsonStrField {
+    pub r#type: str
+    pub description: str
+}
+
+@derive(std.Json)
+priv struct ButtonSchemaProps {
+    pub label: JsonTypeOnly
+    pub value: JsonTypeOnly
+}
+
+@derive(std.Json)
+priv struct ButtonItemSchema {
+    pub r#type: str
+    pub required: Vec<str>
+    pub properties: ButtonSchemaProps
+}
+
+@derive(std.Json)
+priv struct ButtonsSchema {
+    pub r#type: str
+    pub description: str
+    pub items: ButtonItemSchema
+}
+
+@derive(std.Json)
+priv struct ExercisesSchema {
+    pub r#type: str
+    pub description: str
+    pub items: JsonTypeOnly
+}
+
+@derive(std.Json)
+priv struct MessageSchemaProps {
+    pub text: JsonStrField
+    pub buttons: ButtonsSchema
+    pub exercises: ExercisesSchema
+}
+
+@derive(std.Json)
+priv struct MessageSchema {
+    pub r#type: str
+    pub description: str
+    pub additionalProperties: bool
+    pub required: Vec<str>
+    pub properties: MessageSchemaProps
+}
+
+@derive(std.Json)
+priv struct ReplySchemaProps {
+    pub message: MessageSchema
+    pub react: JsonStrField
+}
+
+@derive(std.Json)
+priv struct ReplySchema {
+    pub r#type: str
+    pub additionalProperties: bool
+    pub properties: ReplySchemaProps
+}
+
+@derive(std.Json)
+priv struct ToolSpecFn {
+    pub name: str
+    pub description: str
+    pub parameters: ReplySchema
+}
+
+@derive(std.Json)
+priv struct ToolSpecDto {
+    pub r#type: str
+    pub function: ToolSpecFn
+}
+
+@derive(std.Json)
+priv struct TextPartDto {
+    pub r#type: str
+    pub text: str
+}
+
+@derive(std.Json)
+priv struct BlobPartDto {
+    pub r#type: str
+    pub blob: str
+}
+
+@derive(std.Json)
+priv struct SystemPartsMessage {
+    pub role: str
+    pub content: Vec<TextPartDto>
+}
+
+@derive(std.Json)
+priv struct RoleContentMessage {
+    pub role: str
+    pub content: str
+}
+
+@derive(std.Json)
+priv struct OptContentMessage {
+    pub role: str
+    pub content: Option<str>
+}
+
+@derive(std.Json)
+priv struct AssistantToolCallsMessage {
+    pub role: str
+    pub content: Option<str>
+    pub tool_calls: Vec<std.json.Value>
+}
+
+@derive(std.Json)
+priv struct ToolResultMessage {
+    pub role: str
+    pub tool_call_id: str
+    pub content: str
+}
+
+@derive(std.Json)
+priv struct MessageObjPatch {
+    pub message: std.json.Value
+}
+
+@derive(std.Json)
+priv struct MessageTextInner {
+    pub text: str
+}
+
+@derive(std.Json)
+priv struct MessageTextPatch {
+    pub message: MessageTextInner
+}
+
+@derive(std.Json)
+priv struct ContentStrPatch {
+    pub content: str
+}
+
+@derive(std.Json)
+priv struct ContentListPatch {
+    pub content: Vec<std.json.Value>
+}
+
+@derive(std.Json)
+priv struct ToolResultSummary {
+    pub chars: i64
+    pub sha: str
+    pub preview: str
+}
+
+@derive(std.Json)
+priv struct ToolLogEvent {
+    pub ev: str
+    pub run: str
+    pub call: str
+    pub name: str
+    pub ms: i64
+    pub ok: bool
+    pub error: Option<str>
+    pub args: std.json.Value
+    pub result: ToolResultSummary
+    pub changes: Option<std.json.Value>
+}
+
+@derive(std.Json)
+priv struct RaisedEventDto {
+    pub r#type: str
+    pub payload: std.json.Value
+}
+
+@derive(std.Json)
+priv struct RaisedPatch {
+    pub raised: Vec<RaisedEventDto>
+}
+
+@derive(std.Json)
+priv struct ResultWithRaised {
+    pub result: std.json.Value
+    pub raised: Vec<RaisedEventDto>
+}
+
+@derive(std.Json)
+priv struct ErrorDetailDto {
+    pub code: str
+    pub message: str
+}
+
+@derive(std.Json)
+priv struct ErrorFallbackDto {
+    pub ok: bool
+    pub error: ErrorDetailDto
+}
+
+@derive(Copy, std.Json)
+priv struct OkTrueDto {
+    pub ok: bool
+}
+
+@derive(Copy, std.Json)
+priv struct AlreadyDonePatch {
+    pub already_done: bool
+}
+
+@derive(std.Json)
+priv struct UsageDto {
+    pub input: Option<i64>
+    pub output: Option<i64>
+    pub reasoning: Option<i64>
+    pub cacheRead: Option<i64>
+    pub cost: Option<f64>
+}
+
+@derive(std.Json)
+priv struct CallEntryDto {
+    pub input: Option<i64>
+    pub output: Option<i64>
+    pub reasoning: Option<i64>
+    pub cacheRead: Option<i64>
+    pub cost: Option<f64>
+    pub stop: Option<str>
+    pub toolCalls: i64
+    pub forced: Option<str>
+}
+
+@derive(std.Json)
+priv struct RunEndLogEvent {
+    pub ev: str
+    pub run: str
+    pub session: str
+    pub trigger: str
+    pub ok: bool
+    pub error: Option<str>
+    pub diagnosis: Option<str>
+    pub ms: i64
+    pub calls: Vec<std.json.Value>
+    pub noReply: Option<bool>
+    pub reply: str
+    pub flags: Option<Vec<str>>
+}
+
+@derive(std.Json)
+priv struct LlmInputLogEvent {
+    pub ev: str
+    pub run: str
+    pub session: str
+    pub trigger: str
+    pub provider: str
+    pub model: str
+    pub commit: str
+    pub stableBlob: str
+    pub toolsBlob: str
+    pub history: i64
+    pub historyChars: i64
+    pub systemChars: i64
+    pub systemSha: str
+    pub tools: i64
+    pub toolsChars: i64
+    pub images: Option<i64>
+    pub chars: i64
+    pub prompt: str
+}
+
+@derive(std.Json)
+priv struct ModelCallErrEvent {
+    pub ev: str
+    pub run: str
+    pub call: i64
+    pub provider: str
+    pub model: str
+    pub ms: i64
+    pub outcome: str
+    pub error: str
+    pub from: i64
+    pub messages: Vec<std.json.Value>
+    pub forced: Option<str>
+}
+
+@derive(std.Json)
+priv struct ModelCallOkEvent {
+    pub ev: str
+    pub run: str
+    pub call: i64
+    pub provider: Option<str>
+    pub model: str
+    pub ms: i64
+    pub ttfbMs: i64
+    pub outcome: str
+    pub reqBytes: i64
+    pub resBytes: i64
+    pub from: i64
+    pub messages: Vec<std.json.Value>
+    pub settings: std.json.Value
+    pub forced: Option<str>
+    pub message: std.json.Value
+    pub generationId: Option<str>
+}
+
+@derive(std.Json)
+priv struct LlmOutputLogEvent {
+    pub ev: str
+    pub run: str
+    pub model: str
+    pub usage: UsageDto
+    pub stop: Option<str>
+}
+
+@derive(std.Json)
+priv struct CuratorLlmInputEvent {
+    pub ev: str
+    pub run: str
+    pub session: str
+    pub trigger: str
+    pub provider: str
+    pub model: str
+    pub commit: str
+    pub stableBlob: str
+    pub toolsBlob: str
+    pub tools: i64
+}
+
+@derive(std.Json)
+priv struct CuratorModelCallEvent {
+    pub ev: str
+    pub run: str
+    pub call: i64
+    pub provider: Option<str>
+    pub model: str
+    pub ms: i64
+    pub ttfbMs: i64
+    pub outcome: str
+    pub from: i64
+    pub messages: Vec<std.json.Value>
+    pub settings: std.json.Value
+    pub message: std.json.Value
+    pub generationId: Option<str>
+}
+
+@derive(std.Json)
+priv struct CuratorEndEvent {
+    pub ev: str
+    pub run: str
+    pub key: str
+    pub model: str
+    pub ms: i64
+    pub calls: i64
+    pub saved: Vec<str>
+}
+
+priv fn build_reply_schema() -> ReplySchema {
+    ReplySchema {
+        r#type: "object",
+        additionalProperties: false,
+        properties: ReplySchemaProps {
+            message: MessageSchema {
+                r#type: "object",
+                description: "The message to send. Omit to send none.",
+                additionalProperties: false,
+                required: ["text"],
+                properties: MessageSchemaProps {
+                    text: JsonStrField {
+                        r#type: "string",
+                        description: "What the owner reads (Markdown: **bold**, `code`). Introduces the buttons when there are any.",
+                    },
+                    buttons: ButtonsSchema {
+                        r#type: "array",
+                        description: "Choices as buttons under the text, one row each (at most 8).",
+                        items: ButtonItemSchema {
+                            r#type: "object",
+                            required: ["label", "value"],
+                            properties: ButtonSchemaProps {
+                                label: JsonTypeOnly { r#type: "string" },
+                                value: JsonTypeOnly { r#type: "string" },
+                            },
+                        },
+                    },
+                    exercises: ExercisesSchema {
+                        r#type: "array",
+                        description: "Catalog guide_ids to show as one picture (at most 12).",
+                        items: JsonTypeOnly { r#type: "string" },
+                    },
+                },
+            },
+            react: JsonStrField {
+                r#type: "string",
+                description: "One emoji reaction on the owner's message instead of (or with) a message, e.g. 👍 or 👌.",
+            },
+        },
+    }
+}
+
 /// JSON schema for the `reply` tool.
 pub fn reply_schema() -> std.json.Value {
-    gymclaw.json_util.obj_val([
-        ("type", gymclaw.json_util.str_val("object")),
-        ("additionalProperties", gymclaw.json_util.bool_val(false)),
-        ("properties", gymclaw.json_util.obj_val([
-            ("message", gymclaw.json_util.obj_val([
-                ("type", gymclaw.json_util.str_val("object")),
-                ("description", gymclaw.json_util.str_val("The message to send. Omit to send none.")),
-                ("additionalProperties", gymclaw.json_util.bool_val(false)),
-                ("required", gymclaw.json_util.list_val([gymclaw.json_util.str_val("text")])),
-                ("properties", gymclaw.json_util.obj_val([
-                    ("text", gymclaw.json_util.obj_val([
-                        ("type", gymclaw.json_util.str_val("string")),
-                        ("description", gymclaw.json_util.str_val("What the owner reads (Markdown: **bold**, `code`). Introduces the buttons when there are any.")),
-                    ])),
-                    ("buttons", gymclaw.json_util.obj_val([
-                        ("type", gymclaw.json_util.str_val("array")),
-                        ("description", gymclaw.json_util.str_val("Choices as buttons under the text, one row each (at most 8).")),
-                        ("items", gymclaw.json_util.obj_val([
-                            ("type", gymclaw.json_util.str_val("object")),
-                            ("required", gymclaw.json_util.list_val([
-                                gymclaw.json_util.str_val("label"),
-                                gymclaw.json_util.str_val("value"),
-                            ])),
-                            ("properties", gymclaw.json_util.obj_val([
-                                ("label", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("string"))])),
-                                ("value", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("string"))])),
-                            ])),
-                        ])),
-                    ])),
-                    ("exercises", gymclaw.json_util.obj_val([
-                        ("type", gymclaw.json_util.str_val("array")),
-                        ("description", gymclaw.json_util.str_val("Catalog guide_ids to show as one picture (at most 12).")),
-                        ("items", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("string"))])),
-                    ])),
-                ])),
-            ])),
-            ("react", gymclaw.json_util.obj_val([
-                ("type", gymclaw.json_util.str_val("string")),
-                ("description", gymclaw.json_util.str_val("One emoji reaction on the owner's message instead of (or with) a message, e.g. 👍 or 👌.")),
-            ])),
-        ])),
-    ])
+    gymclaw.json_util.to_value(build_reply_schema())
 }
 
 priv fn reply_tool_spec() -> std.json.Value {
-    gymclaw.json_util.obj_val([
-        ("type", gymclaw.json_util.str_val("function")),
-        ("function", gymclaw.json_util.obj_val([
-            ("name", gymclaw.json_util.str_val(REPLY)),
-            ("description", gymclaw.json_util.str_val("Finish the turn: what the owner gets. Call it once, last. With no fields the owner gets nothing.")),
-            ("parameters", reply_schema()),
-        ])),
-    ])
+    gymclaw.json_util.to_value(ToolSpecDto {
+        r#type: "function",
+        function: ToolSpecFn {
+            name: REPLY,
+            description: "Finish the turn: what the owner gets. Call it once, last. With no fields the owner gets nothing.",
+            parameters: build_reply_schema(),
+        },
+    })
 }
 
 /// Tool definitions in OpenAI format, `reply` last: the tools the model is offered.
@@ -349,15 +704,15 @@ priv fn unstring_message(args: std.json.Value) -> std.json.Value {
             if leading_object(trimmed) is .Some(obj) {
                 return gymclaw.json_util.merge_objects(
                     args,
-                    gymclaw.json_util.obj_val([("message", move obj)]),
+                    gymclaw.json_util.to_value(MessageObjPatch { message: move obj }),
                 )
             }
         } else {
             return gymclaw.json_util.merge_objects(
                 args,
-                gymclaw.json_util.obj_val([
-                    ("message", gymclaw.json_util.obj_val([("text", gymclaw.json_util.str_val(text))])),
-                ]),
+                gymclaw.json_util.to_value(MessageTextPatch {
+                    message: MessageTextInner { text: text.clone() },
+                }),
             )
         }
     }
@@ -561,16 +916,16 @@ priv fn trajectory(messages: [std.json.Value], from: u64, stable_blob: str) -> V
             let patched = match r.get_view("content") {
                 .Some(.List { items }) if items.len() > 0 => {
                     let parts: Vec<std.json.Value> = Vec.with_capacity(items.len())
-                    parts.push(gymclaw.json_util.obj_val([
-                        ("type", gymclaw.json_util.str_val("text")),
-                        ("blob", gymclaw.json_util.str_val(stable_blob)),
-                    ]))
+                    parts.push(gymclaw.json_util.to_value(BlobPartDto {
+                        r#type: "text",
+                        blob: stable_blob.clone(),
+                    }))
                     for j in 1..items.len() {
                         parts.push(items[j].clone())
                     }
                     gymclaw.json_util.merge_objects(
                         r,
-                        gymclaw.json_util.obj_val([("content", gymclaw.json_util.list_val(move parts))]),
+                        gymclaw.json_util.to_value(ContentListPatch { content: move parts }),
                     )
                 }
                 _ => r
@@ -691,39 +1046,35 @@ priv fn Agent.log_tool(
     changes: Option<std.json.Value>,
 ) needs { std.sys.Clock, std.sys.Fs } {
     let text = result.encode()
-    let err_val = match result.get_view("error") {
+    let err_opt: Option<str> = match result.get_view("error") {
         .Some(eo) => {
             let eobj = eo.to_owned()
             match gymclaw.json_util.get_str(eobj, "code") {
                 .Some(code) => {
                     let msg = gymclaw.json_util.get_str(eobj, "message") ?? ""
-                    gymclaw.json_util.str_val(gymclaw.agent.turnlog.scrub("$code: $msg", 500))
+                    .Some(gymclaw.agent.turnlog.scrub("$code: $msg", 500))
                 }
-                .None => gymclaw.json_util.null_val()
+                .None => .None
             }
         }
-        .None => gymclaw.json_util.null_val()
+        .None => .None
     }
-    let ch_val = match changes {
-        .Some(c) => c.clone()
-        .None => gymclaw.json_util.null_val()
-    }
-    agent.log.log(gymclaw.json_util.obj_val([
-        ("ev", gymclaw.json_util.str_val("tool")),
-        ("run", gymclaw.json_util.str_val(run)),
-        ("call", gymclaw.json_util.str_val(call_id)),
-        ("name", gymclaw.json_util.str_val(name)),
-        ("ms", gymclaw.json_util.i64_val(ms.to_i64())),
-        ("ok", gymclaw.json_util.bool_val(ok)),
-        ("error", err_val),
-        ("args", gymclaw.agent.turnlog.clean(args, 1000, 0)),
-        ("result", gymclaw.json_util.obj_val([
-            ("chars", gymclaw.json_util.i64_val(text.len().to_i64())),
-            ("sha", gymclaw.json_util.str_val(gymclaw.agent.turnlog.sha(text))),
-            ("preview", gymclaw.json_util.str_val(gymclaw.agent.turnlog.scrub(text, 1000))),
-        ])),
-        ("changes", ch_val),
-    ]))
+    agent.log.log(gymclaw.json_util.to_value(ToolLogEvent {
+        ev: "tool",
+        run: run.clone(),
+        call: call_id.clone(),
+        name: name.clone(),
+        ms: ms.to_i64(),
+        ok,
+        error: err_opt,
+        args: gymclaw.agent.turnlog.clean(args, 1000, 0),
+        result: ToolResultSummary {
+            chars: text.len().to_i64(),
+            sha: gymclaw.agent.turnlog.sha(text),
+            preview: gymclaw.agent.turnlog.scrub(text, 1000),
+        },
+        changes: changes.clone(),
+    }))
 }
 
 /// Run one tool call in its own transaction, recording the rows it changes.
@@ -781,24 +1132,24 @@ priv fn Agent.tool(
             let raised_events = gymclaw.domain.events.raised_since(db, mark)?
             let raised_ids: Vec<str> = []
             if !raised_events.is_empty() {
-                let shown_list: Vec<std.json.Value> = []
+                let shown_list: Vec<RaisedEventDto> = []
                 for i in 0..raised_events.len() {
                     raised_ids.push(raised_events[i].id.clone())
-                    shown_list.push(gymclaw.json_util.obj_val([
-                        ("type", gymclaw.json_util.str_val(raised_events[i].kind)),
-                        ("payload", raised_events[i].payload_json.clone()),
-                    ]))
+                    shown_list.push(RaisedEventDto {
+                        r#type: raised_events[i].kind.clone(),
+                        payload: raised_events[i].payload_json.clone(),
+                    })
                 }
                 if value.is_object() {
                     value = gymclaw.json_util.merge_objects(
                         value,
-                        gymclaw.json_util.obj_val([("raised", gymclaw.json_util.list_val(move shown_list))]),
+                        gymclaw.json_util.to_value(RaisedPatch { raised: move shown_list }),
                     )
                 } else {
-                    value = gymclaw.json_util.obj_val([
-                        ("result", move value),
-                        ("raised", gymclaw.json_util.list_val(move shown_list)),
-                    ])
+                    value = gymclaw.json_util.to_value(ResultWithRaised {
+                        result: move value,
+                        raised: move shown_list,
+                    })
                 }
             }
             let ch: Option<std.json.Value> = match sess_opt {
@@ -817,27 +1168,24 @@ priv fn Agent.tool(
             let err_json = try {
                 std.json.Value.parse(e.to_json_str())?
             } catch {
-                _ => gymclaw.json_util.obj_val([
-                    ("ok", gymclaw.json_util.bool_val(false)),
-                    ("error", gymclaw.json_util.obj_val([
-                        ("code", gymclaw.json_util.str_val(e.code())),
-                        ("message", gymclaw.json_util.str_val(e.message())),
-                    ])),
-                ])
+                _ => gymclaw.json_util.to_value(ErrorFallbackDto {
+                    ok: false,
+                    error: ErrorDetailDto { code: e.code(), message: e.message() },
+                })
             }
             Ran { value: err_json, ok: false, saved: .None, raised: [], changes: .None, coach_views: [] }
         }
     }
 }
 
-priv fn usage_to_json(u: gymclaw.agent.openrouter.Usage) -> std.json.Value {
-    gymclaw.json_util.obj_val([
-        ("input", match u.input { .Some(n) => gymclaw.json_util.i64_val(n.to_i64()), .None => gymclaw.json_util.null_val() }),
-        ("output", match u.output { .Some(n) => gymclaw.json_util.i64_val(n.to_i64()), .None => gymclaw.json_util.null_val() }),
-        ("reasoning", match u.reasoning { .Some(n) => gymclaw.json_util.i64_val(n.to_i64()), .None => gymclaw.json_util.null_val() }),
-        ("cacheRead", match u.cache_read { .Some(n) => gymclaw.json_util.i64_val(n.to_i64()), .None => gymclaw.json_util.null_val() }),
-        ("cost", gymclaw.json_util.opt_f64_val(u.cost)),
-    ])
+priv fn usage_dto(u: gymclaw.agent.openrouter.Usage) -> UsageDto {
+    UsageDto {
+        input: match u.input { .Some(n) => .Some(n.to_i64()), .None => .None },
+        output: match u.output { .Some(n) => .Some(n.to_i64()), .None => .None },
+        reasoning: match u.reasoning { .Some(n) => .Some(n.to_i64()), .None => .None },
+        cacheRead: match u.cache_read { .Some(n) => .Some(n.to_i64()), .None => .None },
+        cost: u.cost,
+    }
 }
 
 /// One turn over the chat window. Never fails: problems become a sanitized reply.
@@ -916,30 +1264,26 @@ pub fn Agent.turn(
         flags.push(f.clone())
     }
     flags.sort()
-    let flags_val = if flags.is_empty() {
-        gymclaw.json_util.null_val()
+    let flags_opt: Option<Vec<str>> = if flags.is_empty() {
+        .None
     } else {
-        let fv: Vec<std.json.Value> = []
-        for i in 0..flags.len() {
-            fv.push(gymclaw.json_util.str_val(flags[i]))
-        }
-        gymclaw.json_util.list_val(move fv)
+        .Some(move flags)
     }
     let no_reply = reply.message is .None && reply.react is .None
-    agent.log.log(gymclaw.json_util.obj_val([
-        ("ev", gymclaw.json_util.str_val("run_end")),
-        ("run", gymclaw.json_util.str_val(run_id)),
-        ("session", gymclaw.json_util.str_val("telegram:owner")),
-        ("trigger", gymclaw.json_util.str_val(trigger_label(input))),
-        ("ok", gymclaw.json_util.bool_val(!failed)),
-        ("error", match error_opt { .Some(e) => gymclaw.json_util.str_val(gymclaw.agent.turnlog.scrub(e, 500)), .None => gymclaw.json_util.null_val() }),
-        ("diagnosis", if failed { gymclaw.json_util.str_val(gymclaw.agent.failure.diagnose(acc.state)) } else { gymclaw.json_util.null_val() }),
-        ("ms", gymclaw.json_util.i64_val(started.elapsed_ms().to_i64())),
-        ("calls", gymclaw.json_util.list_val(acc.calls_log.clone())),
-        ("noReply", if no_reply { gymclaw.json_util.bool_val(true) } else { gymclaw.json_util.null_val() }),
-        ("reply", gymclaw.json_util.str_val(gymclaw.agent.turnlog.scrub(text, 4000))),
-        ("flags", flags_val),
-    ]))
+    agent.log.log(gymclaw.json_util.to_value(RunEndLogEvent {
+        ev: "run_end",
+        run: run_id.clone(),
+        session: "telegram:owner",
+        trigger: trigger_label(input),
+        ok: !failed,
+        error: match error_opt { .Some(e) => .Some(gymclaw.agent.turnlog.scrub(e, 500)), .None => .None },
+        diagnosis: if failed { .Some(gymclaw.agent.failure.diagnose(acc.state)) } else { .None },
+        ms: started.elapsed_ms().to_i64(),
+        calls: acc.calls_log.clone(),
+        noReply: if no_reply { .Some(true) } else { .None },
+        reply: gymclaw.agent.turnlog.scrub(text, 4000),
+        flags: flags_opt,
+    }))
     if failed {
         acc.settles.clear()
     }
@@ -981,30 +1325,24 @@ priv fn Agent.run_loop(
     }
     let system_text = "$stable$now_state"
     let messages: Vec<std.json.Value> = [
-        gymclaw.json_util.obj_val([
-            ("role", gymclaw.json_util.str_val("system")),
-            ("content", gymclaw.json_util.list_val([
-                gymclaw.json_util.obj_val([
-                    ("type", gymclaw.json_util.str_val("text")),
-                    ("text", gymclaw.json_util.str_val(stable)),
-                ]),
-                gymclaw.json_util.obj_val([
-                    ("type", gymclaw.json_util.str_val("text")),
-                    ("text", gymclaw.json_util.str_val(now_state)),
-                ]),
-            ])),
-        ]),
+        gymclaw.json_util.to_value(SystemPartsMessage {
+            role: "system",
+            content: [
+                TextPartDto { r#type: "text", text: stable.clone() },
+                TextPartDto { r#type: "text", text: now_state.clone() },
+            ],
+        }),
     ]
     let hist_len = hist.len()
-    let hist_chars = gymclaw.json_util.list_val(hist.clone()).encode().len()
+    let hist_chars = std.json.Value.List { items: hist.clone().items }.encode().len()
     for i in 0..hist.len() {
         messages.push(hist[i].clone())
     }
     if input.prompt is .Some(ephemeral) {
-        messages.push(gymclaw.json_util.obj_val([
-            ("role", gymclaw.json_util.str_val("user")),
-            ("content", gymclaw.json_util.str_val(ephemeral)),
-        ]))
+        messages.push(gymclaw.json_util.to_value(RoleContentMessage {
+            role: "user",
+            content: ephemeral.clone(),
+        }))
     }
     let images = gymclaw.agent.media.attach(mut messages, input.images.view_of())
     let model = if images > 0 { agent.vision_model } else { agent.chat_model }
@@ -1021,28 +1359,30 @@ priv fn Agent.run_loop(
             break
         }
     }
-    let stable_blob = agent.log.blob(gymclaw.json_util.str_val(stable))
-    let tools_blob = agent.log.blob(gymclaw.json_util.list_val(specs.clone()))
-    agent.log.log(gymclaw.json_util.obj_val([
-        ("ev", gymclaw.json_util.str_val("llm_input")),
-        ("run", gymclaw.json_util.str_val(run_id)),
-        ("session", gymclaw.json_util.str_val("telegram:owner")),
-        ("trigger", gymclaw.json_util.str_val(trigger_label(input))),
-        ("provider", gymclaw.json_util.str_val("openrouter")),
-        ("model", gymclaw.json_util.str_val(model)),
-        ("commit", gymclaw.json_util.str_val(gymclaw.agent.turnlog.resolved_commit())),
-        ("stableBlob", gymclaw.json_util.str_val(stable_blob)),
-        ("toolsBlob", gymclaw.json_util.str_val(tools_blob)),
-        ("history", gymclaw.json_util.i64_val(hist_len.to_i64())),
-        ("historyChars", gymclaw.json_util.i64_val(hist_chars.to_i64())),
-        ("systemChars", gymclaw.json_util.i64_val(char_count(system_text).to_i64())),
-        ("systemSha", gymclaw.json_util.str_val(gymclaw.agent.turnlog.sha(system_text))),
-        ("tools", gymclaw.json_util.i64_val(specs.len().to_i64())),
-        ("toolsChars", gymclaw.json_util.i64_val(gymclaw.json_util.list_val(specs.clone()).encode().len().to_i64())),
-        ("images", if images > 0 { gymclaw.json_util.i64_val(images.to_i64()) } else { gymclaw.json_util.null_val() }),
-        ("chars", gymclaw.json_util.i64_val(char_count(prompt_text).to_i64())),
-        ("prompt", gymclaw.json_util.str_val(gymclaw.agent.turnlog.scrub(prompt_text, 4000))),
-    ]))
+    let stable_blob = agent.log.blob(std.json.Value.Str { value: stable.clone() })
+    let specs_list = std.json.Value.List { items: specs.clone().items }
+    let tools_chars = specs_list.encode().len()
+    let tools_blob = agent.log.blob(specs_list)
+    agent.log.log(gymclaw.json_util.to_value(LlmInputLogEvent {
+        ev: "llm_input",
+        run: run_id.clone(),
+        session: "telegram:owner",
+        trigger: trigger_label(input),
+        provider: "openrouter",
+        model: model.clone(),
+        commit: gymclaw.agent.turnlog.resolved_commit(),
+        stableBlob: stable_blob.clone(),
+        toolsBlob: tools_blob,
+        history: hist_len.to_i64(),
+        historyChars: hist_chars.to_i64(),
+        systemChars: char_count(system_text).to_i64(),
+        systemSha: gymclaw.agent.turnlog.sha(system_text),
+        tools: specs.len().to_i64(),
+        toolsChars: tools_chars.to_i64(),
+        images: if images > 0 { .Some(images.to_i64()) } else { .None },
+        chars: char_count(prompt_text).to_i64(),
+        prompt: gymclaw.agent.turnlog.scrub(prompt_text, 4000),
+    }))
 
     let steps: u64 = 0
     let called: u64 = 0
@@ -1078,19 +1418,19 @@ priv fn Agent.run_loop(
         let reply = match reply_res {
             .Ok(r) => r
             .Err(e) => {
-                agent.log.log(gymclaw.json_util.obj_val([
-                    ("ev", gymclaw.json_util.str_val("model_call")),
-                    ("run", gymclaw.json_util.str_val(run_id)),
-                    ("call", gymclaw.json_util.i64_val(acc.calls_log.len().to_i64())),
-                    ("provider", gymclaw.json_util.str_val("openrouter")),
-                    ("model", gymclaw.json_util.str_val(model)),
-                    ("ms", gymclaw.json_util.i64_val(call_started.elapsed_ms().to_i64())),
-                    ("outcome", gymclaw.json_util.str_val("error")),
-                    ("error", gymclaw.json_util.str_val(gymclaw.agent.turnlog.scrub("${e.code()}: ${e.message()}", 500))),
-                    ("from", gymclaw.json_util.i64_val(from.to_i64())),
-                    ("messages", gymclaw.json_util.list_val(move sent)),
-                    ("forced", gymclaw.json_util.opt_str_val(forced)),
-                ]))
+                agent.log.log(gymclaw.json_util.to_value(ModelCallErrEvent {
+                    ev: "model_call",
+                    run: run_id.clone(),
+                    call: acc.calls_log.len().to_i64(),
+                    provider: "openrouter",
+                    model: model.clone(),
+                    ms: call_started.elapsed_ms().to_i64(),
+                    outcome: "error",
+                    error: gymclaw.agent.turnlog.scrub("${e.code()}: ${e.message()}", 500),
+                    from: from.to_i64(),
+                    messages: move sent,
+                    forced: forced.clone(),
+                }))
                 fail e
             }
         }
@@ -1107,40 +1447,42 @@ priv fn Agent.run_loop(
             }
             _ => []
         }
-        agent.log.log(gymclaw.json_util.obj_val([
-            ("ev", gymclaw.json_util.str_val("model_call")),
-            ("run", gymclaw.json_util.str_val(run_id)),
-            ("call", gymclaw.json_util.i64_val(acc.calls_log.len().to_i64())),
-            ("provider", gymclaw.json_util.opt_str_val(reply.provider)),
-            ("model", gymclaw.json_util.str_val(model)),
-            ("ms", gymclaw.json_util.i64_val(reply.ms.to_i64())),
-            ("ttfbMs", gymclaw.json_util.i64_val(reply.ttfb_ms.to_i64())),
-            ("outcome", gymclaw.json_util.str_val("completed")),
-            ("reqBytes", gymclaw.json_util.i64_val(reply.req_bytes.to_i64())),
-            ("resBytes", gymclaw.json_util.i64_val(reply.res_bytes.to_i64())),
-            ("from", gymclaw.json_util.i64_val(from.to_i64())),
-            ("messages", gymclaw.json_util.list_val(move sent)),
-            ("settings", reply.settings.clone()),
-            ("forced", gymclaw.json_util.opt_str_val(forced)),
-            ("message", gymclaw.agent.turnlog.redact(reply.message)),
-            ("generationId", gymclaw.json_util.opt_str_val(reply.generation_id)),
-        ]))
-        let usage_json = usage_to_json(reply.usage)
-        agent.log.log(gymclaw.json_util.obj_val([
-            ("ev", gymclaw.json_util.str_val("llm_output")),
-            ("run", gymclaw.json_util.str_val(run_id)),
-            ("model", gymclaw.json_util.str_val(model)),
-            ("usage", usage_json.clone()),
-            ("stop", gymclaw.json_util.opt_str_val(reply.finish_reason)),
-        ]))
-        let call_entry = gymclaw.json_util.merge_objects(
-            usage_json,
-            gymclaw.json_util.obj_val([
-                ("stop", gymclaw.json_util.opt_str_val(reply.finish_reason)),
-                ("toolCalls", gymclaw.json_util.i64_val(tool_calls.len().to_i64())),
-                ("forced", gymclaw.json_util.opt_str_val(forced)),
-            ]),
-        )
+        agent.log.log(gymclaw.json_util.to_value(ModelCallOkEvent {
+            ev: "model_call",
+            run: run_id.clone(),
+            call: acc.calls_log.len().to_i64(),
+            provider: reply.provider.clone(),
+            model: model.clone(),
+            ms: reply.ms.to_i64(),
+            ttfbMs: reply.ttfb_ms.to_i64(),
+            outcome: "completed",
+            reqBytes: reply.req_bytes.to_i64(),
+            resBytes: reply.res_bytes.to_i64(),
+            from: from.to_i64(),
+            messages: move sent,
+            settings: reply.settings.clone(),
+            forced: forced.clone(),
+            message: gymclaw.agent.turnlog.redact(reply.message),
+            generationId: reply.generation_id.clone(),
+        }))
+        let u_dto = usage_dto(reply.usage)
+        agent.log.log(gymclaw.json_util.to_value(LlmOutputLogEvent {
+            ev: "llm_output",
+            run: run_id.clone(),
+            model: model.clone(),
+            usage: u_dto.clone(),
+            stop: reply.finish_reason.clone(),
+        }))
+        let call_entry = gymclaw.json_util.to_value(CallEntryDto {
+            input: u_dto.input,
+            output: u_dto.output,
+            reasoning: u_dto.reasoning,
+            cacheRead: u_dto.cacheRead,
+            cost: u_dto.cost,
+            stop: reply.finish_reason.clone(),
+            toolCalls: tool_calls.len().to_i64(),
+            forced: forced.clone(),
+        })
         acc.calls_log.push(move call_entry)
 
         let content_opt = gymclaw.json_util.get_str(reply.message, "content")
@@ -1166,14 +1508,14 @@ priv fn Agent.run_loop(
             }
             if written is .Some(_) && !force_text {
                 steps += 1
-                messages.push(gymclaw.json_util.obj_val([
-                    ("role", gymclaw.json_util.str_val("assistant")),
-                    ("content", gymclaw.json_util.opt_str_val(content_opt)),
-                ]))
-                messages.push(gymclaw.json_util.obj_val([
-                    ("role", gymclaw.json_util.str_val("user")),
-                    ("content", gymclaw.json_util.str_val("[system] That tool call was written as text, so it did not run and the owner would have seen it. Call tools as function calls, or answer the owner.")),
-                ]))
+                messages.push(gymclaw.json_util.to_value(OptContentMessage {
+                    role: "assistant",
+                    content: content_opt.clone(),
+                }))
+                messages.push(gymclaw.json_util.to_value(RoleContentMessage {
+                    role: "user",
+                    content: "[system] That tool call was written as text, so it did not run and the owner would have seen it. Call tools as function calls, or answer the owner.",
+                }))
                 continue
             }
             let eff_content: Option<str> = match written {
@@ -1186,14 +1528,14 @@ priv fn Agent.run_loop(
             }
             if leaked is .Some(_) && !force_text {
                 steps += 1
-                messages.push(gymclaw.json_util.obj_val([
-                    ("role", gymclaw.json_util.str_val("assistant")),
-                    ("content", gymclaw.json_util.opt_str_val(eff_content)),
-                ]))
-                messages.push(gymclaw.json_util.obj_val([
-                    ("role", gymclaw.json_util.str_val("user")),
-                    ("content", gymclaw.json_util.str_val("[system] That answer was reply JSON written as text; the owner would have seen the raw JSON. Call the reply tool with message as an object, or answer in plain words.")),
-                ]))
+                messages.push(gymclaw.json_util.to_value(OptContentMessage {
+                    role: "assistant",
+                    content: eff_content.clone(),
+                }))
+                messages.push(gymclaw.json_util.to_value(RoleContentMessage {
+                    role: "user",
+                    content: "[system] That answer was reply JSON written as text; the owner would have seen the raw JSON. Call the reply tool with message as an object, or answer in plain words.",
+                }))
                 continue
             }
             let final_content: Option<str> = match leaked {
@@ -1217,11 +1559,11 @@ priv fn Agent.run_loop(
         }
 
         // Assistant message with tool calls
-        messages.push(gymclaw.json_util.obj_val([
-            ("role", gymclaw.json_util.str_val("assistant")),
-            ("content", gymclaw.json_util.opt_str_val(content_opt)),
-            ("tool_calls", gymclaw.json_util.list_val(tool_calls.clone())),
-        ]))
+        messages.push(gymclaw.json_util.to_value(AssistantToolCallsMessage {
+            role: "assistant",
+            content: content_opt.clone(),
+            tool_calls: tool_calls.clone(),
+        }))
         steps += 1
         called += tool_calls.len()
 
@@ -1249,13 +1591,13 @@ priv fn Agent.run_loop(
             }
             let tc_started = std.time.Timer.start()
             let changed: Option<std.json.Value> = .None
-            let result = gymclaw.json_util.null_val()
+            let result = std.json.Value.Null
             let ok = false
 
             match parsed_args {
                 .Err(e) => {
                     let guided = gymclaw.tools.guide(name, gymclaw.error.domain("INVALID_JSON", "arguments are not JSON: $e"))
-                    result = try { std.json.Value.parse(guided.to_json_str())? } catch { _ => gymclaw.json_util.null_val() }
+                    result = try { std.json.Value.parse(guided.to_json_str())? } catch { _ => std.json.Value.Null }
                     ok = false
                 }
                 .Ok(args) => {
@@ -1268,7 +1610,7 @@ priv fn Agent.run_loop(
                         match rep_res {
                             .Err(e) => {
                                 let err = gymclaw.error.domain("INVALID_ARGUMENTS", "reply: ${e.message()}")
-                                result = try { std.json.Value.parse(err.to_json_str())? } catch { _ => gymclaw.json_util.null_val() }
+                                result = try { std.json.Value.parse(err.to_json_str())? } catch { _ => std.json.Value.Null }
                                 ok = false
                             }
                             .Ok(rep) => {
@@ -1282,11 +1624,11 @@ priv fn Agent.run_loop(
                                 }
                                 if has_written {
                                     let err = gymclaw.error.domain("WRITTEN_TOOL_CALL", "The reply text contains a tool call written as text; it did not run. Make it as a function call, then reply.")
-                                    result = try { std.json.Value.parse(err.to_json_str())? } catch { _ => gymclaw.json_util.null_val() }
+                                    result = try { std.json.Value.parse(err.to_json_str())? } catch { _ => std.json.Value.Null }
                                     ok = false
                                 } else if has_leaked {
                                     let err = gymclaw.error.domain("INVALID_ARGUMENTS", "reply: message.text is reply JSON, which the owner would see raw. Put only the words in text and the buttons in message.buttons.")
-                                    result = try { std.json.Value.parse(err.to_json_str())? } catch { _ => gymclaw.json_util.null_val() }
+                                    result = try { std.json.Value.parse(err.to_json_str())? } catch { _ => std.json.Value.Null }
                                     ok = false
                                 } else {
                                     let pic_res = match rep.message {
@@ -1300,11 +1642,11 @@ priv fn Agent.run_loop(
                                     match pic_res {
                                         .Ok(m_opt) => {
                                             finished = .Some(Reply { message: m_opt, react: rep.react })
-                                            result = gymclaw.json_util.obj_val([("ok", gymclaw.json_util.bool_val(true))])
+                                            result = gymclaw.json_util.to_value(OkTrueDto { ok: true })
                                             ok = true
                                         }
                                         .Err(e) => {
-                                            result = try { std.json.Value.parse(e.to_json_str())? } catch { _ => gymclaw.json_util.null_val() }
+                                            result = try { std.json.Value.parse(e.to_json_str())? } catch { _ => std.json.Value.Null }
                                             ok = false
                                         }
                                     }
@@ -1322,7 +1664,7 @@ priv fn Agent.run_loop(
                             // A model that repeats a call that worked wants confirmation, not an error to loop on.
                             let replay = gymclaw.json_util.merge_objects(
                                 earlier,
-                                gymclaw.json_util.obj_val([("already_done", gymclaw.json_util.bool_val(true))]),
+                                gymclaw.json_util.to_value(AlreadyDonePatch { already_done: true }),
                             )
                             seen.insert(key.clone(), move entry)
                             result = move replay
@@ -1337,7 +1679,7 @@ priv fn Agent.run_loop(
                             }
                             seen.insert(key.clone(), move entry)
                             let err = gymclaw.error.domain("REPEATED_CALL", msg)
-                            result = try { std.json.Value.parse(err.to_json_str())? } catch { _ => gymclaw.json_util.null_val() }
+                            result = try { std.json.Value.parse(err.to_json_str())? } catch { _ => std.json.Value.Null }
                             ok = false
                         } else {
                             let req_id = "${input.key}-${acc.state.ran.len() + 1}"
@@ -1378,16 +1720,16 @@ priv fn Agent.run_loop(
                 step_failed = true
             }
             let loc_result = gymclaw.time.localize_value(result, tz)
-            let raw_parsed = try { std.json.Value.parse(raw)? } catch { _ => gymclaw.json_util.null_val() }
+            let raw_parsed = try { std.json.Value.parse(raw)? } catch { _ => std.json.Value.Null }
             agent.log_tool(run_id, id, name, raw_parsed, loc_result, ok, tc_started.elapsed_ms(), changed)
             if name == REPLY && ok {
                 reply_msg_idx = .Some(messages.len())
             }
-            messages.push(gymclaw.json_util.obj_val([
-                ("role", gymclaw.json_util.str_val("tool")),
-                ("tool_call_id", gymclaw.json_util.str_val(id)),
-                ("content", gymclaw.json_util.str_val(cut(loc_result.encode()))),
-            ]))
+            messages.push(gymclaw.json_util.to_value(ToolResultMessage {
+                role: "tool",
+                tool_call_id: id,
+                content: cut(loc_result.encode()),
+            }))
         }
 
         // Never deliver an optimistic parallel `reply` when a sibling tool call in the same step failed.
@@ -1400,7 +1742,7 @@ priv fn Agent.run_loop(
                 )
                 messages[idx] = gymclaw.json_util.merge_objects(
                     messages[idx],
-                    gymclaw.json_util.obj_val([("content", gymclaw.json_util.str_val(sib_err.to_json_str()))]),
+                    gymclaw.json_util.to_value(ContentStrPatch { content: sib_err.to_json_str() }),
                 )
             }
         }
@@ -1446,32 +1788,32 @@ pub fn Agent.curate_memory(
 
     let specs = curator_tool_specs()
     let run_id = gymclaw.db.new_id()
-    let stable_blob = agent.log.blob(gymclaw.json_util.str_val(system_text))
+    let stable_blob = agent.log.blob(std.json.Value.Str { value: system_text.clone() })
     let messages: Vec<std.json.Value> = [
-        gymclaw.json_util.obj_val([
-            ("role", gymclaw.json_util.str_val("system")),
-            ("content", gymclaw.json_util.str_val(system_text)),
-        ]),
+        gymclaw.json_util.to_value(RoleContentMessage {
+            role: "system",
+            content: system_text,
+        }),
     ]
     for i in 0..recent_exchange.len() {
         messages.push(recent_exchange[i].clone())
     }
-    messages.push(gymclaw.json_util.obj_val([
-        ("role", gymclaw.json_util.str_val("user")),
-        ("content", gymclaw.json_util.str_val("[curator] Review the exchange above. Save any lasting preference, plan/frequency/rest-day change, dated exception, or correction not yet saved; otherwise call no tools and reply OK.")),
-    ]))
-    agent.log.log(gymclaw.json_util.obj_val([
-        ("ev", gymclaw.json_util.str_val("llm_input")),
-        ("run", gymclaw.json_util.str_val(run_id)),
-        ("session", gymclaw.json_util.str_val("telegram:owner")),
-        ("trigger", gymclaw.json_util.str_val("curator")),
-        ("provider", gymclaw.json_util.str_val("openrouter")),
-        ("model", gymclaw.json_util.str_val(model)),
-        ("commit", gymclaw.json_util.str_val(gymclaw.agent.turnlog.resolved_commit())),
-        ("stableBlob", gymclaw.json_util.str_val(stable_blob)),
-        ("toolsBlob", gymclaw.json_util.str_val(agent.log.blob(gymclaw.json_util.list_val(specs.clone())))),
-        ("tools", gymclaw.json_util.i64_val(specs.len().to_i64())),
-    ]))
+    messages.push(gymclaw.json_util.to_value(RoleContentMessage {
+        role: "user",
+        content: "[curator] Review the exchange above. Save any lasting preference, plan/frequency/rest-day change, dated exception, or correction not yet saved; otherwise call no tools and reply OK.",
+    }))
+    agent.log.log(gymclaw.json_util.to_value(CuratorLlmInputEvent {
+        ev: "llm_input",
+        run: run_id.clone(),
+        session: "telegram:owner",
+        trigger: "curator",
+        provider: "openrouter",
+        model: model.clone(),
+        commit: gymclaw.agent.turnlog.resolved_commit(),
+        stableBlob: stable_blob.clone(),
+        toolsBlob: agent.log.blob(std.json.Value.List { items: specs.clone().items }),
+        tools: specs.len().to_i64(),
+    }))
 
     let saved_actions: Vec<str> = []
     let step_calls: u64 = 0
@@ -1482,21 +1824,21 @@ pub fn Agent.curate_memory(
         let from = logged
         logged = messages.len()
         let reply = ChatModel.complete(model, messages.view_of(), specs.view_of(), false)?
-        agent.log.log(gymclaw.json_util.obj_val([
-            ("ev", gymclaw.json_util.str_val("model_call")),
-            ("run", gymclaw.json_util.str_val(run_id)),
-            ("call", gymclaw.json_util.i64_val(step.to_i64())),
-            ("provider", gymclaw.json_util.opt_str_val(reply.provider)),
-            ("model", gymclaw.json_util.str_val(model)),
-            ("ms", gymclaw.json_util.i64_val(reply.ms.to_i64())),
-            ("ttfbMs", gymclaw.json_util.i64_val(reply.ttfb_ms.to_i64())),
-            ("outcome", gymclaw.json_util.str_val("completed")),
-            ("from", gymclaw.json_util.i64_val(from.to_i64())),
-            ("messages", gymclaw.json_util.list_val(move sent)),
-            ("settings", reply.settings.clone()),
-            ("message", gymclaw.agent.turnlog.redact(reply.message)),
-            ("generationId", gymclaw.json_util.opt_str_val(reply.generation_id)),
-        ]))
+        agent.log.log(gymclaw.json_util.to_value(CuratorModelCallEvent {
+            ev: "model_call",
+            run: run_id.clone(),
+            call: step.to_i64(),
+            provider: reply.provider.clone(),
+            model: model.clone(),
+            ms: reply.ms.to_i64(),
+            ttfbMs: reply.ttfb_ms.to_i64(),
+            outcome: "completed",
+            from: from.to_i64(),
+            messages: move sent,
+            settings: reply.settings.clone(),
+            message: gymclaw.agent.turnlog.redact(reply.message),
+            generationId: reply.generation_id.clone(),
+        }))
         let tool_calls: Vec<std.json.Value> = match reply.message.get_view("tool_calls") {
             .Some(.List { items }) => {
                 let v: Vec<std.json.Value> = Vec.with_capacity(items.len())
@@ -1510,11 +1852,11 @@ pub fn Agent.curate_memory(
         if tool_calls.is_empty() {
             break
         }
-        messages.push(gymclaw.json_util.obj_val([
-            ("role", gymclaw.json_util.str_val("assistant")),
-            ("content", gymclaw.json_util.opt_str_val(gymclaw.json_util.get_str(reply.message, "content"))),
-            ("tool_calls", gymclaw.json_util.list_val(tool_calls.clone())),
-        ]))
+        messages.push(gymclaw.json_util.to_value(AssistantToolCallsMessage {
+            role: "assistant",
+            content: gymclaw.json_util.get_str(reply.message, "content"),
+            tool_calls: tool_calls.clone(),
+        }))
         for tc_i in 0..tool_calls.len() {
             step_calls += 1
             let tc = tool_calls[tc_i]
@@ -1530,7 +1872,7 @@ pub fn Agent.curate_memory(
                     "TOOL_NOT_ALLOWED",
                     "Memory curator may only call note, plan_set, profile_update; `$name` is forbidden.",
                 )
-                try { std.json.Value.parse(err.to_json_str())? } catch { _ => gymclaw.json_util.null_val() }
+                try { std.json.Value.parse(err.to_json_str())? } catch { _ => std.json.Value.Null }
             } else {
                 let parsed = try {
                     Result<std.json.Value, str>.Ok(std.json.Value.parse(raw)?)
@@ -1540,7 +1882,7 @@ pub fn Agent.curate_memory(
                 match parsed {
                     .Err(e) => {
                         let err = gymclaw.error.domain("INVALID_JSON", e)
-                        try { std.json.Value.parse(err.to_json_str())? } catch { _ => gymclaw.json_util.null_val() }
+                        try { std.json.Value.parse(err.to_json_str())? } catch { _ => std.json.Value.Null }
                     }
                     .Ok(args) => {
                         let ran = agent.tool(name, args, "$key-$step_calls")
@@ -1552,27 +1894,152 @@ pub fn Agent.curate_memory(
                 }
             }
             let loc_result = gymclaw.time.localize_value(result, tz)
-            messages.push(gymclaw.json_util.obj_val([
-                ("role", gymclaw.json_util.str_val("tool")),
-                ("tool_call_id", gymclaw.json_util.str_val(id)),
-                ("content", gymclaw.json_util.str_val(cut(loc_result.encode()))),
-            ]))
+            messages.push(gymclaw.json_util.to_value(ToolResultMessage {
+                role: "tool",
+                tool_call_id: id,
+                content: cut(loc_result.encode()),
+            }))
         }
     }
-    let saved_vals: Vec<std.json.Value> = []
-    for i in 0..saved_actions.len() {
-        saved_vals.push(gymclaw.json_util.str_val(saved_actions[i]))
-    }
-    agent.log.log(gymclaw.json_util.obj_val([
-        ("ev", gymclaw.json_util.str_val("curator_end")),
-        ("run", gymclaw.json_util.str_val(run_id)),
-        ("key", gymclaw.json_util.str_val(key)),
-        ("model", gymclaw.json_util.str_val(model)),
-        ("ms", gymclaw.json_util.i64_val(started.elapsed_ms().to_i64())),
-        ("calls", gymclaw.json_util.i64_val(step_calls.to_i64())),
-        ("saved", gymclaw.json_util.list_val(move saved_vals)),
-    ]))
+    agent.log.log(gymclaw.json_util.to_value(CuratorEndEvent {
+        ev: "curator_end",
+        run: run_id,
+        key: key.clone(),
+        model: model.clone(),
+        ms: started.elapsed_ms().to_i64(),
+        calls: step_calls.to_i64(),
+        saved: saved_actions.clone(),
+    }))
     saved_actions
+}
+
+@derive(std.Json)
+priv struct TestContentMsg {
+    pub content: str
+}
+
+@derive(std.Json)
+priv struct TestToolCallFn {
+    pub name: str
+    pub arguments: str
+}
+
+@derive(std.Json)
+priv struct TestToolCall {
+    pub id: str
+    pub r#type: str
+    pub function: TestToolCallFn
+}
+
+@derive(std.Json)
+priv struct TestCallMsg {
+    pub content: str
+    pub tool_calls: Vec<TestToolCall>
+}
+
+@derive(std.Json)
+priv struct TestParallelMsg {
+    pub role: str
+    pub content: Option<str>
+    pub tool_calls: Vec<TestToolCall>
+}
+
+@derive(std.Json)
+priv struct TestReplyBtn {
+    pub label: str
+    pub value: str
+}
+
+@derive(std.Json)
+priv struct TestReplyMsg {
+    pub text: str
+    @std.Json(omit_empty)
+    pub buttons: Option<Vec<TestReplyBtn>> = .None
+}
+
+@derive(std.Json)
+priv struct TestReplyArgs {
+    pub message: TestReplyMsg
+}
+
+@derive(std.Json)
+priv struct TestStrMessageArgs {
+    pub message: str
+}
+
+@derive(std.Json)
+priv struct TestExerciseDto {
+    pub id: str
+    pub name: str
+    pub role: str
+    pub target_weight: f64
+}
+
+@derive(std.Json)
+priv struct TestTemplateDto {
+    pub id: str
+    pub name: str
+    pub exercises: Vec<TestExerciseDto>
+}
+
+@derive(std.Json)
+priv struct TestSessionCreateArgs {
+    pub start: str
+    pub template_id: str
+}
+
+@derive(Copy, std.Json)
+priv struct TestProfileChanges {
+    pub weekly_target_sessions: i64
+    pub weekly_max_sessions: i64
+}
+
+@derive(Copy, std.Json)
+priv struct TestProfileUpdateArgs {
+    pub changes: TestProfileChanges
+}
+
+@derive(std.Json)
+priv struct TestWarningsPayload {
+    pub warnings: Vec<str>
+}
+
+@derive(std.Json)
+priv struct TestSqlArgs {
+    pub sql: str
+}
+
+@derive(std.Json)
+priv struct TestNoteAddArgs {
+    pub kind: str
+    pub text: str
+}
+
+@derive(std.Json)
+priv struct TestSessionStatusFields {
+    pub status: str
+}
+
+@derive(std.Json)
+priv struct TestSessionUpdateArgs {
+    pub session_id: str
+    pub fields: TestSessionStatusFields
+}
+
+@derive(std.Json)
+priv struct TestPlanSetArgs {
+    pub templates: Vec<str>
+    pub plan: str
+    pub weekly_target_sessions: i64
+    pub rest_days: i64
+}
+
+@derive(std.Json)
+priv struct TestNoteActionArgs {
+    pub action: str
+    pub kind: str
+    pub text: str
+    pub expires_at: str
 }
 
 // ---------- Tests with a fake ChatModel service layer ----------
@@ -1617,7 +2084,7 @@ priv layer ScriptedChat(replies: Vec<std.json.Value>): ChatModel, ScriptCtrl {
                 st.cursor += 1
                 r
             } else {
-                gymclaw.json_util.obj_val([("content", gymclaw.json_util.str_val("fallback"))])
+                gymclaw.json_util.to_value(TestContentMsg { content: "fallback" })
             }
         })
         let def = gymclaw.agent.openrouter.ModelReply.default()
@@ -1649,19 +2116,19 @@ priv layer ScriptedChat(replies: Vec<std.json.Value>): ChatModel, ScriptCtrl {
 }
 
 priv fn make_call(name: str, args: std.json.Value) -> std.json.Value {
-    gymclaw.json_util.obj_val([
-        ("content", gymclaw.json_util.str_val("Working on it…")),
-        ("tool_calls", gymclaw.json_util.list_val([
-            gymclaw.json_util.obj_val([
-                ("id", gymclaw.json_util.str_val("c-$name")),
-                ("type", gymclaw.json_util.str_val("function")),
-                ("function", gymclaw.json_util.obj_val([
-                    ("name", gymclaw.json_util.str_val(name)),
-                    ("arguments", gymclaw.json_util.str_val(args.encode())),
-                ])),
-            ]),
-        ])),
-    ])
+    gymclaw.json_util.to_value(TestCallMsg {
+        content: "Working on it…",
+        tool_calls: [
+            TestToolCall {
+                id: "c-$name",
+                r#type: "function",
+                function: TestToolCallFn {
+                    name: name.clone(),
+                    arguments: args.encode(),
+                },
+            },
+        ],
+    })
 }
 
 priv fn make_test_agent(dir: str) -> Agent needs { std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
@@ -1710,7 +2177,7 @@ test "prompt names only offered tools" {
             }
         }
     }
-    let text = "${gymclaw.agent.context.SYSTEM_PROMPT}${gymclaw.json_util.list_val(move specs).encode()}"
+    let text = "${gymclaw.agent.context.SYSTEM_PROMPT}${std.json.Value.List { items: specs.items }.encode()}"
     let all = gymclaw.tools.all()
     for i in 0..all.len() {
         let name = all[i].name
@@ -1723,31 +2190,31 @@ test "parallel reply is held back when sibling tool fails" {
         let tmp = std.r#test.TempDir.with_prefix("gymclaw-agent-sib-")?
         defer { try { std.r#test.TempDir.close(move tmp)? } catch { _ => {} } }
         let agent = make_test_agent(tmp.path())?
-        let parallel = gymclaw.json_util.obj_val([
-            ("role", gymclaw.json_util.str_val("assistant")),
-            ("content", gymclaw.json_util.null_val()),
-            ("tool_calls", gymclaw.json_util.list_val([
-                gymclaw.json_util.obj_val([
-                    ("id", gymclaw.json_util.str_val("c1")),
-                    ("type", gymclaw.json_util.str_val("function")),
-                    ("function", gymclaw.json_util.obj_val([
-                        ("name", gymclaw.json_util.str_val("note_edit")),
-                        ("arguments", gymclaw.json_util.str_val("{\"id\":999,\"text\":\"missing\"}")),
-                    ])),
-                ]),
-                gymclaw.json_util.obj_val([
-                    ("id", gymclaw.json_util.str_val("c2")),
-                    ("type", gymclaw.json_util.str_val("function")),
-                    ("function", gymclaw.json_util.obj_val([
-                        ("name", gymclaw.json_util.str_val("reply")),
-                        ("arguments", gymclaw.json_util.str_val("{\"react\":\"👍\"}")),
-                    ])),
-                ]),
-            ])),
-        ])
-        let honest = make_call("reply", gymclaw.json_util.obj_val([
-            ("message", gymclaw.json_util.obj_val([("text", gymclaw.json_util.str_val("Couldn't save that note yet."))])),
-        ]))
+        let parallel = gymclaw.json_util.to_value(TestParallelMsg {
+            role: "assistant",
+            content: .None,
+            tool_calls: [
+                TestToolCall {
+                    id: "c1",
+                    r#type: "function",
+                    function: TestToolCallFn {
+                        name: "note_edit",
+                        arguments: "{\"id\":999,\"text\":\"missing\"}",
+                    },
+                },
+                TestToolCall {
+                    id: "c2",
+                    r#type: "function",
+                    function: TestToolCallFn {
+                        name: "reply",
+                        arguments: "{\"react\":\"👍\"}",
+                    },
+                },
+            ],
+        })
+        let honest = make_call("reply", gymclaw.json_util.to_value(TestReplyArgs {
+            message: TestReplyMsg { text: "Couldn't save that note yet." },
+        }))
         provide { ScriptedChat([parallel, honest]) } {
             let outcome = agent.turn(TurnInput.new("tg-5", [], false))
             assert !outcome.failed
@@ -1767,42 +2234,37 @@ test "tool writes record actions, turnlog and settle own warnings" {
         let turns_dir = std.path.join(tmp.path(), "turns")
         agent.log = gymclaw.agent.turnlog.TurnLog.new(.Some(turns_dir.clone()))
         let db = gymclaw.db.open(agent.db_path)?
-        let tpl = gymclaw.domain.templates.TemplateDef.from_json(gymclaw.json_util.obj_val([
-            ("id", gymclaw.json_util.str_val("push")),
-            ("name", gymclaw.json_util.str_val("Push")),
-            ("exercises", gymclaw.json_util.list_val([
-                gymclaw.json_util.obj_val([
-                    ("id", gymclaw.json_util.str_val("bench")),
-                    ("name", gymclaw.json_util.str_val("Bench")),
-                    ("role", gymclaw.json_util.str_val("press")),
-                    ("target_weight", gymclaw.json_util.f64_val(0.0)),
-                ]),
-            ])),
-        ]))?
+        let tpl = gymclaw.domain.templates.TemplateDef.from_json(gymclaw.json_util.to_value(TestTemplateDto {
+            id: "push",
+            name: "Push",
+            exercises: [
+                TestExerciseDto {
+                    id: "bench",
+                    name: "Bench",
+                    role: "press",
+                    target_weight: 0.0,
+                },
+            ],
+        }))?
         let _ = gymclaw.domain.templates.upsert_template(db, tpl)?
         db.close()
 
-        let create = make_call("session_create", gymclaw.json_util.obj_val([
-            ("start", gymclaw.json_util.str_val("2026-10-13T12:00")),
-            ("template_id", gymclaw.json_util.str_val("push")),
-        ]))
-        let bump = make_call("profile_update", gymclaw.json_util.obj_val([
-            ("changes", gymclaw.json_util.obj_val([
-                ("weekly_target_sessions", gymclaw.json_util.i64_val(4)),
-                ("weekly_max_sessions", gymclaw.json_util.i64_val(4)),
-            ])),
-        ]))
-        let rep = make_call("reply", gymclaw.json_util.obj_val([
-            ("message", gymclaw.json_util.obj_val([
-                ("text", gymclaw.json_util.str_val("Target is 4 now.")),
-                ("buttons", gymclaw.json_util.list_val([
-                    gymclaw.json_util.obj_val([
-                        ("label", gymclaw.json_util.str_val("OK")),
-                        ("value", gymclaw.json_util.str_val("ok")),
-                    ]),
-                ])),
-            ])),
-        ]))
+        let create = make_call("session_create", gymclaw.json_util.to_value(TestSessionCreateArgs {
+            start: "2026-10-13T12:00",
+            template_id: "push",
+        }))
+        let bump = make_call("profile_update", gymclaw.json_util.to_value(TestProfileUpdateArgs {
+            changes: TestProfileChanges {
+                weekly_target_sessions: 4,
+                weekly_max_sessions: 4,
+            },
+        }))
+        let rep = make_call("reply", gymclaw.json_util.to_value(TestReplyArgs {
+            message: TestReplyMsg {
+                text: "Target is 4 now.",
+                buttons: .Some([TestReplyBtn { label: "OK", value: "ok" }]),
+            },
+        }))
         provide { ScriptedChat([create, bump, rep]) } {
             let outcome = agent.turn(TurnInput.new("tg-5", [], false))
             assert !outcome.failed
@@ -1836,7 +2298,7 @@ test "scoped trigger never settles unrelated open issues" {
         gymclaw.domain.events.request(
             db,
             "planning.attention",
-            gymclaw.json_util.obj_val([("warnings", gymclaw.json_util.list_val([gymclaw.json_util.str_val("clash")]))]),
+            gymclaw.json_util.to_value(TestWarningsPayload { warnings: ["clash"] }),
             agent.now(),
         )?
         db.close()
@@ -1863,7 +2325,7 @@ test "breakers, written calls and reply sanitization protect owner" {
             let tmp = std.r#test.TempDir.with_prefix("gymclaw-agent-sil-")?
             defer { try { std.r#test.TempDir.close(move tmp)? } catch { _ => {} } }
             let agent = make_test_agent(tmp.path())?
-            provide { ScriptedChat([gymclaw.json_util.obj_val([("content", gymclaw.json_util.str_val(silences[i]))])]) } {
+            provide { ScriptedChat([gymclaw.json_util.to_value(TestContentMsg { content: silences[i].clone() })]) } {
                 assert agent.turn(TurnInput.new("tg-5", [], false)).reply == Reply.default()
             }
         }
@@ -1871,7 +2333,7 @@ test "breakers, written calls and reply sanitization protect owner" {
             let tmp = std.r#test.TempDir.with_prefix("gymclaw-agent-bg-")?
             defer { try { std.r#test.TempDir.close(move tmp)? } catch { _ => {} } }
             let agent = make_test_agent(tmp.path())?
-            provide { ScriptedChat([gymclaw.json_util.obj_val([("content", gymclaw.json_util.str_val("[Sun 13:46] (nothing — already asked)"))])]) } {
+            provide { ScriptedChat([gymclaw.json_util.to_value(TestContentMsg { content: "[Sun 13:46] (nothing — already asked)" })]) } {
                 assert agent.turn(TurnInput.new("event-1", [], true)).reply.message is .None
             }
         }
@@ -1882,9 +2344,9 @@ test "breakers, written calls and reply sanitization protect owner" {
             defer { try { std.r#test.TempDir.close(move tmp)? } catch { _ => {} } }
             let agent = make_test_agent(tmp.path())?
             provide { ScriptedChat([
-                gymclaw.json_util.obj_val([("content", gymclaw.json_util.str_val("<tool_call>workout</tool_call>"))]),
-                gymclaw.json_util.obj_val([("content", gymclaw.json_util.str_val("{\"text\": \"Hi\"}"))]),
-                make_call("reply", gymclaw.json_util.obj_val([("message", gymclaw.json_util.str_val("{\"text\":\"Hi\",\"buttons\":[]}}"))])),
+                gymclaw.json_util.to_value(TestContentMsg { content: "<tool_call>workout</tool_call>" }),
+                gymclaw.json_util.to_value(TestContentMsg { content: "{\"text\": \"Hi\"}" }),
+                make_call("reply", gymclaw.json_util.to_value(TestStrMessageArgs { message: "{\"text\":\"Hi\",\"buttons\":[]}}" })),
             ]) } {
                 let outcome = agent.turn(TurnInput.new("tg-5", [], false))
                 let Some(m) = outcome.reply.message else { assert false; return }
@@ -1898,8 +2360,8 @@ test "breakers, written calls and reply sanitization protect owner" {
             let tmp = std.r#test.TempDir.with_prefix("gymclaw-agent-brk-")?
             defer { try { std.r#test.TempDir.close(move tmp)? } catch { _ => {} } }
             let agent = make_test_agent(tmp.path())?
-            let q = make_call("sql_query", gymclaw.json_util.obj_val([("sql", gymclaw.json_util.str_val("SELECT 1"))]))
-            provide { ScriptedChat([q.clone(), q.clone(), q, gymclaw.json_util.obj_val([("content", gymclaw.json_util.str_val("Stopped."))])]) } {
+            let q = make_call("sql_query", gymclaw.json_util.to_value(TestSqlArgs { sql: "SELECT 1" }))
+            provide { ScriptedChat([q.clone(), q.clone(), q, gymclaw.json_util.to_value(TestContentMsg { content: "Stopped." })]) } {
                 let outcome = agent.turn(TurnInput {
                     key: "event-2",
                     images: [],
@@ -1922,7 +2384,7 @@ test "breakers, written calls and reply sanitization protect owner" {
             let agent = make_test_agent(tmp.path())?
             let calls: Vec<std.json.Value> = []
             for i in 0..20 {
-                calls.push(make_call("sql_query", gymclaw.json_util.obj_val([("sql", gymclaw.json_util.str_val("SELECT $i"))])))
+                calls.push(make_call("sql_query", gymclaw.json_util.to_value(TestSqlArgs { sql: "SELECT $i" })))
             }
             provide { ScriptedChat(calls) } {
                 let outcome = agent.turn(TurnInput.new("tg-5", [], false))
@@ -1943,14 +2405,14 @@ test "repeating successful write replays and subsequent write clears read cache"
         let tmp = std.r#test.TempDir.with_prefix("gymclaw-agent-rep-")?
         defer { try { std.r#test.TempDir.close(move tmp)? } catch { _ => {} } }
         let agent = make_test_agent(tmp.path())?
-        let add = make_call("note_add", gymclaw.json_util.obj_val([
-            ("kind", gymclaw.json_util.str_val("owner")),
-            ("text", gymclaw.json_util.str_val("Hates lunges")),
-        ]))
-        let check = make_call("sql_query", gymclaw.json_util.obj_val([
-            ("sql", gymclaw.json_util.str_val("SELECT count(*) AS n FROM agent_note")),
-        ]))
-        provide { ScriptedChat([check.clone(), add.clone(), add, check, gymclaw.json_util.obj_val([("content", gymclaw.json_util.str_val("Saved."))])]) } {
+        let add = make_call("note_add", gymclaw.json_util.to_value(TestNoteAddArgs {
+            kind: "owner",
+            text: "Hates lunges",
+        }))
+        let check = make_call("sql_query", gymclaw.json_util.to_value(TestSqlArgs {
+            sql: "SELECT count(*) AS n FROM agent_note",
+        }))
+        provide { ScriptedChat([check.clone(), add.clone(), add, check, gymclaw.json_util.to_value(TestContentMsg { content: "Saved." })]) } {
             let outcome = agent.turn(TurnInput.new("tg-5", [], false))
             let Some(m) = outcome.reply.message else { assert false; return }
             assert m.text == "Saved."
@@ -1996,50 +2458,47 @@ test "curator enforces memory-only whitelist and saves plan and notes" {
         let pairs = [("push", "Push"), ("cardio", "Cardio")]
         for i in 0..pairs.len() {
             let (id, name) = pairs[i]
-            let tpl = gymclaw.domain.templates.TemplateDef.from_json(gymclaw.json_util.obj_val([
-                ("id", gymclaw.json_util.str_val(id)),
-                ("name", gymclaw.json_util.str_val(name)),
-                ("exercises", gymclaw.json_util.list_val([
-                    gymclaw.json_util.obj_val([
-                        ("id", gymclaw.json_util.str_val("$id-1")),
-                        ("name", gymclaw.json_util.str_val(name)),
-                        ("role", gymclaw.json_util.str_val("main")),
-                        ("target_weight", gymclaw.json_util.f64_val(0.0)),
-                    ]),
-                ])),
-            ]))?
+            let tpl = gymclaw.domain.templates.TemplateDef.from_json(gymclaw.json_util.to_value(TestTemplateDto {
+                id: id.clone(),
+                name: name.clone(),
+                exercises: [
+                    TestExerciseDto {
+                        id: "$id-1",
+                        name: name.clone(),
+                        role: "main",
+                        target_weight: 0.0,
+                    },
+                ],
+            }))?
             let _ = gymclaw.domain.templates.upsert_template(db, tpl)?
         }
         db.close()
 
-        let forbidden = make_call("session_update", gymclaw.json_util.obj_val([
-            ("session_id", gymclaw.json_util.str_val("s1")),
-            ("fields", gymclaw.json_util.obj_val([("status", gymclaw.json_util.str_val("CANCELLED"))])),
-        ]))
-        let save_plan = make_call("plan_set", gymclaw.json_util.obj_val([
-            ("templates", gymclaw.json_util.list_val([
-                gymclaw.json_util.str_val("push"),
-                gymclaw.json_util.str_val("cardio"),
-            ])),
-            ("plan", gymclaw.json_util.str_val("4 a week: 2 lifting + 2 cardio; cardio needs no rest days")),
-            ("weekly_target_sessions", gymclaw.json_util.i64_val(4)),
-            ("rest_days", gymclaw.json_util.i64_val(0)),
-        ]))
-        let save_note = make_call("note", gymclaw.json_util.obj_val([
-            ("action", gymclaw.json_util.str_val("add")),
-            ("kind", gymclaw.json_util.str_val("owner")),
-            ("text", gymclaw.json_util.str_val("Holidays until Dec 27")),
-            ("expires_at", gymclaw.json_util.str_val("2026-12-27")),
-        ]))
+        let forbidden = make_call("session_update", gymclaw.json_util.to_value(TestSessionUpdateArgs {
+            session_id: "s1",
+            fields: TestSessionStatusFields { status: "CANCELLED" },
+        }))
+        let save_plan = make_call("plan_set", gymclaw.json_util.to_value(TestPlanSetArgs {
+            templates: ["push", "cardio"],
+            plan: "4 a week: 2 lifting + 2 cardio; cardio needs no rest days",
+            weekly_target_sessions: 4,
+            rest_days: 0,
+        }))
+        let save_note = make_call("note", gymclaw.json_util.to_value(TestNoteActionArgs {
+            action: "add",
+            kind: "owner",
+            text: "Holidays until Dec 27",
+            expires_at: "2026-12-27",
+        }))
         let exchange: Vec<std.json.Value> = [
-            gymclaw.json_util.obj_val([
-                ("role", gymclaw.json_util.str_val("user")),
-                ("content", gymclaw.json_util.str_val("I want 4 sessions/wk (2 lifting + 2 cardio). Also holidays until Dec 27.")),
-            ]),
-            gymclaw.json_util.obj_val([
-                ("role", gymclaw.json_util.str_val("assistant")),
-                ("content", gymclaw.json_util.str_val("Got it.")),
-            ]),
+            gymclaw.json_util.to_value(RoleContentMessage {
+                role: "user",
+                content: "I want 4 sessions/wk (2 lifting + 2 cardio). Also holidays until Dec 27.",
+            }),
+            gymclaw.json_util.to_value(RoleContentMessage {
+                role: "assistant",
+                content: "Got it.",
+            }),
         ]
         provide { ScriptedChat([forbidden, save_plan, save_note]) } {
             let saved = agent.curate_memory("curate-tg-1", exchange.view_of())?

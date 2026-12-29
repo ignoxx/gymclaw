@@ -149,12 +149,98 @@ priv fn parse_str_list(v: std.json.Value) -> Vec<str> {
     out
 }
 
-priv fn str_list_json(items: [str]) -> std.json.Value {
-    let vals: Vec<std.json.Value> = []
-    for i in 0..items.len() {
-        vals.push(gymclaw.json_util.str_val(items[i]))
-    }
-    gymclaw.json_util.list_val(move vals)
+@derive(std.Json)
+priv struct TemplateOptionDto {
+    pub id: str
+    pub name: str
+    pub source: str
+    pub exercise_count: i64
+}
+
+@derive(std.Json)
+priv struct ReviewFingerprintPayloadDto {
+    pub interview: std.json.Value
+    pub profile: std.json.Value
+    pub split: Vec<std.json.Value>
+}
+
+@derive(std.Json)
+priv struct OnboardingStatusDto {
+    pub step: str
+    pub ready: bool
+    pub next_question: Option<str>
+    pub how_to_save: Option<str>
+    pub missing: Vec<str>
+    pub answers: std.json.Value
+    pub profile: std.json.Value
+    pub split: Vec<str>
+    pub plan: Option<str>
+    pub templates: Vec<TemplateOptionDto>
+    pub review_fingerprint: Option<str>
+    pub runtime_enabled: bool
+    pub instruction: str
+}
+
+@derive(Copy, std.Json)
+priv struct MinRestDaysPatchDto {
+    pub minimum_full_rest_days_between_sessions: i64
+}
+
+@derive(Copy, std.Json)
+priv struct MinWorkoutPatchDto {
+    pub minimum_workout_minutes: i64
+}
+
+@derive(std.Json)
+priv struct CommuteHomePatchDto {
+    pub commute_home_minutes: std.json.Value
+}
+
+@derive(std.Json)
+priv struct MutateRequestDto {
+    pub operation: str
+    pub intent: std.json.Value
+}
+
+@derive(std.Json)
+priv struct MutateResultDto {
+    pub data: std.json.Value
+}
+
+@derive(std.Json)
+priv struct MutatePayloadDto {
+    pub request: MutateRequestDto
+    pub result: MutateResultDto
+}
+
+@derive(std.Json)
+priv struct AnswerIntentDto {
+    pub answers: std.json.Value
+    pub profile: Option<std.json.Value>
+    pub template_ids: Option<Vec<str>>
+    pub fingerprint: Option<str>
+}
+
+@derive(std.Json)
+priv struct ConfirmPlanIntentDto {
+    pub answers: Option<std.json.Value>
+    pub profile: Option<std.json.Value>
+    pub template_ids: Vec<str>
+    pub plan: Option<str>
+    pub fingerprint: Option<str>
+}
+
+@derive(std.Json)
+priv struct FinishIntentDto {
+    pub answers: Option<std.json.Value>
+    pub profile: Option<std.json.Value>
+    pub template_ids: Option<Vec<str>>
+    pub fingerprint: Option<str>
+}
+
+@derive(std.Json)
+priv struct NeedsProfileWrapDto {
+    pub needs_profile: std.json.Value
 }
 
 priv fn load_or_create_state(
@@ -194,7 +280,7 @@ priv fn save_state(
         [
             gymclaw.db.sqlite.val_opt_text(row.completed_fingerprint),
             gymclaw.db.sqlite.val_text(row.interview_json.encode()),
-            gymclaw.db.sqlite.val_text(str_list_json(row.split_json.view_of()).encode()),
+            gymclaw.db.sqlite.val_text(std.json.encode(row.split_json)),
             gymclaw.db.sqlite.val_opt_text(row.plan_text),
         ],
     )?
@@ -202,9 +288,9 @@ priv fn save_state(
 
 priv fn template_options(
     db: gymclaw.db.sqlite.Connection,
-) -> Vec<std.json.Value> needs { gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
+) -> Vec<TemplateOptionDto> needs { gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let rows = db.query("SELECT id, definition_json FROM workout_template ORDER BY id", [])?
-    let out: Vec<std.json.Value> = []
+    let out: Vec<TemplateOptionDto> = []
     for i in 0..rows.len() {
         let tid = rows[i].get_str(0)?
         let def = rows[i].get_json(1)?
@@ -214,12 +300,12 @@ priv fn template_options(
             .Some(.List { items }) => items.len().to_i64()
             _ => 0
         }
-        out.push(gymclaw.json_util.obj_val([
-            ("id", gymclaw.json_util.str_val(tid)),
-            ("name", gymclaw.json_util.str_val(name)),
-            ("source", gymclaw.json_util.str_val(source)),
-            ("exercise_count", gymclaw.json_util.i64_val(ex_count)),
-        ]))
+        out.push(TemplateOptionDto {
+            id: tid,
+            name,
+            source,
+            exercise_count: ex_count,
+        })
     }
     out
 }
@@ -234,11 +320,11 @@ priv fn review_fingerprint(
         templates.push(tpl.to_json())
     }
     let prof = gymclaw.domain.profile.get_profile(db)?
-    let payload = gymclaw.json_util.obj_val([
-        ("interview", row.interview_json.clone()),
-        ("profile", prof.to_json()),
-        ("split", gymclaw.json_util.list_val(move templates)),
-    ])
+    let payload = gymclaw.json_util.to_value(ReviewFingerprintPayloadDto {
+        interview: row.interview_json.clone(),
+        profile: prof.to_json(),
+        split: move templates,
+    })
     fingerprint(payload)
 }
 
@@ -458,21 +544,21 @@ pub fn status(
     }
     let missing_out: Vec<str> = if ready { [] } else { missing }
     let tpls = template_options(db)?
-    gymclaw.json_util.obj_val([
-        ("step", gymclaw.json_util.str_val(step)),
-        ("ready", gymclaw.json_util.bool_val(ready)),
-        ("next_question", gymclaw.json_util.opt_str_val(next)),
-        ("how_to_save", gymclaw.json_util.opt_str_val(how)),
-        ("missing", str_list_json(missing_out.view_of())),
-        ("answers", row.interview_json.clone()),
-        ("profile", profile_val),
-        ("split", str_list_json(row.split_json.view_of())),
-        ("plan", gymclaw.json_util.opt_str_val(row.plan_text)),
-        ("templates", gymclaw.json_util.list_val(move tpls)),
-        ("review_fingerprint", gymclaw.json_util.opt_str_val(fp)),
-        ("runtime_enabled", gymclaw.json_util.bool_val(runtime_enabled)),
-        ("instruction", gymclaw.json_util.str_val(instruction)),
-    ])
+    gymclaw.json_util.to_value(OnboardingStatusDto {
+        step,
+        ready,
+        next_question: next,
+        how_to_save: how,
+        missing: move missing_out,
+        answers: row.interview_json.clone(),
+        profile: profile_val,
+        split: row.split_json.clone(),
+        plan: row.plan_text.clone(),
+        templates: move tpls,
+        review_fingerprint: fp,
+        runtime_enabled,
+        instruction,
+    })
 }
 
 /// Weekly min/max and minimum session length follow the owner's answers so validation holds.
@@ -520,7 +606,7 @@ priv fn apply_profile(
         if target > non_adjacent {
             derived = gymclaw.json_util.merge_objects(
                 derived,
-                gymclaw.json_util.obj_val([("minimum_full_rest_days_between_sessions", gymclaw.json_util.i64_val(0))]),
+                gymclaw.json_util.to_value(MinRestDaysPatchDto { minimum_full_rest_days_between_sessions: 0 }),
             )
         }
     }
@@ -528,14 +614,14 @@ priv fn apply_profile(
         let min_m = if current.minimum_workout_minutes < minutes { current.minimum_workout_minutes } else { minutes }
         derived = gymclaw.json_util.merge_objects(
             derived,
-            gymclaw.json_util.obj_val([("minimum_workout_minutes", gymclaw.json_util.i64_val(min_m))]),
+            gymclaw.json_util.to_value(MinWorkoutPatchDto { minimum_workout_minutes: min_m }),
         )
     }
     if changes.get_view("commute_to_gym_minutes") is .Some(commute) {
         if !has_key(changes, "commute_home_minutes") {
             derived = gymclaw.json_util.merge_objects(
                 derived,
-                gymclaw.json_util.obj_val([("commute_home_minutes", commute.to_owned())]),
+                gymclaw.json_util.to_value(CommuteHomePatchDto { commute_home_minutes: commute.to_owned() }),
             )
         }
     }
@@ -574,10 +660,11 @@ priv fn mutate(
     if request_id.is_empty() || request_id.len() > 200 {
         fail gymclaw.error.domain("REQUEST_ID_REQUIRED", "Mutation requires request ID (1\u{2013}200 characters)")
     }
-    let request = gymclaw.json_util.obj_val([
-        ("operation", gymclaw.json_util.str_val(operation)),
-        ("intent", intent.clone()),
-    ])
+    let request = MutateRequestDto {
+        operation: operation.clone(),
+        intent: intent.clone(),
+    }
+    let request_enc = std.json.encode(request)
     let prev = conn.query_opt(
         "SELECT payload_json FROM agent_event WHERE correlation_id = ?1 LIMIT 1",
         [gymclaw.db.sqlite.val_text(request_id)],
@@ -588,7 +675,7 @@ priv fn mutate(
             .Some(v) => v.encode()
             .None => ""
         }
-        if prev_req != request.encode() {
+        if prev_req != request_enc {
             fail gymclaw.error.domain("IDEMPOTENCY_CONFLICT", "Request ID already used with different intent")
         }
         if payload.get_view("result") is .Some(v) {
@@ -597,18 +684,19 @@ priv fn mutate(
         return gymclaw.json_util.null_val()
     }
     let data = action()?
-    let result = gymclaw.json_util.obj_val([("data", data)])
-    let payload = gymclaw.json_util.obj_val([
-        ("request", request),
-        ("result", result.clone()),
-    ])
+    let result_dto = MutateResultDto { data }
+    let result = gymclaw.json_util.to_value(result_dto)
+    let payload_enc = std.json.encode(MutatePayloadDto {
+        request,
+        result: result_dto,
+    })
     let _ = conn.execute(
         "INSERT INTO agent_event (id, type, created_at, payload_json, handled_at, correlation_id) VALUES (?1, ?2, ?3, ?4, NULL, ?5)",
         [
             gymclaw.db.sqlite.val_text(gymclaw.db.new_id()),
             gymclaw.db.sqlite.val_text(operation),
             gymclaw.db.sqlite.val_ts(now),
-            gymclaw.db.sqlite.val_text(payload.encode()),
+            gymclaw.db.sqlite.val_text(payload_enc),
             gymclaw.db.sqlite.val_text(request_id),
         ],
     )?
@@ -625,31 +713,31 @@ pub fn update(
     let (operation, intent) = match upd {
         .Answer { answers, profile } => (
             "answer",
-            gymclaw.json_util.obj_val([
-                ("answers", answers.clone()),
-                ("profile", match profile { .Some(p) => p.clone(), .None => gymclaw.json_util.null_val() }),
-                ("template_ids", gymclaw.json_util.null_val()),
-                ("fingerprint", gymclaw.json_util.null_val()),
-            ]),
+            gymclaw.json_util.to_value(AnswerIntentDto {
+                answers: answers.clone(),
+                profile: profile.clone(),
+                template_ids: .None,
+                fingerprint: .None,
+            }),
         )
         .ConfirmPlan { templates, plan } => (
             "confirm-plan",
-            gymclaw.json_util.obj_val([
-                ("answers", gymclaw.json_util.null_val()),
-                ("profile", gymclaw.json_util.null_val()),
-                ("template_ids", str_list_json(templates.view_of())),
-                ("plan", gymclaw.json_util.opt_str_val(plan)),
-                ("fingerprint", gymclaw.json_util.null_val()),
-            ]),
+            gymclaw.json_util.to_value(ConfirmPlanIntentDto {
+                answers: .None,
+                profile: .None,
+                template_ids: templates.clone(),
+                plan: plan.clone(),
+                fingerprint: .None,
+            }),
         )
         .Finish { fingerprint: fp, .. } => (
             "finish",
-            gymclaw.json_util.obj_val([
-                ("answers", gymclaw.json_util.null_val()),
-                ("profile", gymclaw.json_util.null_val()),
-                ("template_ids", gymclaw.json_util.null_val()),
-                ("fingerprint", gymclaw.json_util.opt_str_val(fp)),
-            ]),
+            gymclaw.json_util.to_value(FinishIntentDto {
+                answers: .None,
+                profile: .None,
+                template_ids: .None,
+                fingerprint: fp.clone(),
+            }),
         )
     }
     mutate(db, "onboarding.$operation", request_id, intent, now) {
@@ -724,7 +812,7 @@ pub fn update(
                         let s = v.as_str() ?? ""
                         accepted_pairs.push((k.clone(), gymclaw.json_util.str_val(s.trim())))
                     } else {
-                        needs_profile_pairs.push((k.clone(), str_list_json(lacking.view_of())))
+                        needs_profile_pairs.push((k.clone(), gymclaw.json_util.to_value(lacking)))
                     }
                 }
                 if accepted_pairs.is_empty() {
@@ -794,9 +882,9 @@ pub fn update(
         if !needs_profile_pairs.is_empty() {
             out = gymclaw.json_util.merge_objects(
                 out,
-                gymclaw.json_util.obj_val([
-                    ("needs_profile", gymclaw.json_util.obj_val(move needs_profile_pairs)),
-                ]),
+                gymclaw.json_util.to_value(NeedsProfileWrapDto {
+                    needs_profile: gymclaw.json_util.obj_val(move needs_profile_pairs),
+                }),
             )
         }
         out
