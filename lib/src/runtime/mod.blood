@@ -172,6 +172,7 @@ pub layer AgentTurnRunner(
             failed: out.failed,
             actions: out.actions,
             settles: out.settles,
+            coach_views: out.coach_views,
         }
     }
 
