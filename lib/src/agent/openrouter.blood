@@ -125,7 +125,7 @@ priv struct ReasoningOpt {
     pub effort: str
 }
 
-@derive(std.Json)
+@derive(Copy, std.Json)
 priv struct UsageOpt {
     pub include: bool
 }
@@ -158,12 +158,12 @@ priv struct ChatRequest {
     pub cache_control: Option<CacheControl> = .None
 }
 
-@derive(std.Json)
+@derive(Copy, std.Json)
 priv struct PromptTokensDetails {
     pub cached_tokens: Option<u64>
 }
 
-@derive(std.Json)
+@derive(Copy, std.Json)
 priv struct CompletionTokensDetails {
     pub reasoning_tokens: Option<u64>
 }

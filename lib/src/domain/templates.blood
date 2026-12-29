@@ -511,13 +511,13 @@ pub fn TemplateDef.validate(t: TemplateDef) fails { gymclaw.error.Error } {
         let spec = all[i]
         for j in 0..spec.substitutes.len() {
             let sub = spec.substitutes[j]
-            let found = false
-            for k in 0..t.alternatives.len() {
+            let found = for k in 0..t.alternatives.len() {
                 let alt = t.alternatives[k]
                 if alt.id == sub && alt.role == spec.role && sub != spec.id {
-                    found = true
-                    break
+                    break true
                 }
+            } else {
+                false
             }
             if !found {
                 fail invalid_tpl("Substitutes must reference same-role alternatives")
@@ -1088,7 +1088,7 @@ test "template roundtrip, validation, and CRUD" {
         let raw = std.sys.Fs.read_text("lib/src/domain/testdata/template.json")?
         let val = gymclaw.json_util.parse(raw)?
         let tpl = TemplateDef.from_json(val)?
-        let _ = upsert_template(db, tpl.clone())?
+        let _ = upsert_template(db, tpl)?
         let loaded = get_template(db, "upper-a")?
         assert loaded == tpl
         assert list_templates(db)?.len() == 1

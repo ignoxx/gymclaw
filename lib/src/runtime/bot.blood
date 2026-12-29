@@ -212,22 +212,24 @@ pub struct Bot {
     pub setup_done: bool
 }
 
-pub fn Bot.new(
-    owner: i64,
-    db_path: str,
-    data_dir: str,
-    chat_model: str,
-    audio_model: str,
-    started_at: gymclaw.time.Ts,
-) -> Bot {
+pub struct BotConfig {
+    pub owner: i64
+    pub db_path: str
+    pub data_dir: str
+    pub chat_model: str
+    pub audio_model: str
+    pub started_at: gymclaw.time.Ts
+}
+
+pub fn Bot.new(cfg: BotConfig) -> Bot {
     Bot {
-        owner,
-        db_path: db_path.clone(),
-        data_dir: data_dir.clone(),
-        chat_model: chat_model.clone(),
-        audio_model: audio_model.clone(),
-        coach: gymclaw.telegram.coach.Coach.new(owner),
-        health: gymclaw.runtime.scheduler.Health.new(started_at),
+        owner: cfg.owner,
+        db_path: cfg.db_path.clone(),
+        data_dir: cfg.data_dir.clone(),
+        chat_model: cfg.chat_model.clone(),
+        audio_model: cfg.audio_model.clone(),
+        coach: gymclaw.telegram.coach.Coach.new(cfg.owner),
+        health: gymclaw.runtime.scheduler.Health.new(cfg.started_at),
         last_ignored: .None,
         inbox: [],
         album_until: .None,
@@ -697,7 +699,7 @@ priv fn Bot.transcribe(
     try { gymclaw.telegram.Telegram.react(b.owner, message_id, .Some(ACK))? } catch { _ => {} }
     let heard: Result<str, gymclaw.error.Error> = try {
         let bytes = gymclaw.telegram.Telegram.download(audio.file_id)?
-        Result<str, gymclaw.error.Error>.Ok(TurnRunner.transcribe_audio(bytes, audio.mime_type.clone())?)
+        Result<str, gymclaw.error.Error>.Ok(TurnRunner.transcribe_audio(bytes, audio.mime_type)?)
     } catch {
         e => Result<str, gymclaw.error.Error>.Err(e)
     }
@@ -750,8 +752,8 @@ pub fn Bot.message(
         }
         .None => msg.body() ?? ""
     }
-    let images = b.download_media(msg.clone())
-    let export = b.download_export(msg.clone())
+    let images = b.download_media(msg)
+    let export = b.download_export(msg)
     let reply_opt: Option<gymclaw.telegram.Message> = match msg.reply_to_message {
         .Some(boxed) => .Some(boxed.get().clone())
         .None => .None
@@ -1045,7 +1047,7 @@ priv fn Bot.send_status(
     let text = try {
         let conn = gymclaw.db.open(b.db_path)?
         defer conn.close()
-        status_text(conn, b.health.clone(), b.chat_model, now)?
+        status_text(conn, b.health, b.chat_model, now)?
     } catch {
         e => "⚠️ Status unavailable: ${e.code()}"
     }
@@ -1301,9 +1303,7 @@ priv fn parse_buttons_grid(v: std.json.Value) -> Vec<Vec<gymclaw.domain.view.But
                     .List { items: row_items } => {
                         let row: Vec<gymclaw.domain.view.Button> = []
                         for j in 0..row_items.len() {
-                            if try { Option<gymclaw.domain.view.Button>.Some(gymclaw.domain.view.Button.from_json(row_items[j].clone())?) } catch { _ => .None } is .Some(btn) {
-                                row.push(btn)
-                            }
+                            row.push(gymclaw.domain.view.Button.from_json(row_items[j]))
                         }
                         rows.push(move row)
                     }
@@ -1551,12 +1551,12 @@ pub fn Bot.event_turn(
             if items.len() == 0 {
                 false
             } else {
-                let all_trig = true
-                for i in 0..items.len() {
+                let all_trig = for i in 0..items.len() {
                     if gymclaw.json_util.get_str(items[i].clone(), "type") != .Some(gymclaw.domain.extensions.TRIGGER_EVENT) {
-                        all_trig = false
-                        break
+                        break false
                     }
+                } else {
+                    true
                 }
                 all_trig
             }
@@ -1565,12 +1565,12 @@ pub fn Bot.event_turn(
     }
     let review = match localized {
         .List { items } => {
-            let has_brief = false
-            for i in 0..items.len() {
+            let has_brief = for i in 0..items.len() {
                 if gymclaw.json_util.get_str(items[i].clone(), "type") == .Some("planning.weekly_briefing") {
-                    has_brief = true
-                    break
+                    break true
                 }
+            } else {
+                false
             }
             has_brief
         }
@@ -1694,7 +1694,7 @@ pub fn Bot.turn(
         return false
     }
     let delivered = if !outcome.failed || has_msg_id {
-        b.answer(outcome.clone(), batch.clone(), now)
+        b.answer(outcome, batch, now)
     } else {
         false
     }
@@ -1725,7 +1725,7 @@ pub fn Bot.turn(
                 curate_hint = true
             }
         }
-        TurnRunner.maybe_curate("curate-${last.key}", owner_texts, outcome.actions.clone(), curate_hint)
+        TurnRunner.maybe_curate("curate-${last.key}", owner_texts, outcome.actions, curate_hint)
     }
     settled
 }
@@ -1760,14 +1760,14 @@ priv fn Bot.answer(
             if ok {
                 reacted = .Some(msg_id)
             } else if reply.message.is_none() {
-                if !b.send_reply(outcome.clone(), emoji, .None, [], scoped_trigger, now) {
+                if !b.send_reply(outcome, emoji, .None, [], scoped_trigger, now) {
                     delivered = false
                 }
             }
         }
     }
     if reply.message.is_none() && !outcome.actions.is_empty() {
-        let joined = std.text.join(outcome.actions.clone(), ", ")
+        let joined = std.text.join(outcome.actions, ", ")
         let meta = gymclaw.json_util.obj_val([
             ("kind", gymclaw.json_util.str_val("silent_actions")),
             ("run", gymclaw.json_util.str_val(outcome.run_id)),
@@ -1775,7 +1775,7 @@ priv fn Bot.answer(
         remember_msg(b.db_path, gymclaw.db.models.ChatRole.Bot, "Silent turn. Saved: $joined", .None, meta, now)
     }
     if reply.message is .Some(msg) {
-        if !b.send_reply(outcome.clone(), msg.text, msg.photo, msg.buttons, scoped_trigger, now) {
+        if !b.send_reply(outcome, msg.text, msg.photo, msg.buttons, scoped_trigger, now) {
             delivered = false
         }
     }
@@ -2106,7 +2106,7 @@ priv layer FakeTurnRunner(fail_first: bool, reply_text: str): TurnRunner, FakeRu
             if st.reply_text.is_empty() {
                 Outcome.ok_silent("r$n")
             } else {
-                Outcome.ok_text("r$n", st.reply_text.clone())
+                Outcome.ok_text("r$n", st.reply_text)
             }
         })
     }
@@ -2177,7 +2177,14 @@ test "event wake obeys authority, retries failure, acks success, and skips typin
         }
         db.close()
 
-        let bot = Bot.new(42, path, dir.path(), "fixture", "audio", now)
+        let bot = Bot.new(BotConfig {
+            owner: 42,
+            db_path: path.clone(),
+            data_dir: dir.path(),
+            chat_model: "fixture",
+            audio_model: "audio",
+            started_at: now,
+        })
         // Authority off: no turn.
         bot.event_turn(now)?
         assert FakeRunnerCtrl.calls() == 0
@@ -2216,7 +2223,14 @@ test "owner activity defers background events and shows typing on owner turn" {
         let _ = db.execute("INSERT INTO runtime_settings (id, recipient, enabled, crowd_polling_enabled) VALUES (1, '42', 1, 0)", [])?
         db.close()
 
-        let bot = Bot.new(42, path, dir.path(), "fixture", "audio", now)
+        let bot = Bot.new(BotConfig {
+            owner: 42,
+            db_path: path.clone(),
+            data_dir: dir.path(),
+            chat_model: "fixture",
+            audio_model: "audio",
+            started_at: now,
+        })
         // Owner just wrote: background event defers; owner turn shows typing.
         bot.to_agent(.Some(7), "tg-7", "back to 3 a week", [], gymclaw.json_util.empty_obj(), now)
         let db2 = gymclaw.db.open(path)?
@@ -2279,7 +2293,14 @@ test "album photos batch into one turn with dedup" {
         gymclaw.db.migrate(db)?
         db.close()
         let now = gymclaw.time.Ts.parse("2026-10-12T10:00:00Z", .None)?
-        let bot = Bot.new(42, path, dir.path(), "fixture", "audio", now)
+        let bot = Bot.new(BotConfig {
+            owner: 42,
+            db_path: path.clone(),
+            data_dir: dir.path(),
+            chat_model: "fixture",
+            audio_model: "audio",
+            started_at: now,
+        })
 
         let files: Vec<(i64, str)> = [(1, "GIF89a-legs"), (2, "GIF89a-push"), (3, "GIF89a-pull"), (4, "GIF89a-legs")]
         let t = now
@@ -2331,7 +2352,14 @@ test "reaction labels assistant turn and routes thumbs down on latest reply" {
         )?
         db.close()
 
-        let bot = Bot.new(42, path, dir.path(), "fixture", "audio", now)
+        let bot = Bot.new(BotConfig {
+            owner: 42,
+            db_path: path.clone(),
+            data_dir: dir.path(),
+            chat_model: "fixture",
+            audio_model: "audio",
+            started_at: now,
+        })
         for mid in [20i64, 21i64] {
             let upd = gymclaw.telegram.Update {
                 update_id: 2,

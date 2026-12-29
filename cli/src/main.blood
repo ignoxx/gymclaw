@@ -107,12 +107,12 @@ priv fn positional_args(args: [str], value_flags: [str]) -> Vec<str> {
     let i: u64 = 0
     while i < args.len() {
         let a = args[i]
-        let is_val_flag = false
-        for f in value_flags {
+        let is_val_flag = for f in value_flags {
             if a == f {
-                is_val_flag = true
-                break
+                break true
             }
+        } else {
+            false
         }
         if is_val_flag {
             i += 2
@@ -188,7 +188,7 @@ priv fn cmd_call(sub_args: [str]) -> std.json.Value needs {
 }
 
 priv fn cmd_doctor() -> std.json.Value needs {
-    std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, http.Client,
+    std.sys.Env, std.sys.Fs, http.Client,
     gymclaw.db.sqlite.Sqlite3,
 } {
     let (_, db_path) = gymclaw.config.paths()
@@ -288,7 +288,7 @@ priv fn cmd_doctor() -> std.json.Value needs {
 
 priv fn cmd_serve() needs {
     http.Client, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs,
-    std.sys.Random, std.sys.Stdio, gymclaw.db.sqlite.Sqlite3, gymclaw.agent.turnlog.SqliteSession, gymclaw.providers.photo.LibHeif,
+    std.sys.Random, gymclaw.db.sqlite.Sqlite3, gymclaw.agent.turnlog.SqliteSession, gymclaw.providers.photo.LibHeif,
 } fails { gymclaw.error.Error } {
     gymclaw.runtime.serve_from_env()?
 }
@@ -536,7 +536,13 @@ priv fn dispatch(args: [str]) -> u8 needs {
                     .None => .None
                 }
                 let (data_dir, db_path) = gymclaw.config.paths()
-                gymclaw.web.serve(addr, allowed, db_path, data_dir, auth)?
+                gymclaw.web.serve(gymclaw.web.ServeConfig {
+                    addr,
+                    allowed_host: allowed,
+                    db_path,
+                    data_dir,
+                    auth,
+                })?
                 .None
             }
             "crowd-test" => {

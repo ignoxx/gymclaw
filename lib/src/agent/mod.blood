@@ -535,12 +535,12 @@ priv fn is_whitespace_char(c: u32) -> bool {
 /// silence. On a background turn so does a note to itself ("No reply needed.").
 priv fn clean_text(text: str, background: bool) -> Option<str> {
     let cleaned = strip_echoed_prefix(text)
-    let wordless = true
-    for c in cleaned.chars() {
+    let wordless = for c in cleaned.chars() {
         if !is_whitespace_char(c) && !is_ascii_punct(c) && c != 0x2026u32 {
-            wordless = false
-            break
+            break false
         }
+    } else {
+        true
     }
     if wordless || cleaned == "NO_REPLY" {
         return .None

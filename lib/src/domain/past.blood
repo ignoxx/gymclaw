@@ -147,12 +147,12 @@ priv fn double_progression(
     }
     let base = if complete && has_managed { managed } else { target }
     let stepped_down = complete && base < target
-    let all_met = true
-    for i in 0..performance.len() {
+    let all_met = for i in 0..performance.len() {
         if milli(performance[i].weight) < base || performance[i].reps < rep_max {
-            all_met = false
-            break
+            break false
         }
+    } else {
+        true
     }
     let achieved = complete && !stepped_down && all_met
     let next_milli = if achieved { base + milli(increment) } else { base }
@@ -467,7 +467,7 @@ pub fn log_past(
                         .None => (item.exercise.clone(), item.exercise.clone(), Option<str>.None)
                     }
                     let cfg_pairs: Vec<(str, std.json.Value)> = [
-                        ("id", gymclaw.json_util.str_val(ex_id.clone())),
+                        ("id", gymclaw.json_util.str_val(ex_id)),
                         ("name", gymclaw.json_util.str_val(ex_name)),
                     ]
                     if guide_opt is .Some(g) {

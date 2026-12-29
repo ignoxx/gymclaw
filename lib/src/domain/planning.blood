@@ -16,7 +16,7 @@ pub fn overlaps(start: gymclaw.time.Ts, end: gymclaw.time.Ts, other: Interval) -
 }
 
 /// Planner inputs for one slot start. Missing signals score neutral.
-@derive(Eq, Show)
+@derive(Copy, Eq, Show)
 pub struct SlotSignal {
     pub start: gymclaw.time.Ts
     pub crowd: Option<f64>
@@ -179,7 +179,7 @@ pub fn generate_candidates(
     let signals: Map<gymclaw.time.Ts, SlotSignal> = Map.new()
     for i in 0..inputs.signals.len() {
         let sig = inputs.signals[i]
-        signals.insert(sig.start, sig.clone())
+        signals.insert(sig.start, sig)
     }
     let neutral = SlotSignal { start: now, crowd: .None, confidence: 0.0, preferred_time: 0.0 }
     let result: Vec<Candidate> = []
@@ -205,27 +205,27 @@ pub fn generate_candidates(
                 if slot.prep_start < now || slot.end > latest {
                     continue
                 }
-                let hits_busy = false
-                for bi in 0..inputs.busy.len() {
+                let hits_busy = for bi in 0..inputs.busy.len() {
                     if overlaps(slot.prep_start, slot.home_at, inputs.busy[bi]) {
-                        hits_busy = true
-                        break
+                        break true
                     }
+                } else {
+                    false
                 }
                 if hits_busy {
                     continue
                 }
-                let bad_rec = false
-                for ei in 0..inputs.existing.len() {
+                let bad_rec = for ei in 0..inputs.existing.len() {
                     if !recovery_ok(slot.start, slot.end, inputs.existing[ei], profile) {
-                        bad_rec = true
-                        break
+                        break true
                     }
+                } else {
+                    false
                 }
                 if bad_rec {
                     continue
                 }
-                let signal = signals.lookup(start) ?? neutral.clone()
+                let signal = signals.lookup(start) ?? neutral
                 let confidence = if signal.crowd is .Some(_) { signal.confidence } else { 0.0 }
                 let crowd_score = match signal.crowd {
                     .Some(c) => profile.crowd_preference_weight * (1.0 - c)
@@ -417,10 +417,10 @@ test "maximizes target sessions across allowed days and window" {
         single.weekly_max_sessions = 1
         let busy_habit = SlotSignal { start: test_at(12u8, 13u8, 0u8)?, crowd: .Some(2.0 / 3.0), confidence: 0.9, preferred_time: 0.9 }
         let quiet = SlotSignal { start: test_at(12u8, 16u8, 0u8)?, crowd: .Some(1.0 / 3.0), confidence: 0.9, preferred_time: 0.2 }
-        let p1 = plan_week(single, week, Inputs { busy: [], existing: [], skipped: [], signals: [busy_habit.clone(), quiet.clone()] }, now)?
+        let p1 = plan_week(single, week, Inputs { busy: [], existing: [], skipped: [], signals: [busy_habit, quiet] }, now)?
         assert p1.sessions[0].start == quiet.start
         let tied = SlotSignal { start: quiet.start, crowd: .Some(2.0 / 3.0), confidence: quiet.confidence, preferred_time: quiet.preferred_time }
-        let p2 = plan_week(single, week, Inputs { busy: [], existing: [], skipped: [], signals: [busy_habit.clone(), tied] }, now)?
+        let p2 = plan_week(single, week, Inputs { busy: [], existing: [], skipped: [], signals: [busy_habit, tied] }, now)?
         assert p2.sessions[0].start == busy_habit.start
 
         // Narrow window falls back to minimum workout duration and reports shortfall.

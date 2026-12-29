@@ -107,7 +107,10 @@ pub fn run_history_import(
     let zone = gymclaw.domain.profile.get_profile(cx.db)?.tz()
     let history = match (file_opt, workouts_opt) {
         (.Some(file), .None) => {
-            let path = cx.confined_path("imports", file, "IMPORT_FILE", "file")?
+            let path = cx.confined_path(
+                gymclaw.tools.ConfinedDir { subdir: "imports", code: "IMPORT_FILE", kind: "file" },
+                file,
+            )?
             let text = try {
                 std.sys.Fs.read_text(path)?
             } catch {

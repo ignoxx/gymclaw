@@ -15,7 +15,7 @@ pub fn Button.to_json(b: Button) -> std.json.Value {
     ])
 }
 
-pub fn Button.from_json(v: std.json.Value) -> Button fails { gymclaw.error.Error } {
+pub fn Button.from_json(v: std.json.Value) -> Button {
     let text = gymclaw.json_util.get_str(v, "text") ?? ""
     let data = gymclaw.json_util.get_str(v, "data") ?? ""
     Button { text, data }

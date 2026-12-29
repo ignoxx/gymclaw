@@ -133,9 +133,10 @@ priv fn app_swap(
     for i in 0..tiers.related.len() { related.push(swap_option_to_json(r, tiers.related[i])) }
     let used_vals: Vec<std.json.Value> = []
     for i in 0..tiers.used.len() { used_vals.push(gymclaw.json_util.str_val(tiers.used[i])) }
-    let has_pend = false
-    for i in 0..rows.len() {
-        if rows[i].status == gymclaw.db.models.ExerciseStatus.Pending { has_pend = true; break }
+    let has_pend = for i in 0..rows.len() {
+        if rows[i].status == gymclaw.db.models.ExerciseStatus.Pending { break true }
+    } else {
+        false
     }
     let later: Option<str> = if row.status == gymclaw.db.models.ExerciseStatus.Active && has_pend {
         .Some("gc:later:$r")

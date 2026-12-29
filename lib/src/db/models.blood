@@ -463,6 +463,7 @@ pub struct PersonalCalendarState {
     pub last_error_code: Option<str>
 }
 
+@derive(Copy)
 pub struct PersonalBusyInterval {
     pub id: Option<i64>
     pub start_at: gymclaw.time.Ts

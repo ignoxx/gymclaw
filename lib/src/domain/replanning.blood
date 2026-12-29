@@ -248,24 +248,24 @@ priv fn rule_breaks(
     }
     let day = midnight_ts(start.date, tz)?
     let busy = gymclaw.domain.calendar_busy.busy_intervals(db, day.hours(-24), day.hours(48))?
-    let overlaps_busy = false
-    for i in 0..busy.len() {
+    let overlaps_busy = for i in 0..busy.len() {
         let b = gymclaw.domain.planning.Interval { start: busy[i].start, end: busy[i].end }
         if gymclaw.domain.planning.overlaps(slot.prep_start, slot.home_at, b) {
-            overlaps_busy = true
-            break
+            break true
         }
+    } else {
+        false
     }
     if overlaps_busy {
         reasons.push("overlaps a calendar event")
     }
     let others = active_sessions(db, .Some(session_id.clone()))?
-    let skips_rest = false
-    for i in 0..others.len() {
+    let skips_rest = for i in 0..others.len() {
         if !gymclaw.domain.planning.recovery_ok(slot.start, slot.end, gymclaw.domain.scheduling.interval(others[i]), profile) {
-            skips_rest = true
-            break
+            break true
         }
+    } else {
+        false
     }
     if skips_rest {
         reasons.push("skips a rest day")

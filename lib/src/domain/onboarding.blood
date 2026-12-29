@@ -364,12 +364,12 @@ priv fn remove_json_keys(v: std.json.Value, drop: [str]) -> std.json.Value {
             let nv: Vec<std.json.Value> = []
             for i in 0..keys.len() {
                 let k = keys[i]
-                let skip = false
-                for j in 0..drop.len() {
+                let skip = for j in 0..drop.len() {
                     if drop[j] == k {
-                        skip = true
-                        break
+                        break true
                     }
+                } else {
+                    false
                 }
                 if !skip {
                     nk.push(k.clone())

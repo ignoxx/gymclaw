@@ -189,7 +189,7 @@ pub fn connect(
         }
     }
     try {
-        refresh(db, now, true, send, true)?
+        refresh(db, now, RefreshOptions { force: true, strict: true }, send)?
     } catch {
         e => {
             // Never leave a half-connected row behind if the initial fetch fails.
@@ -235,18 +235,23 @@ priv fn intervals_equal(a: [gymclaw.providers.ics.Interval], b: [gymclaw.provide
     true
 }
 
-/// Throttled; a no-op when not connected or fetched recently. Errors are recorded, not raised, unless `strict`.
+@derive(Copy, Eq, Show)
+pub struct RefreshOptions {
+    pub force: bool
+    pub strict: bool
+}
+
+/// Throttled; a no-op when not connected or fetched recently. Errors are recorded, not raised, unless `options.strict`.
 pub fn refresh(
     db: gymclaw.db.sqlite.Connection,
     now: gymclaw.time.Ts,
-    force: bool,
+    options: RefreshOptions,
     send: (gymclaw.providers.ics.FetchRequest) -> Result<gymclaw.providers.ics.FetchResponse, gymclaw.error.Error>,
-    strict: bool,
 ) -> std.json.Value needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let Some(st) = load_state(db)? else {
         return quiet_result(gymclaw.json_util.empty_obj())
     }
-    if !force {
+    if !options.force {
         if st.fetched_at is .Some(at) {
             if now.ns - at.ns < REFRESH_EVERY_NS {
                 return quiet_result(gymclaw.json_util.empty_obj())
@@ -272,7 +277,7 @@ pub fn refresh(
         .Err(err) => {
             st.last_error_code = .Some(err.code())
             update_state(db, st)?
-            if strict {
+            if options.strict {
                 fail err
             }
             return quiet_result(gymclaw.json_util.obj_val([
@@ -357,12 +362,12 @@ priv fn inspect_changes(
     let removed: i64 = 0
     for i in 0..new_ivs.len() {
         let iv = new_ivs[i]
-        let in_old = false
-        for j in 0..old.len() {
+        let in_old = for j in 0..old.len() {
             if old[j] == iv {
-                in_old = true
-                break
+                break true
             }
+        } else {
+            false
         }
         if !in_old {
             added += 1
@@ -373,12 +378,12 @@ priv fn inspect_changes(
     }
     for i in 0..old.len() {
         let iv = old[i]
-        let in_new = false
-        for j in 0..new_ivs.len() {
+        let in_new = for j in 0..new_ivs.len() {
             if new_ivs[j] == iv {
-                in_new = true
-                break
+                break true
             }
+        } else {
+            false
         }
         if !in_new {
             removed += 1
@@ -528,23 +533,23 @@ test "personal blocker reports conflict, throttles, and outage keeps blockers" {
         assert gymclaw.json_util.get_i64(status(db)?, "blockers") == .Some(1)
 
         // Throttled within 5 minutes
-        let r_throttled = refresh(db, sunday.mins(1), false, { _req =>
+        let r_throttled = refresh(db, sunday.mins(1), RefreshOptions { force: false, strict: false }, { _req =>
             .Ok(gymclaw.providers.ics.FetchResponse { status: 200u16, body: body_bytes.clone(), location: .None })
-        }, false)?
+        })?
         assert gymclaw.json_util.get_bool(r_throttled, "refreshed") == .Some(false)
 
         // Outage records error and keeps last known blockers
-        let r_down = refresh(db, sunday.mins(10), false, { _req =>
+        let r_down = refresh(db, sunday.mins(10), RefreshOptions { force: false, strict: false }, { _req =>
             .Ok(gymclaw.providers.ics.FetchResponse { status: 503u16, body: [], location: .None })
-        }, false)?
+        })?
         assert gymclaw.json_util.get_str(r_down, "error_code") == .Some("PERSONAL_CALENDAR_UNAVAILABLE")
         assert gymclaw.json_util.get_str(status(db)?, "last_error_code") == .Some("PERSONAL_CALENDAR_UNAVAILABLE")
         assert gymclaw.json_util.get_i64(status(db)?, "blockers") == .Some(1)
 
         // Unchanged feed is not news
-        let r_same = refresh(db, sunday.mins(20), false, { _req =>
+        let r_same = refresh(db, sunday.mins(20), RefreshOptions { force: false, strict: false }, { _req =>
             .Ok(gymclaw.providers.ics.FetchResponse { status: 200u16, body: body_bytes.clone(), location: .None })
-        }, false)?
+        })?
         assert gymclaw.json_util.get_bool(r_same, "refreshed") == .Some(true)
         let evs_empty = match r_same.get_view("events") {
             .Some(.List { items }) => items.len() == 0

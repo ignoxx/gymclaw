@@ -48,7 +48,7 @@ pub fn SetKind.signed(k: SetKind, weight: f64) -> f64 {
 }
 
 /// How a lift's top set beat earlier sessions; each carries the number it beat.
-@derive(Eq, Show)
+@derive(Copy, Eq, Show)
 pub enum Change {
     /// Heaviest working set ever.
     WeightRecord(f64)

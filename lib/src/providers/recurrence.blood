@@ -916,33 +916,33 @@ priv fn Rule.day_matches(r: Rule, day: std.time.Date) -> bool {
         return false
     }
     if !r.by_month_day.is_empty() {
-        let ok = false
-        for m in r.by_month_day {
+        let ok = for m in r.by_month_day {
             if m == month_day || m == month_day - month_len - 1 {
-                ok = true
-                break
+                break true
             }
+        } else {
+            false
         }
         if !ok { return false }
     }
     if !r.by_year_day.is_empty() {
-        let ok = false
-        for y in r.by_year_day {
+        let ok = for y in r.by_year_day {
             if y == yday || y == yday - ylen - 1 {
-                ok = true
-                break
+                break true
             }
+        } else {
+            false
         }
         if !ok { return false }
     }
     if !r.by_week_no.is_empty() && r.freq == Freq.Yearly {
         let (number, total) = week_number(day, r.week_start)
-        let ok = false
-        for w in r.by_week_no {
+        let ok = for w in r.by_week_no {
             if w == number || w == number - total - 1 {
-                ok = true
-                break
+                break true
             }
+        } else {
+            false
         }
         if !ok { return false }
     }

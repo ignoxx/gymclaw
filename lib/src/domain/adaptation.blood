@@ -316,9 +316,10 @@ priv fn choose_next(
             update_workout(db, workout)?
         }
         .None => {
-            let any_unres = false
-            for i in 0..rows.len() {
-                if unresolved(rows[i].status) { any_unres = true; break }
+            let any_unres = for i in 0..rows.len() {
+                if unresolved(rows[i].status) { break true }
+            } else {
+                false
             }
             workout.status = if any_unres {
                 gymclaw.db.models.WorkoutStatus.ExerciseActive
@@ -748,7 +749,7 @@ pub fn substitute(
             }
         }
         let was_active = original.status == gymclaw.db.models.ExerciseStatus.Active
-        let replacement = make_exercise(db, workout_id, spec.clone(), original.position, needs_warmup, .Some(remaining))?
+        let replacement = make_exercise(db, workout_id, spec, original.position, needs_warmup, .Some(remaining))?
         replacement.substituted_from_exercise_id = .Some(original.exercise_id.clone())
         replacement.rest_seconds = original.rest_seconds
         let reqs = ex_str_list(original, "requires_completed")
@@ -770,9 +771,10 @@ pub fn substitute(
         update_exercise(db, original)?
 
         let rows = exercises(db, workout_id)?
-        let any_active = false
-        for i in 0..rows.len() {
-            if rows[i].status == gymclaw.db.models.ExerciseStatus.Active { any_active = true; break }
+        let any_active = for i in 0..rows.len() {
+            if rows[i].status == gymclaw.db.models.ExerciseStatus.Active { break true }
+        } else {
+            false
         }
         if was_active && compatible(replacement, rows.view_of()) {
             replacement.status = gymclaw.db.models.ExerciseStatus.Active
@@ -929,7 +931,7 @@ pub fn tiered_alternatives(
         for i in 0..sims.len() {
             let item = sims[i]
             let _ = exclude.insert(item.guide_id.clone())
-            let opt = catalog_option(item.clone())
+            let opt = catalog_option(item)
             if ctx.history.contains(opt.substitute_id) && top.len() < 6 {
                 top.push(move opt)
             } else {
@@ -1023,9 +1025,10 @@ pub fn skip_exercise(
         exercise.deferred_reason = .Some(reason.clone())
         update_exercise(db, exercise)?
         let rows = exercises(db, workout_id)?
-        let any_active = false
-        for i in 0..rows.len() {
-            if rows[i].status == gymclaw.db.models.ExerciseStatus.Active { any_active = true; break }
+        let any_active = for i in 0..rows.len() {
+            if rows[i].status == gymclaw.db.models.ExerciseStatus.Active { break true }
+        } else {
+            false
         }
         if was_active || !any_active {
             cancel_rest(db, workout_id, now)?
@@ -1222,7 +1225,7 @@ priv fn apply_switch(
             } else {
                 .None
             }
-            let r = make_exercise(db, workout_id, spec.clone(), pos, false, sets_opt)?
+            let r = make_exercise(db, workout_id, spec, pos, false, sets_opt)?
             if replaced is .Some(_) {
                 if current is .Some(c) {
                     r.substituted_from_exercise_id = .Some(c.exercise_id.clone())
@@ -1453,12 +1456,13 @@ pub fn relabel(
         }
         if workout.template_id is .Some(tid) {
             let tpl = gymclaw.domain.templates.get_template(db, tid)?
-            let has_old = false
-            for i in 0..tpl.exercises.len() {
-                if tpl.exercises[i].id == old { has_old = true; break }
+            let has_old = for i in 0..tpl.exercises.len() {
+                if tpl.exercises[i].id == old { break true }
+            } else {
+                false
             }
             if has_old {
-                remember_swap(db, tid, old, spec.clone())?
+                remember_swap(db, tid, old, spec)?
             }
         }
         if workout.status != gymclaw.db.models.WorkoutStatus.PlanUpdated {
@@ -1481,7 +1485,7 @@ priv fn seed_workout(
     wid: str,
     t0: gymclaw.time.Ts,
 ) needs { std.sys.Env, std.sys.Clock, std.sys.Random, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
-    let _ = gymclaw.domain.templates.upsert_template(db, tpl.clone())?
+    let _ = gymclaw.domain.templates.upsert_template(db, tpl)?
     let _ = db.execute(
         "INSERT INTO workout_session (id, template_id, template_snapshot, last_action_at, started_at, started_by_button, status, waited_for_equipment_count) VALUES (?1, ?2, ?3, ?4, ?4, 0, 'SET_ACTIVE', 0)",
         [

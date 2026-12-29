@@ -305,9 +305,10 @@ priv fn remove_json_keys(v: std.json.Value, drop: [str]) -> std.json.Value {
             let nv: Vec<std.json.Value> = []
             for i in 0..keys.len() {
                 let k = keys[i]
-                let skip = false
-                for j in 0..drop.len() {
-                    if drop[j] == k { skip = true; break }
+                let skip = for j in 0..drop.len() {
+                    if drop[j] == k { break true }
+                } else {
+                    false
                 }
                 if !skip {
                     nk.push(k.clone())
@@ -416,12 +417,12 @@ priv fn settle(
     }
     if waiting {
         let cur_rows = exercises(db, workout_id)?
-        let has_active = false
-        for i in 0..cur_rows.len() {
+        let has_active = for i in 0..cur_rows.len() {
             if cur_rows[i].status == gymclaw.db.models.ExerciseStatus.Active {
-                has_active = true
-                break
+                break true
             }
+        } else {
+            false
         }
         if !has_active {
             let before = workout.status
@@ -441,9 +442,10 @@ priv fn settle(
                     update_workout(db, workout)?
                 }
                 .None => {
-                    let any_unres = false
-                    for i in 0..cur_rows.len() {
-                        if unresolved(cur_rows[i].status) { any_unres = true; break }
+                    let any_unres = for i in 0..cur_rows.len() {
+                        if unresolved(cur_rows[i].status) { break true }
+                    } else {
+                        false
                     }
                     workout.status = if any_unres {
                         gymclaw.db.models.WorkoutStatus.ExerciseActive

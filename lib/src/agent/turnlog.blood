@@ -388,6 +388,7 @@ pub fn read(dir: str) -> Vec<std.json.Value> needs { std.sys.Fs } fails { gymcla
 }
 
 /// Active SQLite session handle for recording row-level changes inside a transaction.
+@derive(Copy)
 pub struct Session {
     pub handle: u64
 }
@@ -751,12 +752,12 @@ pub fn rewind(
     events: [std.json.Value],
     run: str,
 ) -> u64 needs { gymclaw.db.sqlite.Sqlite3, SqliteSession } fails { gymclaw.error.Error } {
-    let found_run = false
-    for i in 0..events.len() {
+    let found_run = for i in 0..events.len() {
         if gymclaw.json_util.get_str(events[i], "run") == .Some(run.clone()) {
-            found_run = true
-            break
+            break true
         }
+    } else {
+        false
     }
     if !found_run {
         fail gymclaw.error.domain("RUN_NOT_FOUND", "run $run is not in the turn log")

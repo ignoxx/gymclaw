@@ -580,10 +580,10 @@ priv fn edit_exercise_impl(
             )
         }
         let spec_pairs: Vec<(str, std.json.Value)> = [
-            ("id", gymclaw.json_util.str_val(item.slug.clone())),
-            ("name", gymclaw.json_util.str_val(item.name.clone())),
+            ("id", gymclaw.json_util.str_val(item.slug)),
+            ("name", gymclaw.json_util.str_val(item.name)),
             ("role", gymclaw.json_util.str_val("accessory")),
-            ("guide_id", gymclaw.json_util.str_val(item.slug.clone())),
+            ("guide_id", gymclaw.json_util.str_val(item.slug)),
             ("target_weight", gymclaw.json_util.f64_val(0.0)),
         ]
         if cat.timed(.Some(item.slug.clone())) {
@@ -828,10 +828,10 @@ pub fn run_catalog_search(
     for i in 0..results.len() {
         let r = results[i]
         out.push(gymclaw.json_util.obj_val([
-            ("guide_id", gymclaw.json_util.str_val(r.guide_id.clone())),
-            ("name", gymclaw.json_util.str_val(r.name.clone())),
-            ("equipment", gymclaw.json_util.str_val(r.equipment.clone())),
-            ("primary_muscle", gymclaw.json_util.str_val(r.primary_muscle.clone())),
+            ("guide_id", gymclaw.json_util.str_val(r.guide_id)),
+            ("name", gymclaw.json_util.str_val(r.name)),
+            ("equipment", gymclaw.json_util.str_val(r.equipment)),
+            ("primary_muscle", gymclaw.json_util.str_val(r.primary_muscle)),
         ]))
     }
     gymclaw.json_util.list_val(move out)
@@ -995,7 +995,10 @@ pub fn run_body_log(
                 let at = gymclaw.tools.opt_str_field("body_log.entries", item, "at")?
                 let photo_raw = gymclaw.tools.opt_str_field("body_log.entries", item, "photo")?
                 let photo: Option<str> = match photo_raw {
-                    .Some(p) => .Some(cx.confined_path("media", p, "MEDIA_FILE", "photo")?)
+                    .Some(p) => .Some(cx.confined_path(
+                        gymclaw.tools.ConfinedDir { subdir: "media", code: "MEDIA_FILE", kind: "photo" },
+                        p,
+                    )?)
                     .None => .None
                 }
                 entries.push(gymclaw.domain.body.WeighIn { kg, at, photo })

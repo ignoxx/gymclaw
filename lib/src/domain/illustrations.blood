@@ -372,12 +372,12 @@ priv fn rank(cat: Catalog, query: str, muscle: Option<str>, equipment: Option<st
             score += 3.0
         }
         if !gear.is_empty() {
-            let has_any_gear = false
-            for g in 0..gear.len() {
+            let has_any_gear = for g in 0..gear.len() {
                 if name_ws.contains(gear[g]) || context_ws.contains(gear[g]) {
-                    has_any_gear = true
-                    break
+                    break true
                 }
+            } else {
+                false
             }
             if !has_any_gear {
                 score -= 2.0
@@ -420,12 +420,12 @@ pub fn Catalog.closest(cat: Catalog, name: str) -> Option<Entry> {
     let ranked = rank(cat, name, .None, .None)
     for i in 0..ranked.len() {
         let item_ws = words(ranked[i].item.name)
-        let shares = false
-        for mw in movement.items_view() {
+        let shares = for mw in movement.items_view() {
             if item_ws.contains(mw) {
-                shares = true
-                break
+                break true
             }
+        } else {
+            false
         }
         if shares {
             return .Some(cat.entry(ranked[i].item))
@@ -578,12 +578,12 @@ pub fn Catalog.similar(cat: Catalog, guide_id: str, exclude: Set<str>, prefer: S
     for i in 0..options.len() {
         if picked.len() >= limit { break }
         let eq = options[i].entry.equipment.clone()
-        let has_eq = false
-        for j in 0..picked.len() {
+        let has_eq = for j in 0..picked.len() {
             if picked[j].equipment == eq {
-                has_eq = true
-                break
+                break true
             }
+        } else {
+            false
         }
         if !has_eq {
             picked.push(options[i].entry.clone())

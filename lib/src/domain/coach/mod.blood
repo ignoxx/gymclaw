@@ -657,9 +657,10 @@ priv fn replacement_spec(
         }
     }
     let allowed = gymclaw.domain.workout.field_str_list(original, "substitutes")
-    let has_sub = false
-    for i in 0..allowed.len() {
-        if allowed[i] == substitute_id { has_sub = true; break }
+    let has_sub = for i in 0..allowed.len() {
+        if allowed[i] == substitute_id { break true }
+    } else {
+        false
     }
     if has_sub {
         let snap = gymclaw.domain.workout.snapshot(workout)?
@@ -822,9 +823,10 @@ priv fn adapt_substitute(
         original.deferred_reason = .Some("substituted_with:$substitute_id")
         gymclaw.domain.workout.update_workout_exercise(db, original)?
         let rows = gymclaw.domain.workout.exercises(db, workout_id)?
-        let has_active = false
-        for i in 0..rows.len() {
-            if rows[i].status == gymclaw.db.models.ExerciseStatus.Active { has_active = true; break }
+        let has_active = for i in 0..rows.len() {
+            if rows[i].status == gymclaw.db.models.ExerciseStatus.Active { break true }
+        } else {
+            false
         }
         if was_active && gymclaw.domain.workout.compatible(replacement, rows.view_of()) {
             replacement.status = gymclaw.db.models.ExerciseStatus.Active
@@ -896,9 +898,10 @@ priv fn adapt_skip_exercise(
         exercise.deferred_reason = .Some(reason.clone())
         gymclaw.domain.workout.update_workout_exercise(db, exercise)?
         let rows = gymclaw.domain.workout.exercises(db, workout_id)?
-        let has_active = false
-        for i in 0..rows.len() {
-            if rows[i].status == gymclaw.db.models.ExerciseStatus.Active { has_active = true; break }
+        let has_active = for i in 0..rows.len() {
+            if rows[i].status == gymclaw.db.models.ExerciseStatus.Active { break true }
+        } else {
+            false
         }
         if was_active || !has_active {
             gymclaw.domain.workout.cancel_rest(db, workout_id, now)?
@@ -1184,7 +1187,7 @@ priv fn adapt_apply_switch(
             break
         }
     }
-    let (row_opt, spec) = adapt_resolve(db, workout, query, current.clone())?
+    let (row_opt, spec) = adapt_resolve(db, workout, query, current)?
     if current is .Some(c) {
         if c.exercise_id == spec.id {
             return gymclaw.domain.workout.touch(db, mut workout, now)?
@@ -1526,12 +1529,12 @@ pub fn exercise_card(
     }
     let head = "**${active.name}**$muscle_suffix"
     let set_kind = active.kind().in_unit(unit)
-    let has_pending = false
-    for i in 0..rows.len() {
+    let has_pending = for i in 0..rows.len() {
         if rows[i].status == gymclaw.db.models.ExerciseStatus.Pending {
-            has_pending = true
-            break
+            break true
         }
+    } else {
+        false
     }
     let lines: Vec<str> = []
     let buttons: Vec<Vec<gymclaw.domain.view.Button>> = []
@@ -1676,9 +1679,10 @@ priv fn sets_line(ex_name: str, set_kind: gymclaw.domain.templates.SetKind, sets
         return ex_name.clone()
     }
     let first_w = pairs[0].0
-    let all_same = true
-    for i in 1..pairs.len() {
-        if pairs[i].0 != first_w { all_same = false; break }
+    let all_same = for i in 1..pairs.len() {
+        if pairs[i].0 != first_w { break false }
+    } else {
+        true
     }
     if all_same {
         let rep_parts: Vec<str> = []
@@ -2368,9 +2372,10 @@ pub fn handle_tap(
             if action == "swap" {
                 let menu: Vec<gymclaw.domain.view.Button> = [button("↩ Keep ${gymclaw.domain.workout.name(row)}", ["wait", r.clone()])?]
                 let all_exs = gymclaw.domain.workout.exercises(db, id)?
-                let has_pend = false
-                for i in 0..all_exs.len() {
-                    if all_exs[i].status == gymclaw.db.models.ExerciseStatus.Pending { has_pend = true; break }
+                let has_pend = for i in 0..all_exs.len() {
+                    if all_exs[i].status == gymclaw.db.models.ExerciseStatus.Pending { break true }
+                } else {
+                    false
                 }
                 if row.status == gymclaw.db.models.ExerciseStatus.Active && has_pend {
                     menu.push(button("↪ Do it later", ["later", r.clone()])?)
@@ -2395,9 +2400,10 @@ pub fn handle_tap(
                         _ => false
                     }
                     let alts = gymclaw.domain.workout.field_str_list(row, "substitutes")
-                    let planned_alt = false
-                    for i in 0..alts.len() {
-                        if alts[i] == sub_id { planned_alt = true; break }
+                    let planned_alt = for i in 0..alts.len() {
+                        if alts[i] == sub_id { break true }
+                    } else {
+                        false
                     }
                     if same_muscle || planned_alt {
                         remember_swap(db, tid, row.exercise_id, adapt_spec_of(replacement)?)?

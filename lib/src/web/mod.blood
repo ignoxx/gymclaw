@@ -555,12 +555,12 @@ priv fn reply_cached(
 priv fn etag_seed(body: [u8]) -> Vec<u8> {
     let prefix = "{\"captured_at\":"
     if body.len >= prefix.len() {
-        let matched = true
-        for i in 0..prefix.len() {
+        let matched = for i in 0..prefix.len() {
             if body[i] != prefix.byte(i) {
-                matched = false
-                break
+                break false
             }
+        } else {
+            true
         }
         if matched {
             let start = prefix.len()
@@ -1312,19 +1312,23 @@ priv fn parse_addr(addr: str) -> (u32, u16) fails { gymclaw.error.Error } {
     (ip_u32, port_u64.to_u16())
 }
 
-/// Serve the dashboard on `addr` (`"127.0.0.1:8766"`). Requests whose `Host` isn't loopback or
-/// `allowed_host` are rejected with 403.
+pub struct ServeConfig {
+    pub addr: str
+    pub allowed_host: str
+    pub db_path: str
+    pub data_dir: str
+    pub auth: Option<WebAuth>
+}
+
+/// Serve the dashboard on `cfg.addr` (`"127.0.0.1:8766"`). Requests whose `Host` isn't loopback or
+/// `cfg.allowed_host` are rejected with 403.
 pub fn serve(
-    addr: str,
-    allowed_host: str,
-    db_path: str,
-    data_dir: str,
-    auth: Option<WebAuth>,
+    cfg: ServeConfig,
 ) needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Poll, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
-    let (ip_u32, port) = parse_addr(addr)?
+    let (ip_u32, port) = parse_addr(cfg.addr)?
     let port_str = ""
     std.text.push_u64(mut port_str, port.to_u64())
-    let hosts: Vec<str> = ["127.0.0.1:$port_str", "localhost:$port_str", allowed_host.clone()]
+    let hosts: Vec<str> = ["127.0.0.1:$port_str", "localhost:$port_str", cfg.allowed_host.clone()]
     let listener = try { http.listen_on(ip_u32, port)? } catch { e => fail gymclaw.error.io_err("dashboard listen: $e") }
     defer { try { std.sys.Net.close(move listener)? } catch { _ => {} } }
     try { std.sys.Net.set_nonblocking(listener, true)? } catch { e => fail gymclaw.error.io_err("dashboard nonblocking: $e") }
@@ -1334,7 +1338,7 @@ pub fn serve(
     let transport = http.SocketTransport { listener: lraw }
     defer reactor.close_sockets(transport)
     let dates = http.DateCache.new()
-    provide { DashboardConnHandler(db_path, data_dir, hosts, auth) } {
+    provide { DashboardConnHandler(cfg.db_path, cfg.data_dir, hosts, cfg.auth) } {
         while true {
             let now_ms = std.sys.Clock.now() / 1_000_000
             try { reactor.wait(now_ms)? } catch { e => fail gymclaw.error.io_err("dashboard wait: $e") }

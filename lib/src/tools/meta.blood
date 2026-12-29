@@ -455,12 +455,12 @@ pub fn run_chat_search(
         let role = rows[i].get_str(1)?
         let text = rows[i].get_str(2)?
         let lower = gymclaw.tools.to_lower_ascii(text)
-        let all_match = true
-        for t in 0..terms.len() {
+        let all_match = for t in 0..terms.len() {
             if !lower.contains(terms[t]) {
-                all_match = false
-                break
+                break false
             }
+        } else {
+            true
         }
         if all_match {
             let shown_text = if char_count(text) > 400 {

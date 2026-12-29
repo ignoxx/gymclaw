@@ -313,12 +313,12 @@ priv fn stale_reason(
                 .None => gymclaw.json_util.null_val()
             }
             let keys: Vec<str> = ["status", "active_exercise", "queue", "rest_job"]
-            let moved = false
-            for k in keys {
+            let moved = for k in keys {
                 if json_field_encoded(actual, k) != json_field_encoded(expected, k) {
-                    moved = true
-                    break
+                    break true
                 }
+            } else {
+                false
             }
             if w.last_action_at != job.handled_at || moved {
                 return .Some("workout_advanced")
@@ -462,7 +462,7 @@ pub fn prepare_notification(
     if now.ns < job.due_at.ns {
         fail gymclaw.error.domain("NOTIFICATION_NOT_DUE", "Notification has not reached due_at")
     }
-    if stale_reason(db, job.clone(), now, .None)? is .Some(reason) {
+    if stale_reason(db, job, now, .None)? is .Some(reason) {
         let _ = db.execute(
             "UPDATE notification_job SET status = 'CANCELLED', handled_at = ?1 WHERE id = ?2",
             [gymclaw.db.sqlite.val_ts(now), gymclaw.db.sqlite.val_text(job.id)],
@@ -553,7 +553,7 @@ pub fn prepare_event_message(
         return delivery_data(existing)
     }
     let row = new_delivery(.None, .Some(event_id.clone()), recipient, message, gymclaw.json_util.empty_obj(), now)
-    insert_delivery(db, row.clone())?
+    insert_delivery(db, row)?
     delivery_data(row)
 }
 
@@ -608,8 +608,8 @@ priv fn suppress(
 ) needs { std.sys.Random, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     row.status = gymclaw.db.models.DeliveryStatus.Cancelled
     row.handled_at = .Some(now)
-    update_delivery(db, row.clone())?
-    acknowledge_delivery_event(db, row.clone(), now)?
+    update_delivery(db, row)?
+    acknowledge_delivery_event(db, row, now)?
     close_unknown_question(db, row.id, now)?
     let _ = gymclaw.domain.core.emit(
         db,
@@ -641,7 +641,7 @@ pub fn settle_unknown(
             .Some(id) => get_job(db, id)?
             .None => .None
         }
-        if delivery_stale_reason(db, row.clone(), job, now)? is .Some(reason) {
+        if delivery_stale_reason(db, row, job, now)? is .Some(reason) {
             let id = row.id.clone()
             suppress(db, mut row, reason, now)?
             settled.push(move id)
@@ -731,13 +731,13 @@ priv fn claim(
         .Some(id) => get_job(db, id)?
         .None => .None
     }
-    if delivery_stale_reason(db, row.clone(), job.clone(), now)? is .Some(reason) {
+    if delivery_stale_reason(db, row, job, now)? is .Some(reason) {
         suppress(db, mut row, reason, now)?
         return Claim.Done(delivery_data(row))
     }
     row.status = gymclaw.db.models.DeliveryStatus.Sending
     row.handled_at = .Some(now)
-    update_delivery(db, row.clone())?
+    update_delivery(db, row)?
 
     let event: Option<gymclaw.db.models.AgentEvent> = match row.agent_event_id {
         .Some(id) => get_event(db, id)?
@@ -890,10 +890,10 @@ pub fn deliver(
                             if row.status == gymclaw.db.models.DeliveryStatus.Sending {
                                 row.status = gymclaw.db.models.DeliveryStatus.Cancelled
                                 row.handled_at = .Some(now)
-                                update_delivery(conn, row.clone())?
+                                update_delivery(conn, row)?
                                 // Only acknowledge on 403; for other 4xx the owner never saw the message.
                                 if blocked {
-                                    acknowledge_delivery_event(conn, row.clone(), now)?
+                                    acknowledge_delivery_event(conn, row, now)?
                                 }
                                 let ev_kind = if blocked {
                                     "notifications.delivery_blocked"
@@ -952,7 +952,7 @@ pub fn deliver(
                     let Some(row) = get_delivery(conn, delivery_id)? else {
                         fail gymclaw.error.domain("DELIVERY_NOT_FOUND", "Claimed delivery missing")
                     }
-                    acknowledge_delivery_event(conn, row.clone(), now)?
+                    acknowledge_delivery_event(conn, row, now)?
                     let _ = gymclaw.domain.core.emit(
                         conn,
                         "notifications.sent",
@@ -1148,11 +1148,11 @@ pub fn resolve_delivery(
     }
     row.status = if sent { gymclaw.db.models.DeliveryStatus.Sent } else { gymclaw.db.models.DeliveryStatus.Pending }
     row.handled_at = .Some(now)
-    update_delivery(db, row.clone())?
+    update_delivery(db, row)?
     // The owner answered the open question either way; left open it sat in the agent's open issues.
     close_unknown_question(db, row.id, now)?
     if sent {
-        acknowledge_delivery_event(db, row.clone(), now)?
+        acknowledge_delivery_event(db, row, now)?
     }
     let outcome = if sent { "sent" } else { "not-sent" }
     let _ = gymclaw.domain.core.emit(

@@ -854,12 +854,12 @@ pub fn settle(
     }
     if waiting {
         let after_rows = exercises(db, workout_id)?
-        let has_active = false
-        for i in 0..after_rows.len() {
+        let has_active = for i in 0..after_rows.len() {
             if after_rows[i].status == gymclaw.db.models.ExerciseStatus.Active {
-                has_active = true
-                break
+                break true
             }
+        } else {
+            false
         }
         if !has_active {
             let before = workout.status
@@ -902,12 +902,12 @@ pub fn choose_next(
         update_workout_exercise(db, next)?
         transition(db, mut workout, gymclaw.db.models.WorkoutStatus.SetActive)?
     } else {
-        let any_unresolved = false
-        for i in 0..rows.len() {
+        let any_unresolved = for i in 0..rows.len() {
             if unresolved(rows[i].status) {
-                any_unresolved = true
-                break
+                break true
             }
+        } else {
+            false
         }
         if any_unresolved {
             transition(db, mut workout, gymclaw.db.models.WorkoutStatus.ExerciseActive)?
@@ -969,14 +969,13 @@ pub fn estimate_finish(
         // In a superset only the round's last exercise rests.
         let paired = match group(exercise) {
             .Some(g_name) => {
-                let found = false
                 for j in (index + 1)..rows.len() {
                     if group(rows[j]) == .Some(g_name.clone()) {
-                        found = true
-                        break
+                        break true
                     }
+                } else {
+                    false
                 }
-                found
             }
             .None => false
         }
@@ -1064,7 +1063,7 @@ priv fn next_meters(
     }
 }
 
-@derive(Eq, Show)
+@derive(Copy, Eq, Show)
 pub struct LastSet {
     pub weight: f64
     pub reps: i64
@@ -1317,12 +1316,12 @@ pub fn state(
         instruction = "${data.name} · $step · $target"
         active_data = .Some(data)
     } else {
-        let any_unres = false
-        for i in 0..rows.len() {
+        let any_unres = for i in 0..rows.len() {
             if unresolved(rows[i].status) {
-                any_unres = true
-                break
+                break true
             }
+        } else {
+            false
         }
         if any_unres {
             instruction = "Deferred equipment unresolved. Retry, substitute, or explicitly skip."

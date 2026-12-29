@@ -32,17 +32,16 @@ priv fn compute_duration(
         seconds += sets * per_set
         // In a superset only the round's last exercise rests.
         let paired_with_later = if spec.group is .Some(g) {
-            let found = false
             for kj in (ki + 1)..klen {
                 let other = template.exercises[kept_indices[kj]]
                 if other.group is .Some(og) {
                     if og == g {
-                        found = true
-                        break
+                        break true
                     }
                 }
+            } else {
+                false
             }
-            found
         } else {
             false
         }

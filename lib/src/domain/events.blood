@@ -511,12 +511,12 @@ pub fn wake_batch(
         return .None
     }
     // Keep weekly memory synthesis in its own dedicated turn rather than mixing it with planning alerts.
-    let has_other = false
-    for i in 0..events.len() {
+    let has_other = for i in 0..events.len() {
         if (gymclaw.json_util.get_str(events[i], "type") ?? "") != "planning.memory_review" {
-            has_other = true
-            break
+            break true
         }
+    } else {
+        false
     }
     let final_events: Vec<std.json.Value> = []
     if has_other {
@@ -713,7 +713,7 @@ test "outage_open, mark, raised_since, and request dedup" {
 
         let m = mark(db)?
         let p = gymclaw.json_util.obj_val([("w", gymclaw.json_util.str_val("x"))])
-        request(db, "planning.attention", p.clone(), now.mins(11))?
+        request(db, "planning.attention", p, now.mins(11))?
         request(db, "planning.attention", p, now.mins(12))?
         let raised = raised_since(db, m)?
         assert raised.len() == 1

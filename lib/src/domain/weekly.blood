@@ -298,12 +298,12 @@ pub fn no_show_nudges(
     now: gymclaw.time.Ts,
 ) -> Vec<(str, str, str)> needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let profile = gymclaw.domain.profile.get_profile(db)?
-    let enabled = false
-    for i in 0..profile.session_reminders.len() {
+    let enabled = for i in 0..profile.session_reminders.len() {
         if profile.session_reminders[i] == gymclaw.db.models.SessionReminder.NoShow {
-            enabled = true
-            break
+            break true
         }
+    } else {
+        false
     }
     if !enabled {
         return []
@@ -531,7 +531,7 @@ pub fn refresh_crowd(
             continue
         }
         let new_f = model.forecast(session.planned_start_at)
-        let do_update = significant(old, new_f.clone())
+        let do_update = significant(old, new_f)
         session.workout_plan_json = gymclaw.json_util.merge_objects(
             session.workout_plan_json,
             gymclaw.json_util.obj_val([("crowd_checked_at", gymclaw.json_util.str_val(now.iso()))]),
@@ -1250,13 +1250,13 @@ pub fn recap(
         let h = gymclaw.domain.highlights.workout(db, workouts[i].id)?
         for ti in 0..h.timed.len() {
             let (tname, tsecs) = h.timed[ti]
-            let found = false
-            for tj in 0..timed.len() {
+            let found = for tj in 0..timed.len() {
                 if timed[tj].0 == tname {
                     timed[tj].1 += tsecs
-                    found = true
-                    break
+                    break true
                 }
+            } else {
+                false
             }
             if !found {
                 timed.push((tname.clone(), tsecs))

@@ -31,13 +31,13 @@ priv fn json_eq(a: std.json.Value, b: std.json.Value) -> bool {
             if xk.len() != yk.len() { return false }
             for i in 0..xk.len() {
                 let k = xk[i]
-                let found = false
-                for j in 0..yk.len() {
+                let found = for j in 0..yk.len() {
                     if yk[j] == k {
                         if !json_eq(xv[i], yv[j]) { return false }
-                        found = true
-                        break
+                        break true
                     }
+                } else {
+                    false
                 }
                 if !found { return false }
             }

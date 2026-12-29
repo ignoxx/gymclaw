@@ -143,13 +143,13 @@ priv fn daily_mean(
     let days: Vec<(std.time.Date, Vec<f64>)> = []
     for i in 0..rows.len() {
         let day = gymclaw.time.local_datetime(rows[i].observed_at, tz).date
-        let found = false
-        for j in 0..days.len() {
+        let found = for j in 0..days.len() {
             if days[j].0 == day {
                 days[j].1.push(rows[i].raw_value)
-                found = true
-                break
+                break true
             }
+        } else {
+            false
         }
         if !found {
             days.push((day, [rows[i].raw_value]))
@@ -158,6 +158,7 @@ priv fn daily_mean(
     weighted_daily_mean(days.view_of(), gymclaw.time.local_datetime(now, tz).date)
 }
 
+@derive(Copy)
 priv struct IsoBlock {
     lo: f64
     hi: f64
@@ -197,13 +198,13 @@ pub fn calibrated_count(count: f64, pairs: [(f64, f64)]) -> (Option<f64>, f64, s
     let grouped: Vec<(f64, Vec<f64>)> = []
     for i in 0..pairs.len() {
         let (x, y) = pairs[i]
-        let found = false
-        for j in 0..grouped.len() {
+        let found = for j in 0..grouped.len() {
             if grouped[j].0 == x {
                 grouped[j].1.push(y)
-                found = true
-                break
+                break true
             }
+        } else {
+            false
         }
         if !found {
             grouped.push((x, [y]))
@@ -453,12 +454,12 @@ priv fn CrowdModel.signal_feature(m: CrowdModel, source: str, at: gymclaw.time.T
     let Some((raw, days)) = daily_mean(selected.view_of(), m.now, m.zone) else {
         return .None
     }
-    let any_unknown_fresh = false
-    for i in 0..selected.len() {
+    let any_unknown_fresh = for i in 0..selected.len() {
         if selected[i].freshness_seconds is .None {
-            any_unknown_fresh = true
-            break
+            break true
         }
+    } else {
+        false
     }
     let freshness_penalty = if any_unknown_fresh { 0.5 } else { 1.0 }
     let history_confidence = if recent {
@@ -997,7 +998,7 @@ pub fn polling_alert(
         if now.diff_secs(last) > ALERT_AFTER_SECS && (status == "stale" || status == "failing") && !stale {
             let tz = gymclaw.domain.profile.get_profile(db)?.tz()
             let since = gymclaw.time.local_datetime(last, tz)
-            let ev = gymclaw.domain.events.emit(db, "crowd.polling_stale", now, health.clone())?
+            let ev = gymclaw.domain.events.emit(db, "crowd.polling_stale", now, health)?
             let reason = match gymclaw.json_util.get_str(health, "error") {
                 .Some(e) => " (gym API: $e)"
                 .None => ""

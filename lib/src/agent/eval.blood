@@ -225,13 +225,13 @@ priv fn grade_case(
         let expected = gymclaw.time.Ts.parse("2026-11-11T19:00:00+01:00", .None)?
         let cols = gymclaw.domain.calendar.PLANNED_SESSION_COLS
         let rows = db.query("SELECT $cols FROM planned_session WHERE workout_template_id = 'push'", [])?
-        let ok = false
-        for i in 0..rows.len() {
+        let ok = for i in 0..rows.len() {
             let s = gymclaw.domain.calendar.planned_session_from_row(rows[i])?
             if s.planned_start_at == expected {
-                ok = true
-                break
+                break true
             }
+        } else {
+            false
         }
         if !ok {
             fail gymclaw.error.domain("EVAL_FAILED", "Push session was not moved to 19:00 local")
@@ -255,13 +255,13 @@ priv fn grade_case(
     } else if name == "dec20_skip_past_end_session" {
         let cols = gymclaw.domain.calendar.PLANNED_SESSION_COLS
         let rows = db.query("SELECT $cols FROM planned_session WHERE workout_template_id = 'push'", [])?
-        let ok = false
-        for i in 0..rows.len() {
+        let ok = for i in 0..rows.len() {
             let s = gymclaw.domain.calendar.planned_session_from_row(rows[i])?
             if s.status == gymclaw.db.models.SessionStatus.Skipped || s.status == gymclaw.db.models.SessionStatus.Cancelled {
-                ok = true
-                break
+                break true
             }
+        } else {
+            false
         }
         if !ok {
             fail gymclaw.error.domain("EVAL_FAILED", "past-end session was not marked SKIPPED/CANCELLED")

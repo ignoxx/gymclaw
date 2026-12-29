@@ -193,8 +193,7 @@ priv fn records(raw_text: str) -> Vec<Vec<str>> {
         } else if b == '\n' && !quoted {
             row.push(field.to_str() catch { _ => "" })
             field.clear()
-            rows.push(row.clone())
-            row.clear()
+            rows.push(std.mem.take(mut row))
             i += 1
         } else if b == delim && !quoted {
             row.push(field.to_str() catch { _ => "" })
@@ -212,12 +211,12 @@ priv fn records(raw_text: str) -> Vec<Vec<str>> {
     let filtered: Vec<Vec<str>> = []
     for ri in 0..rows.len() {
         let r = rows[ri]
-        let any_non_empty = false
-        for fi in 0..r.len() {
+        let any_non_empty = for fi in 0..r.len() {
             if !r[fi].trim().is_empty() {
-                any_non_empty = true
-                break
+                break true
             }
+        } else {
+            false
         }
         if any_non_empty {
             filtered.push(r.clone())
@@ -664,13 +663,13 @@ priv fn exercise_names(history: History) -> Vec<(str, u64)> {
         let w = history.workouts[wi]
         for si in 0..w.sets.len() {
             let ex = w.sets[si].exercise
-            let found = false
-            for ci in 0..counts.len() {
+            let found = for ci in 0..counts.len() {
                 if counts[ci].0 == ex {
                     counts[ci] = (counts[ci].0.clone(), counts[ci].1 + 1)
-                    found = true
-                    break
+                    break true
                 }
+            } else {
+                false
             }
             if !found {
                 counts.push((ex.clone(), 1))
@@ -692,7 +691,7 @@ pub fn summary(
     } catch {
         _ => fail gymclaw.error.io_err("Could not read file: $path")
     }
-    let history = parse_csv(raw, .None, zone.clone())?
+    let history = parse_csv(raw, .None, zone)?
     let specs = plan_specs(db)?
     let cat = gymclaw.domain.illustrations.Catalog.load()?
     if history.workouts.is_empty() {
@@ -705,7 +704,7 @@ pub fn summary(
         if t.ns < min_at.ns { min_at = t }
         if t.ns > max_at.ns { max_at = t }
     }
-    let from = gymclaw.time.local_date_str(min_at, zone.clone())
+    let from = gymclaw.time.local_date_str(min_at, zone)
     let to = gymclaw.time.local_date_str(max_at, zone)
     let lines: Vec<str> = [
         "${history.format.title()} export: ${history.workouts.len()} workouts, $from \u{2013} $to. Exercises (sets \u{2192} match):",
@@ -832,12 +831,12 @@ priv fn write_workout(
     let kept_targets: Vec<Target> = []
     let kept_indices: Vec<Vec<u64>> = []
     for gi in 0..group_targets.len() {
-        let has_working = false
-        for k in 0..group_indices[gi].len() {
+        let has_working = for k in 0..group_indices[gi].len() {
             if workout.sets[group_indices[gi][k]].kind == gymclaw.db.models.SetType.Working {
-                has_working = true
-                break
+                break true
             }
+        } else {
+            false
         }
         if has_working {
             kept_targets.push(group_targets[gi].clone())
@@ -1079,20 +1078,20 @@ pub fn import(
     let fresh: Vec<Workout> = []
     for wi in 0..history.workouts.len() {
         let w = history.workouts[wi]
-        let has_working = false
-        for si in 0..w.sets.len() {
+        let has_working = for si in 0..w.sets.len() {
             if w.sets[si].kind == gymclaw.db.models.SetType.Working {
-                has_working = true
-                break
+                break true
             }
+        } else {
+            false
         }
         if !has_working { continue }
-        let dup = false
-        for li in 0..logged.len() {
+        let dup = for li in 0..logged.len() {
             if abs_i64(logged[li].diff_secs(w.at)) < SAME_WORKOUT_SECS {
-                dup = true
-                break
+                break true
             }
+        } else {
+            false
         }
         if !dup {
             fresh.push(w.clone())
@@ -1313,7 +1312,7 @@ priv const HEVY_SAMPLE: str = "\"title\",\"start_time\",\"end_time\",\"descripti
 
 test "strong and hevy exports parse to sets in kg" {
     let utc = time.TimeZone.utc()
-    let strong = parse_csv(STRONG_SAMPLE, .None, utc.clone())?
+    let strong = parse_csv(STRONG_SAMPLE, .None, utc)?
     assert strong.format == Format.Strong
     assert strong.workouts.len() == 2
     assert strong.unit_unknown
@@ -1327,7 +1326,7 @@ test "strong and hevy exports parse to sets in kg" {
     assert row.seconds == .Some(600)
     assert row.meters == .Some(2000.0)
 
-    let hevy = parse_csv(HEVY_SAMPLE, .None, utc.clone())?
+    let hevy = parse_csv(HEVY_SAMPLE, .None, utc)?
     let set = hevy.workouts[0].sets[1]
     assert hevy.workouts[0].seconds == .Some(2220)
     assert set.kind == gymclaw.db.models.SetType.Working
@@ -1348,15 +1347,15 @@ test "import joins plan history once, sets next weights, and export round-trips"
         let history = parse_csv(STRONG_SAMPLE, .None, time.TimeZone.utc())?
 
         let empty_map: Map<str, Option<str>> = Map.new()
-        let _dry = import(db, history.clone(), empty_map.clone(), true, now, "r1")?
+        let _dry = import(db, history, empty_map, true, now, "r1")?
         assert db.query_i64("SELECT count(*) FROM workout_session", [])? == 0
-        let unmapped = try { let _ = import(db, history.clone(), empty_map, false, now, "r2")?; "OK" } catch { e => e.code() }
+        let unmapped = try { let _ = import(db, history, empty_map, false, now, "r2")?; "OK" } catch { e => e.code() }
         assert unmapped == "IMPORT_UNMAPPED"
 
         let map: Map<str, Option<str>> = Map.new()
         map.insert("cable thing", .None)
         map.insert("Rowing (Machine)", .Some("rowing"))
-        let done = import(db, history.clone(), map.clone(), false, now, "r3")?
+        let done = import(db, history, map, false, now, "r3")?
         let .Some(dd) = done.get_view("data") else { assert false; return }
         assert gymclaw.json_util.get_i64(dd.to_owned(), "imported") == .Some(2)
         assert gymclaw.json_util.get_i64(dd.to_owned(), "sets") == .Some(6)
@@ -1366,7 +1365,7 @@ test "import joins plan history once, sets next weights, and export round-trips"
         assert db.query_opt("SELECT next_weight FROM exercise_progression WHERE exercise_id = 'rowing'", [])? is .None
 
         // Re-importing same file adds nothing
-        let again = import(db, history.clone(), map.clone(), false, now, "r4")?
+        let again = import(db, history, map, false, now, "r4")?
         let .Some(ad) = again.get_view("data") else { assert false; return }
         assert gymclaw.json_util.get_i64(ad.to_owned(), "imported") == .Some(0)
         assert gymclaw.json_util.get_i64(ad.to_owned(), "already_logged_or_empty") == .Some(2)
@@ -1374,7 +1373,7 @@ test "import joins plan history once, sets next weights, and export round-trips"
 
         // Future date rejected
         let early = gymclaw.time.Ts.parse("2025-01-01T00:00:00+00:00", .None)?
-        let fut = try { let _ = import(db, history.clone(), map, true, early, "r5")?; "OK" } catch { e => e.code() }
+        let fut = try { let _ = import(db, history, map, true, early, "r5")?; "OK" } catch { e => e.code() }
         assert fut == "WORKOUT_NOT_PAST"
 
         // Export round-trips through import

@@ -125,17 +125,17 @@ pub fn schedule_session_jobs(
         if spec.due_at <= now {
             continue
         }
-        let already = false
-        for j in 0..existing.len() {
+        let already = for j in 0..existing.len() {
             let ex = existing[j]
             if ex.kind == spec.kind
                 && ex.due_at == spec.due_at
                 && ex.status != gymclaw.db.models.JobStatus.Cancelled
                 && gymclaw.json_util.get_i64(ex.payload_json, "revision") == .Some(session.source_revision)
             {
-                already = true
-                break
+                break true
             }
+        } else {
+            false
         }
         if already {
             continue

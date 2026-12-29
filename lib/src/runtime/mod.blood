@@ -28,14 +28,14 @@ pub struct Runtime {
 /// Wire `Bot` and `Scheduler` without starting background loops.
 pub fn open(opts: OpenOptions, started_at: gymclaw.time.Ts) -> Runtime {
     let recipient = "${opts.owner_id}"
-    let bot = gymclaw.runtime.bot.Bot.new(
-        opts.owner_id,
-        opts.db_path,
-        opts.data_dir,
-        opts.chat_model,
-        opts.audio_model,
+    let bot = gymclaw.runtime.bot.Bot.new(gymclaw.runtime.bot.BotConfig {
+        owner: opts.owner_id,
+        db_path: opts.db_path.clone(),
+        data_dir: opts.data_dir.clone(),
+        chat_model: opts.chat_model.clone(),
+        audio_model: opts.audio_model.clone(),
         started_at,
-    )
+    })
     let scheduler = gymclaw.runtime.scheduler.Scheduler.new(
         opts.db_path,
         opts.data_dir,
@@ -338,7 +338,7 @@ test "open and run_until_stopped exits cleanly when stop flag is set" {
             chat_model: "test-chat",
             audio_model: "test-audio",
         }
-        let rt = open(opts.clone(), now)
+        let rt = open(opts, now)
         assert rt.bot.owner == 42
         assert rt.scheduler.recipient == "42"
         assert uptime(300) == "5m"

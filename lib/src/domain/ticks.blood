@@ -13,9 +13,8 @@ pub fn watch(
     let _ = gymclaw.domain.personal_calendar.refresh(
         db,
         now,
-        false,
+        gymclaw.domain.personal_calendar.RefreshOptions { force: false, strict: false },
         |req| gymclaw.providers.http.ics_fetcher(req),
-        false,
     )?
     if authority.template_id is .Some(template) {
         let _ = gymclaw.domain.weekly.rolling_plan(db, template, now)?
@@ -45,9 +44,8 @@ pub fn weekly(
     let _ = gymclaw.domain.personal_calendar.refresh(
         db,
         now,
-        true,
+        gymclaw.domain.personal_calendar.RefreshOptions { force: true, strict: false },
         |req| gymclaw.providers.http.ics_fetcher(req),
-        false,
     )?
     gymclaw.domain.weekly.weekly_plan(db, template, now)?
 }

@@ -24,13 +24,13 @@ priv struct EditReplyMarkupPayload {
     pub reply_markup: std.json.Value
 }
 
-@derive(std.Json)
+@derive(Copy, std.Json)
 priv struct DeleteMessagePayload {
     pub chat_id: i64
     pub message_id: i64
 }
 
-@derive(std.Json)
+@derive(Copy, std.Json)
 priv struct PinMessagePayload {
     pub chat_id: i64
     pub message_id: i64
@@ -283,7 +283,7 @@ priv fn Bot.call_text(
     text: str,
 ) -> std.json.Value needs { http.Client } fails { gymclaw.error.Error } {
     let html_body = gymclaw.json_util.merge_objects(
-        base_body.clone(),
+        base_body,
         gymclaw.json_util.obj_val([
             (text_key.clone(), gymclaw.json_util.str_val(gymclaw.telegram.markdown.to_html(text))),
             ("parse_mode", gymclaw.json_util.str_val("HTML")),
@@ -362,7 +362,7 @@ priv fn Bot.send_once(
     let reply_markup: Option<std.json.Value> = if buttons.is_empty() {
         .None
     } else {
-        .Some(markup(buttons, bot.dashboard_url.clone()))
+        .Some(markup(buttons, bot.dashboard_url))
     }
     let res = match photo {
         .None => {
@@ -391,11 +391,11 @@ priv fn Bot.send_once(
                 _ => "photo.png"
             }
             try {
-                bot.post_photo(chat, text, name, bytes.view_of(), reply_markup.clone(), effect.clone(), true)?
+                bot.post_photo(chat, text, name, bytes.view_of(), reply_markup, effect, true)?
             } catch {
                 e => {
                     if e.message().contains("can't parse entities") {
-                        bot.post_photo(chat, text, name, bytes.view_of(), reply_markup.clone(), effect.clone(), false)?
+                        bot.post_photo(chat, text, name, bytes.view_of(), reply_markup, effect, false)?
                     } else {
                         fail e
                     }
@@ -459,7 +459,7 @@ pub fn Bot.send(
     effect: Option<str>,
 ) -> i64 needs { http.Client, std.sys.Fs } fails { gymclaw.error.Error } {
     try {
-        bot.send_once(chat, text, photo.clone(), buttons.clone(), effect.clone())?
+        bot.send_once(chat, text, photo, buttons, effect)?
     } catch {
         e => {
             // An effect is decoration: never lose the message over one Telegram doesn't know.
@@ -487,12 +487,12 @@ pub fn Bot.edit(
     let body = gymclaw.json_util.obj_val([
         ("chat_id", gymclaw.json_util.i64_val(chat)),
         ("message_id", gymclaw.json_util.i64_val(message)),
-        ("reply_markup", markup(buttons, bot.dashboard_url.clone())),
+        ("reply_markup", markup(buttons, bot.dashboard_url)),
     ])
     let method = if caption { "editMessageCaption" } else { "editMessageText" }
     let key = if caption { "caption" } else { "text" }
     try {
-        let _ = bot.call_text(method, body.clone(), key, text)?
+        let _ = bot.call_text(method, body, key, text)?
     } catch {
         e => {
             // Unknown message kind (from before a restart): a photo needs a caption edit.
@@ -514,7 +514,7 @@ pub fn Bot.edit_buttons(
     let _ = bot.call_json("editMessageReplyMarkup", gymclaw.json_util.to_value(EditReplyMarkupPayload {
         chat_id: chat,
         message_id: message,
-        reply_markup: markup(buttons, bot.dashboard_url.clone()),
+        reply_markup: markup(buttons, bot.dashboard_url),
     }))?
 }
 
@@ -687,12 +687,12 @@ test "markup turns swap into web_app when dashboard_url is set" {
         gymclaw.domain.view.Button { text: "🔄 Swap", data: "gc:swap:abc12345" },
         gymclaw.domain.view.Button { text: "↪ Later", data: "gc:later:abc12345" },
     ]]
-    let with_app = markup(buttons.clone(), .Some("https://gym.example.com"))
+    let with_app = markup(buttons, .Some("https://gym.example.com"))
     let enc = with_app.encode()
     assert enc.contains("\"url\":\"https://gym.example.com?swap=abc12345\"")
     assert enc.contains("\"callback_data\":\"gc:later:abc12345\"")
 
-    let with_query = markup(buttons.clone(), .Some("https://gym.example.com?v=1"))
+    let with_query = markup(buttons, .Some("https://gym.example.com?v=1"))
     assert with_query.encode().contains("\"url\":\"https://gym.example.com?v=1&swap=abc12345\"")
 
     let without_app = markup(buttons, .None)
@@ -838,8 +838,8 @@ test "bot api methods and BotTelegram layer over http.Client.Stub" {
             let buttons: Vec<Vec<gymclaw.domain.view.Button>> = [[
                 gymclaw.domain.view.Button { text: "Swap", data: "gc:swap:ex1" },
             ]]
-            gymclaw.telegram.Telegram.edit(42, 10, "**Updated**", buttons.clone(), false)?
-            gymclaw.telegram.Telegram.edit(42, 11, "**Caption**", buttons.clone(), true)?
+            gymclaw.telegram.Telegram.edit(42, 10, "**Updated**", buttons, false)?
+            gymclaw.telegram.Telegram.edit(42, 11, "**Caption**", buttons, true)?
             gymclaw.telegram.Telegram.edit_buttons(42, 10, buttons)?
             gymclaw.telegram.Telegram.remove(42, 10)?
             gymclaw.telegram.Telegram.pin(42, 10, true)?

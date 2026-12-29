@@ -126,13 +126,13 @@ pub fn merge_objects(base: std.json.Value, extra: std.json.Value) -> std.json.Va
             for i in 0..ek.len() {
                 let k = ek[i].clone()
                 let v = ev[i].clone()
-                let found = false
-                for j in 0..keys.len() {
+                let found = for j in 0..keys.len() {
                     if keys[j] == k {
                         values[j] = v.clone()
-                        found = true
-                        break
+                        break true
                     }
+                } else {
+                    false
                 }
                 if !found {
                     keys.push(move k)

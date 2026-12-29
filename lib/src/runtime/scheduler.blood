@@ -362,7 +362,7 @@ pub fn Scheduler.fire_due(
         if s.failed_jobs.contains(job.id) {
             continue
         }
-        let at = fire_at(job.clone())
+        let at = fire_at(job)
         if at.ns > now.ns {
             next = match next {
                 .Some(n) => if at.ns < n.ns { .Some(at) } else { .Some(n) }

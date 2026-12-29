@@ -76,13 +76,13 @@ pub fn double_progression(
         target
     }
     let stepped_down = complete && base < target
-    let all_met = true
-    for i in 0..performance.len() {
+    let all_met = for i in 0..performance.len() {
         let s = performance[i]
         if milli(s.weight) < base || s.reps < rep_max {
-            all_met = false
-            break
+            break false
         }
+    } else {
+        true
     }
     // Stepping down (deload or switching to bodyweight) holds at the new weight instead of bumping right back up.
     let achieved = complete && !stepped_down && all_met

@@ -157,7 +157,7 @@ pub fn Draft.to_json(d: Draft) -> std.json.Value {
     ])
 }
 
-pub fn Draft.from_json(v: std.json.Value) -> Draft fails { gymclaw.error.Error } {
+pub fn Draft.from_json(v: std.json.Value) -> Draft {
     let created: Vec<str> = []
     if v.get_view("created") is .Some(.List { items }) {
         for i in 0..items.len() {
@@ -207,7 +207,7 @@ pub fn draft_week(
                 .Some(r) => r.to_owned()
                 .None => gymclaw.json_util.empty_obj()
             }
-            return Draft.from_json(res)?
+            return Draft.from_json(res)
         }
     }
 
@@ -217,7 +217,7 @@ pub fn draft_week(
         inputs.signals = gymclaw.domain.crowd.planning_signals(db, week_start, now)?
     } else {
         for i in 0..fixture_signals.len() {
-            inputs.signals.push(fixture_signals[i].clone())
+            inputs.signals.push(fixture_signals[i])
         }
     }
     let effective_now = match not_before {

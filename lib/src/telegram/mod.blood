@@ -172,7 +172,7 @@ pub shareable service Telegram {
     fn download(file_id: str) -> Vec<u8> fails { gymclaw.error.Error }
 }
 
-@derive(Eq, Show)
+@derive(Copy, Eq, Show)
 pub struct User {
     pub id: i64
 }

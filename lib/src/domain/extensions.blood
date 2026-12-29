@@ -1138,7 +1138,7 @@ test "once trigger auto-disables and version rollback restores prior spec" {
             skip_on_workout_day: false,
             mid_workout: false,
         }
-        let ext = save(db, "chalk", spec1.clone(), Author.Agent, t0)?
+        let ext = save(db, "chalk", spec1, Author.Agent, t0)?
         let t1 = gymclaw.time.Ts.parse("2026-12-11T09:05:00+01:00", .None)?
         assert fire_due_with_outbox(db, .None, t1)? == 1
         assert !get_ext(db, ext.id)?.enabled
