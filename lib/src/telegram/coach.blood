@@ -95,6 +95,8 @@ pub struct Coach {
     pub live: Option<Entry>
     pub extras: Vec<Entry>
     pub next_countdown: u64
+    /// Timestamp (ns) of the last sent/edited rest countdown card, used to throttle `tick` to `TICK_MS`.
+    pub last_tick_ns: i64
     /// Messages whose buttons have already been retired or removed, so in-flight duplicate taps
     /// do not replay the action.
     pub consumed_ids: Vec<i64>
@@ -106,6 +108,7 @@ pub fn Coach.new(chat: i64) -> Coach {
         live: .None,
         extras: [],
         next_countdown: 0u64,
+        last_tick_ns: 0,
         consumed_ids: [],
     }
 }
@@ -200,9 +203,10 @@ priv fn Coach.clear_extras(mut c: Coach) needs { gymclaw.telegram.Telegram } {
     }
 }
 
-priv fn Coach.bump_countdown(mut c: Coach) {
+priv fn Coach.bump_countdown(mut c: Coach, now: gymclaw.time.Ts) {
     if c.live is .Some(live) {
         c.next_countdown += 1
+        c.last_tick_ns = now.ns
         let updated = Entry {
             message_id: live.message_id,
             card: live.card.clone(),
@@ -229,24 +233,31 @@ pub fn Coach.next_tick_ms(c: Coach, now: gymclaw.time.Ts) -> Option<u64> {
 }
 
 /// Advance the active rest countdown at `now`.
+/// Throttles countdown edits to `TICK_MS` (5 s) so frequent polling never spams Telegram, while
+/// always firing `RestOver` immediately once `rest_until` is reached.
 pub fn Coach.tick(mut c: Coach, now: gymclaw.time.Ts) -> TickOutcome needs { gymclaw.telegram.Telegram } {
     let Some(live) = c.live.clone() else { return TickOutcome.Idle }
     let Some(until) = live.card.rest_until else { return TickOutcome.Idle }
-    if until.ns > now.ns {
-        let gone = try {
-            c.edit_entry(live, with_rest(live.card, now), live.card.buttons)?
-            false
-        } catch {
-            e => gymclaw.telegram.is_gone(e)
-        }
-        if gone {
-            // The countdown is gone, so is its job: stop, and never announce the rest it was showing.
-            c.live = .None
-            return TickOutcome.Gone
-        }
-        return TickOutcome.Edited
+    if until.ns <= now.ns {
+        return TickOutcome.RestOver
     }
-    TickOutcome.RestOver
+    if c.last_tick_ns > 0 && (now.ns - c.last_tick_ns) < TICK_MS * 1_000_000 {
+        return TickOutcome.Idle
+    }
+    let gone = try {
+        c.edit_entry(live, with_rest(live.card, now), live.card.buttons)?
+        false
+    } catch {
+        e => gymclaw.telegram.is_gone(e)
+    }
+    if gone {
+        // The countdown is gone, so is its job: stop, and never announce the rest it was showing.
+        c.live = .None
+        c.last_tick_ns = 0
+        return TickOutcome.Gone
+    }
+    c.last_tick_ns = now.ns
+    TickOutcome.Edited
 }
 
 /// Apply one coach result. `tapped` is the pressed message; `inbound` a typed set to react to.
@@ -319,7 +330,7 @@ pub fn Coach.apply(
             _ => {}
         }
         if new_card.rest_until.is_some() {
-            c.bump_countdown()
+            c.bump_countdown(now)
         }
         return recorded
     }
@@ -406,7 +417,7 @@ pub fn Coach.apply(
         let message_id = c.send_card(with_rest(card, now), card, mut recorded)?
         c.live = .Some(Entry { message_id, card: card.clone(), countdown: 0u64 })
         if card.rest_until.is_some() {
-            c.bump_countdown()
+            c.bump_countdown(now)
         }
     }
     recorded
@@ -1042,5 +1053,28 @@ test "record_cards persists chat_message rows with card metadata" {
         assert rows[0].get_i64(2)? == 100
         assert rows[0].get_str(3)?.contains("\"workout_id\":\"w1\"")
         db.close()
+    }
+}
+
+test "tick throttles countdown edits to TICK_MS but fires RestOver immediately" {
+    let t0 = ts("2026-10-02T18:00:00Z")?
+    let until = ts("2026-10-02T18:00:08Z")?
+    provide { std.sys.Host, FakeTelegram(false, false) } {
+        let coach = Coach.new(1)
+        let _ = coach.apply(make_view([make_rest("until Bench set 2/2", until)]), .None, .None, t0)?
+        // 2s after send: throttled (< 5s).
+        let t2 = ts("2026-10-02T18:00:02Z")?
+        assert coach.tick(t2) == TickOutcome.Idle
+        assert FakeCtrl.calls().len() == 1
+        // 5s after send: edits once.
+        let t5 = ts("2026-10-02T18:00:05Z")?
+        assert coach.tick(t5) == TickOutcome.Edited
+        assert FakeCtrl.calls().len() == 2
+        // 7s after send (2s after last edit): throttled.
+        let t7 = ts("2026-10-02T18:00:07Z")?
+        assert coach.tick(t7) == TickOutcome.Idle
+        assert FakeCtrl.calls().len() == 2
+        // 8s after send (3s after last edit, at rest_until): fires RestOver immediately!
+        assert coach.tick(until) == TickOutcome.RestOver
     }
 }
