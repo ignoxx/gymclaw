@@ -1,0 +1,1076 @@
+/// Workout Guide first-pose assets and catalog search. An exercise's `guide_id` picks its picture;
+/// one without (the owner kept their own name) shows the closest catalog picture meanwhile and is
+/// on the `missing` list that `scripts/new-illustration` works through.
+namespace gymclaw.domain.illustrations
+
+@derive(Show)
+pub struct Item {
+    pub slug: str
+    pub name: str
+    pub exercise_type: str
+    pub equipment: str
+    pub primary_muscle: str
+    pub secondary_muscles: Vec<str>
+    pub is_stretch: bool
+    pub artwork_url: Option<str>
+}
+
+/// Catalog entry as tools return it.
+@derive(Eq, Show)
+pub struct Entry {
+    pub guide_id: str
+    pub name: str
+    pub equipment: str
+    pub primary_muscle: str
+    pub secondary_muscles: Vec<str>
+    pub svg_url: str
+    pub telegram_png: str
+}
+
+/// An exercise with no picture of its own, for `gymclaw illustrations missing`.
+@derive(Eq, Show)
+pub struct Missing {
+    pub exercise_id: str
+    pub name: str
+    /// In a saved plan (template exercise or alternative).
+    pub in_plan: bool
+    pub logged_sets: i64
+    /// The catalog picture shown meanwhile (`closest`).
+    pub stand_in: Option<str>
+}
+
+/// Loaded workout-guide catalog with precomputed word IDF weights.
+pub struct Catalog {
+    pub assets_dir: str
+    pub items: Map<str, Item>
+    pub slugs: Vec<str>
+    pub rarity: Map<str, f64>
+}
+
+priv struct Scored {
+    priv score: f64
+    priv exact: bool
+    priv item: Item
+}
+
+/// Gym shorthand the owner types ("DB RDL") and other apps' spellings ("Skullcrusher", "Pullup",
+/// "Hip Abductor"), spelled out the way catalog names are.
+priv fn alias_expand(word: str) -> str {
+    match word {
+        "db" => "dumbbell"
+        "bb" => "barbell"
+        "kb" => "kettlebell"
+        "rdl" => "romanian deadlift"
+        "sldl" => "stiff leg deadlift"
+        "ohp" => "overhead press"
+        "military" => "overhead"
+        "ext" => "extension"
+        "tri" => "tricep"
+        "bi" => "bicep"
+        "skullcrusher" => "skull crusher"
+        "pullup" => "pull up"
+        "chinup" => "chin up"
+        "pushup" => "push up"
+        "situp" => "sit up"
+        "abductor" => "abduction"
+        "adductor" => "adduction"
+        // A pec deck ("butterfly") is a machine fly.
+        "butterfly" => "fly"
+        "deck" => "fly"
+        _ => word.clone()
+    }
+}
+
+/// Name words that say where an exercise is done, not what the movement is.
+priv fn is_equipment_word(w: str) -> bool {
+    match w {
+        "cable" | "dumbbell" | "barbell" | "machine" | "kettlebell" | "smith" | "band" | "plate" | "bodyweight" => true
+        _ => false
+    }
+}
+
+priv fn trim_trailing_s(s: str) -> str {
+    let end = s.len()
+    while end > 0 && s.byte(end - 1) == 's' {
+        end -= 1
+    }
+    s[0..end].clone()
+}
+
+/// Split `text` into normalized lowercase movement/equipment words.
+pub fn words(text: str) -> Set<str> {
+    let lower = std.text.ascii_lower_str(text)
+    let out: Set<str> = Set.new()
+    let n = lower.len()
+    let i: u64 = 0
+    while i < n {
+        while i < n && !(lower.byte(i) >= 'a' && lower.byte(i) <= 'z') {
+            i += 1
+        }
+        let start = i
+        while i < n && (lower.byte(i) >= 'a' && lower.byte(i) <= 'z') {
+            i += 1
+        }
+        if i > start {
+            let tok = lower[start..i].clone()
+            let expanded = alias_expand(tok)
+            for part in expanded.split(" ") {
+                if !part.is_empty() {
+                    let _ = out.insert(trim_trailing_s(part))
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn sorted_words(name: str) -> Vec<str> {
+    let w = words(name)
+    let list: Vec<str> = []
+    for item in w.items_view() {
+        list.push(item.clone())
+    }
+    list.sort()
+    list
+}
+
+priv fn extract_artwork_url(v: std.json.Value) -> Option<str> {
+    let .Some(frames) = v.get_view("frames") else { return .None }
+    match frames {
+        .List { items } => {
+            if items.len() == 0 { return .None }
+            let .Some(attr) = items[0].get_view("attribution") else { return .None }
+            let .Some(src) = attr.get_view("source") else { return .None }
+            gymclaw.json_util.get_str(src.clone(), "url")
+        }
+        _ => .None
+    }
+}
+
+priv fn parse_item(v: std.json.Value) -> Option<Item> {
+    let slug = gymclaw.json_util.get_str(v, "slug")?
+    let name = gymclaw.json_util.get_str(v, "name")?
+    let exercise_type = gymclaw.json_util.get_str(v, "exerciseType") ?? ""
+    let equipment = gymclaw.json_util.get_str(v, "equipment") ?? ""
+    let primary_muscle = gymclaw.json_util.get_str(v, "primaryMuscle") ?? ""
+    let is_stretch = gymclaw.json_util.get_bool(v, "isStretch") ?? false
+    let secondary_muscles: Vec<str> = []
+    if v.get_view("secondaryMuscles") is .Some(sec) {
+        match sec {
+            .List { items } => {
+                for i in 0..items.len() {
+                    if items[i].as_str() is .Some(m) {
+                        secondary_muscles.push(m)
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let artwork_url = extract_artwork_url(v)
+    .Some(Item {
+        slug,
+        name,
+        exercise_type,
+        equipment,
+        primary_muscle,
+        secondary_muscles,
+        is_stretch,
+        artwork_url,
+    })
+}
+
+/// Load the workout guide catalog from `assets_dir/manifest.json`.
+pub fn Catalog.load_from(assets_dir: str) -> Catalog needs { std.sys.Fs } fails { gymclaw.error.Error } {
+    let manifest_path = std.path.join(assets_dir, "manifest.json")
+    let text = try {
+        std.sys.Fs.read_text(manifest_path)?
+    } catch {
+        std.sys.IoError { .. } => fail gymclaw.error.io_err("workout guide manifest $manifest_path: io error")
+        std.Malformed { .. } => fail gymclaw.error.io_err("workout guide manifest $manifest_path: invalid utf-8")
+    }
+    let parsed = gymclaw.json_util.parse(text)?
+    let items: Map<str, Item> = Map.new()
+    let slugs: Vec<str> = []
+    match parsed {
+        .List { items: arr } => {
+            for i in 0..arr.len() {
+                if parse_item(arr[i]) is .Some(item) {
+                    let slug = item.slug.clone()
+                    if !items.contains(slug) {
+                        slugs.push(slug.clone())
+                    }
+                    items.insert(move slug, move item)
+                }
+            }
+        }
+        _ => fail gymclaw.error.json("workout guide manifest must be a JSON array")
+    }
+    slugs.sort()
+
+    // Inverse document frequency of name words: 'incline' says more than 'machine'.
+    let counts: Map<str, u64> = Map.new()
+    for i in 0..slugs.len() {
+        let slug = slugs[i].clone()
+        if items.lookup(slug) is .Some(item) {
+            let ws = words(item.name)
+            for w in ws.items_view() {
+                let prev = counts.lookup(w) ?? 0u64
+                counts.insert(w.clone(), prev + 1u64)
+            }
+        }
+    }
+    let total = slugs.len().to_f64()
+    let rarity: Map<str, f64> = Map.new()
+    for w in counts.keys_view() {
+        if counts.lookup(w) is .Some(c) {
+            rarity.insert(w.clone(), std.f64.ln(total / c.to_f64()))
+        }
+    }
+    Catalog { assets_dir: assets_dir.clone(), items, slugs, rarity }
+}
+
+/// Load the catalog from the configured `GYMCLAW_ASSETS_DIR` (defaults to `assets/workout-guide`).
+pub fn Catalog.load() -> Catalog needs { std.sys.Env, std.sys.Fs } fails { gymclaw.error.Error } {
+    Catalog.load_from(gymclaw.config.assets_dir())?
+}
+
+pub fn Catalog.entry(cat: Catalog, item: Item) -> Entry {
+    Entry {
+        guide_id: item.slug.clone(),
+        name: item.name.clone(),
+        equipment: item.equipment.clone(),
+        primary_muscle: item.primary_muscle.clone(),
+        secondary_muscles: item.secondary_muscles.clone(),
+        svg_url: "/illustrations/${item.slug}.svg",
+        telegram_png: std.path.join(std.path.join(cat.assets_dir, item.slug), "frame-1.png"),
+    }
+}
+
+pub fn Catalog.get(cat: Catalog, slug: str) -> Option<Item> {
+    cat.items.lookup(slug)
+}
+
+pub fn Catalog.contains(cat: Catalog, slug: str) -> bool {
+    cat.items.contains(slug)
+}
+
+/// Every catalog primary muscle name, sorted.
+pub fn Catalog.muscles(cat: Catalog) -> Vec<str> {
+    let seen: Set<str> = Set.new()
+    let out: Vec<str> = []
+    for i in 0..cat.slugs.len() {
+        if cat.items.lookup(cat.slugs[i]) is .Some(item) {
+            if seen.insert(item.primary_muscle.clone()) {
+                out.push(item.primary_muscle.clone())
+            }
+        }
+    }
+    out.sort()
+    out
+}
+
+pub fn Catalog.primary_muscle(cat: Catalog, guide_id: Option<str>) -> Option<str> {
+    let .Some(g) = guide_id else { return .None }
+    match cat.items.lookup(g) {
+        .Some(i) => .Some(i.primary_muscle)
+        .None => .None
+    }
+}
+
+/// Reps are the whole set (dips, push-ups): no weight to log or ask for.
+pub fn Catalog.bodyweight(cat: Catalog, guide_id: Option<str>) -> bool {
+    let .Some(g) = guide_id else { return false }
+    match cat.items.lookup(g) {
+        .Some(i) => i.exercise_type.starts_with("bodyweight")
+        .None => false
+    }
+}
+
+/// Done for time in the catalog (cardio machines, planks).
+pub fn Catalog.timed(cat: Catalog, guide_id: Option<str>) -> bool {
+    let .Some(g) = guide_id else { return false }
+    match cat.items.lookup(g) {
+        .Some(i) => i.exercise_type.ends_with("duration")
+        .None => false
+    }
+}
+
+/// Identity of an entry's picture. A few catalog entries are the same movement under two names with
+/// the same art (Leg Curl / Lying Leg Curl); offering one for the other isn't a swap.
+pub fn Catalog.artwork(cat: Catalog, slug: str) -> str {
+    match cat.items.lookup(slug) {
+        .Some(i) => i.artwork_url ?? slug.clone()
+        .None => slug.clone()
+    }
+}
+
+priv fn cmp_f64_desc(a: f64, b: f64) -> Ordering {
+    if a > b { Ordering.Less }
+    else if a < b { Ordering.Greater }
+    else { Ordering.Equal }
+}
+
+priv fn rank(cat: Catalog, query: str, muscle: Option<str>, equipment: Option<str>) -> Vec<Scored> {
+    let wanted = words(query)
+    let gear: Vec<str> = []
+    for w in wanted.items_view() {
+        if is_equipment_word(w) {
+            gear.push(w.clone())
+        }
+    }
+    let m_filter: Option<str> = match muscle {
+        .Some(m) => Option<str>.Some(std.text.ascii_lower_str(m))
+        .None => Option<str>.None
+    }
+    let e_filter: Option<str> = match equipment {
+        .Some(e) => Option<str>.Some(std.text.ascii_lower_str(e))
+        .None => Option<str>.None
+    }
+    let results: Vec<Scored> = []
+    for idx in 0..cat.slugs.len() {
+        let .Some(item) = cat.items.lookup(cat.slugs[idx]) else { continue }
+        if m_filter is .Some(mf) {
+            if std.text.ascii_lower_str(item.primary_muscle) != mf {
+                continue
+            }
+        }
+        if e_filter is .Some(ef) {
+            if std.text.ascii_lower_str(item.equipment) != ef {
+                continue
+            }
+        }
+        let name_ws = words(item.name)
+        let context_ws = words("${item.equipment} ${item.primary_muscle}")
+        let shared: f64 = 0.0
+        let ctx_hits: u64 = 0
+        let all_wanted_in_item = true
+        for w in wanted.items_view() {
+            let in_name = name_ws.contains(w)
+            let in_ctx = context_ws.contains(w)
+            if in_name {
+                shared += cat.rarity.lookup(w) ?? 1.0
+            }
+            if in_ctx {
+                ctx_hits += 1
+            }
+            if !in_name && !in_ctx {
+                all_wanted_in_item = false
+            }
+        }
+        let name_only: u64 = 0
+        let name_subset_of_wanted = true
+        for nw in name_ws.items_view() {
+            if !wanted.contains(nw) {
+                name_only += 1
+                name_subset_of_wanted = false
+            }
+        }
+        let exact = wanted.len() > 0 && name_subset_of_wanted && all_wanted_in_item
+        let score = shared + 0.5 * ctx_hits.to_f64() - 0.1 * name_only.to_f64()
+        if exact {
+            score += 3.0
+        }
+        if !gear.is_empty() {
+            let has_any_gear = false
+            for g in 0..gear.len() {
+                if name_ws.contains(gear[g]) || context_ws.contains(gear[g]) {
+                    has_any_gear = true
+                    break
+                }
+            }
+            if !has_any_gear {
+                score -= 2.0
+            }
+        }
+        if wanted.len() > 0 && score <= 0.0 {
+            continue
+        }
+        results.push(Scored { score, exact, item })
+    }
+    results.sort_by { a, b =>
+        let c = cmp_f64_desc(a.score, b.score)
+        if c != Ordering.Equal { c } else { std.text.cmp(a.item.name, b.item.name) }
+    }
+    results
+}
+
+/// Search the catalog (see `rank`); filters are case-insensitive exact matches.
+pub fn Catalog.search(cat: Catalog, query: str, muscle: Option<str>, equipment: Option<str>, limit: u64) -> Vec<Entry> {
+    let ranked = rank(cat, query, muscle, equipment)
+    let out: Vec<Entry> = []
+    let n = if ranked.len() < limit { ranked.len() } else { limit }
+    for i in 0..n {
+        out.push(cat.entry(ranked[i].item))
+    }
+    out
+}
+
+/// Stand-in picture for an exercise without one of its own: the best catalog match that shares a
+/// movement word with the name ("Hip Thrust Machine" -> Hip Thrust). A name sharing only equipment
+/// ("some pulling machine") gets none: a wrong picture mid-workout is worse than no picture.
+pub fn Catalog.closest(cat: Catalog, name: str) -> Option<Entry> {
+    let movement: Set<str> = Set.new()
+    let ws = words(name)
+    for w in ws.items_view() {
+        if !is_equipment_word(w) {
+            let _ = movement.insert(w.clone())
+        }
+    }
+    let ranked = rank(cat, name, .None, .None)
+    for i in 0..ranked.len() {
+        let item_ws = words(ranked[i].item.name)
+        let shares = false
+        for mw in movement.items_view() {
+            if item_ws.contains(mw) {
+                shares = true
+                break
+            }
+        }
+        if shares {
+            return .Some(cat.entry(ranked[i].item))
+        }
+    }
+    .None
+}
+
+/// The picture of an exercise: its guide_id, else the closest catalog match by name (`closest`).
+pub fn Catalog.for_exercise(cat: Catalog, name: str, guide_id: Option<str>) -> Option<Entry> {
+    match guide_id {
+        .Some(id) => match cat.items.lookup(id) {
+            .Some(item) => .Some(cat.entry(item))
+            .None => .None
+        }
+        .None => cat.closest(name)
+    }
+}
+
+/// The catalog entry a name from another app means, when it names one exactly: every word is the
+/// entry's name or its equipment ("Bench Press (Barbell)", "Lat Pulldown (Cable)", "RDL"), nothing more.
+pub fn Catalog.matching(cat: Catalog, name: str) -> Option<Entry> {
+    let ranked = rank(cat, name, .None, .None)
+    if ranked.is_empty() { return .None }
+    if ranked[0].exact {
+        .Some(cat.entry(ranked[0].item))
+    } else {
+        .None
+    }
+}
+
+/// The catalog item a guide_id or exact name (any case) names.
+pub fn Catalog.lookup(cat: Catalog, key: str) -> Option<Item> {
+    let low = std.text.ascii_lower_str(key.trim())
+    if cat.items.lookup(low) is .Some(item) {
+        return .Some(item)
+    }
+    for i in 0..cat.slugs.len() {
+        if cat.items.lookup(cat.slugs[i]) is .Some(item) {
+            if std.text.ascii_lower_str(item.name) == low {
+                return .Some(item)
+            }
+        }
+    }
+    .None
+}
+
+/// The top 3 search matches' guide_ids, for "closest: ..." hints.
+pub fn Catalog.suggestions(cat: Catalog, name: str) -> Vec<str> {
+    let entries = cat.search(name, .None, .None, 3)
+    let out: Vec<str> = []
+    for i in 0..entries.len() {
+        out.push(entries[i].guide_id.clone())
+    }
+    out
+}
+
+/// EXERCISE_UNKNOWN for a name `lookup` doesn't know, with the best search matches to pick from.
+pub fn Catalog.unknown(cat: Catalog, query: str) -> gymclaw.error.Error {
+    let matches = cat.search(query, .None, .None, 5)
+    let parts: Vec<str> = []
+    for i in 0..matches.len() {
+        parts.push("${matches[i].guide_id} (${matches[i].name})")
+    }
+    let options = if parts.is_empty() { "try catalog search" } else { std.text.join(parts, ", ") }
+    gymclaw.error.domain("EXERCISE_UNKNOWN", "No exact match for '$query'. Pass one guide_id: $options")
+}
+
+priv fn taken_artwork(cat: Catalog, guide_id: str, exclude: Set<str>) -> Set<str> {
+    let out: Set<str> = Set.new()
+    if cat.contains(guide_id) {
+        let _ = out.insert(cat.artwork(guide_id))
+    }
+    for s in exclude.items_view() {
+        if cat.contains(s) {
+            let _ = out.insert(cat.artwork(s))
+        }
+    }
+    out
+}
+
+priv struct SimOption {
+    priv neg_shared: i64
+    priv not_prefer: bool
+    priv same_equip: bool
+    priv name: str
+    priv entry: Entry
+}
+
+priv fn cmp_bool(a: bool, b: bool) -> Ordering {
+    if !a && b { Ordering.Less }
+    else if a && !b { Ordering.Greater }
+    else { Ordering.Equal }
+}
+
+priv fn cmp_i64(a: i64, b: i64) -> Ordering {
+    if a < b { Ordering.Less }
+    else if a > b { Ordering.Greater }
+    else { Ordering.Equal }
+}
+
+/// Same primary muscle and exercise type, no stretches, never the same artwork as the original or an
+/// excluded entry. Shared movement words rank first, then `prefer` slugs (e.g. owner history), then
+/// different equipment (the original may be occupied).
+pub fn Catalog.similar(cat: Catalog, guide_id: str, exclude: Set<str>, prefer: Set<str>, limit: u64) -> Vec<Entry> {
+    let .Some(original) = cat.items.lookup(guide_id) else { return [] }
+    let base: Set<str> = Set.new()
+    let orig_ws = words(original.name)
+    for w in orig_ws.items_view() {
+        if !is_equipment_word(w) {
+            let _ = base.insert(w.clone())
+        }
+    }
+    let taken = taken_artwork(cat, guide_id, exclude)
+    let options: Vec<SimOption> = []
+    for i in 0..cat.slugs.len() {
+        let .Some(item) = cat.items.lookup(cat.slugs[i]) else { continue }
+        if exclude.contains(item.slug) || taken.contains(cat.artwork(item.slug)) || item.is_stretch {
+            continue
+        }
+        if item.primary_muscle != original.primary_muscle || item.exercise_type != original.exercise_type {
+            continue
+        }
+        let item_ws = words(item.name)
+        let shared: i64 = 0
+        for bw in base.items_view() {
+            if item_ws.contains(bw) {
+                shared += 1
+            }
+        }
+        options.push(SimOption {
+            neg_shared: 0 - shared,
+            not_prefer: !prefer.contains(item.slug),
+            same_equip: item.equipment == original.equipment,
+            name: item.name.clone(),
+            entry: cat.entry(item),
+        })
+    }
+    options.sort_by { a, b =>
+        let c1 = cmp_i64(a.neg_shared, b.neg_shared)
+        if c1 != Ordering.Equal { return c1 }
+        let c2 = cmp_bool(a.not_prefer, b.not_prefer)
+        if c2 != Ordering.Equal { return c2 }
+        let c3 = cmp_bool(a.same_equip, b.same_equip)
+        if c3 != Ordering.Equal { return c3 }
+        std.text.cmp(a.name, b.name)
+    }
+    // Near-duplicates exist ("Rear Delt Fly" vs "Bent-Over Rear Delt Raise"): different equipment first.
+    let picked: Vec<Entry> = []
+    for i in 0..options.len() {
+        if picked.len() >= limit { break }
+        let eq = options[i].entry.equipment.clone()
+        let has_eq = false
+        for j in 0..picked.len() {
+            if picked[j].equipment == eq {
+                has_eq = true
+                break
+            }
+        }
+        if !has_eq {
+            picked.push(options[i].entry.clone())
+        }
+    }
+    for i in 0..options.len() {
+        if picked.len() >= limit { break }
+        let cand = options[i].entry.clone()
+        if !picked.contains(cand) {
+            picked.push(move cand)
+        }
+    }
+    picked
+}
+
+/// Broader muscles related to `muscle`, closest first, for tiered swap browsing when the exact
+/// primary muscle's machines are occupied.
+priv fn related_muscles(muscle: str) -> Vec<str> {
+    match muscle {
+        "Chest" => ["Shoulders", "Triceps"]
+        "Shoulders" => ["Rear Delts", "Chest", "Triceps", "Upper Back"]
+        "Triceps" => ["Chest", "Shoulders"]
+        "Lats" => ["Back", "Upper Back", "Rear Delts", "Biceps"]
+        "Back" => ["Lats", "Upper Back", "Lower Back", "Rear Delts", "Posterior Chain"]
+        "Upper Back" => ["Back", "Lats", "Rear Delts", "Shoulders"]
+        "Lower Back" => ["Back", "Posterior Chain", "Glutes", "Hamstrings", "Core"]
+        "Rear Delts" => ["Upper Back", "Shoulders", "Back", "Lats"]
+        "Biceps" => ["Forearms", "Lats", "Back", "Upper Back"]
+        "Forearms" => ["Biceps", "Back", "Lats"]
+        "Quads" => ["Legs", "Glutes", "Hamstrings", "Adductors", "Hips", "Calves"]
+        "Glutes" => ["Hamstrings", "Quads", "Legs", "Posterior Chain", "Hips", "Adductors", "Lower Back"]
+        "Hamstrings" => ["Glutes", "Posterior Chain", "Legs", "Quads", "Lower Back", "Calves"]
+        "Legs" => ["Quads", "Glutes", "Hamstrings", "Calves", "Adductors", "Hips", "Posterior Chain"]
+        "Posterior Chain" => ["Hamstrings", "Glutes", "Lower Back", "Back", "Legs"]
+        "Calves" => ["Legs", "Quads", "Hamstrings"]
+        "Adductors" => ["Legs", "Glutes", "Quads", "Hips"]
+        "Hips" => ["Glutes", "Adductors", "Legs", "Quads", "Core"]
+        "Core" => ["Lower Back", "Hips", "Glutes"]
+        "Mobility" => ["Hips", "Core", "Lower Back"]
+        _ => []
+    }
+}
+
+priv struct RelOption {
+    priv closeness: i64
+    priv diff_type: bool
+    priv not_prefer: bool
+    priv same_equip: bool
+    priv name: str
+    priv entry: Entry
+}
+
+/// Broader-muscle alternatives for `guide_id` (excluding same primary muscle, stretches, and already-used
+/// entries): exercises that hit the original's primary muscle as a secondary rank first, then closely
+/// related muscle groups, preferring owner history and different equipment.
+pub fn Catalog.related(cat: Catalog, guide_id: str, exclude: Set<str>, prefer: Set<str>, limit: u64) -> Vec<Entry> {
+    let .Some(original) = cat.items.lookup(guide_id) else { return [] }
+    let taken = taken_artwork(cat, guide_id, exclude)
+    let neighbors = related_muscles(original.primary_muscle)
+    let is_timed = cat.timed(.Some(guide_id.clone()))
+    let options: Vec<RelOption> = []
+    for i in 0..cat.slugs.len() {
+        let .Some(item) = cat.items.lookup(cat.slugs[i]) else { continue }
+        if exclude.contains(item.slug)
+            || taken.contains(cat.artwork(item.slug))
+            || item.is_stretch
+            || item.primary_muscle == original.primary_muscle
+            || cat.timed(.Some(item.slug.clone())) != is_timed
+        {
+            continue
+        }
+        let closeness: i64 = -1
+        if item.secondary_muscles.contains(original.primary_muscle) {
+            closeness = 0
+        } else {
+            let pos: i64 = -1
+            for j in 0..neighbors.len() {
+                if neighbors[j] == item.primary_muscle {
+                    pos = j.to_i64()
+                    break
+                }
+            }
+            if pos >= 0 {
+                closeness = 1 + pos
+            } else if original.secondary_muscles.contains(item.primary_muscle) {
+                closeness = 20
+            }
+        }
+        if closeness < 0 {
+            continue
+        }
+        options.push(RelOption {
+            closeness,
+            diff_type: item.exercise_type != original.exercise_type,
+            not_prefer: !prefer.contains(item.slug),
+            same_equip: item.equipment == original.equipment,
+            name: item.name.clone(),
+            entry: cat.entry(item),
+        })
+    }
+    options.sort_by { a, b =>
+        let c1 = cmp_i64(a.closeness, b.closeness)
+        if c1 != Ordering.Equal { return c1 }
+        let c2 = cmp_bool(a.diff_type, b.diff_type)
+        if c2 != Ordering.Equal { return c2 }
+        let c3 = cmp_bool(a.not_prefer, b.not_prefer)
+        if c3 != Ordering.Equal { return c3 }
+        let c4 = cmp_bool(a.same_equip, b.same_equip)
+        if c4 != Ordering.Equal { return c4 }
+        std.text.cmp(a.name, b.name)
+    }
+    let out: Vec<Entry> = []
+    let n = if options.len() < limit { options.len() } else { limit }
+    for i in 0..n {
+        out.push(options[i].entry.clone())
+    }
+    out
+}
+
+priv fn sorted_words_key(name: str) -> str {
+    std.text.join(sorted_words(name), " ")
+}
+
+/// Exercises with no picture of their own in the saved plans and logged workouts: the work list for
+/// `scripts/new-illustration`, plan exercises first, then by logged sets. Not missing: a logged
+/// exercise whose plan entry (same id) has a picture (early workouts predate guide_ids), a name that
+/// is a catalog name in other words ("Triceps pushdown"), and the demo plan.
+pub fn Catalog.missing(cat: Catalog, conn: gymclaw.db.sqlite.Connection) -> Vec<Missing> needs { gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
+    let pictured: Set<str> = Set.new()
+    let named: Set<str> = Set.new()
+    for i in 0..cat.slugs.len() {
+        let slug = cat.slugs[i].clone()
+        let _ = pictured.insert(slug.clone())
+        if cat.items.lookup(slug) is .Some(item) {
+            let _ = named.insert(sorted_words_key(item.name))
+        }
+    }
+    let found: Map<str, Missing> = Map.new()
+
+    let tpl_rows = conn.query(
+        "SELECT definition_json FROM workout_template WHERE coalesce(json_extract(definition_json, '$.source'), '') != 'demo_fixture'",
+        [],
+    )?
+    for r in 0..tpl_rows.len() {
+        let def = tpl_rows[r].get_json(0)?
+        let keys = ["exercises", "alternatives"]
+        for ki in 0..keys.len() {
+            if def.get_view(keys[ki]) is .Some(arr_v) {
+                match arr_v {
+                    .List { items } => {
+                        for j in 0..items.len() {
+                            let spec = items[j]
+                            let .Some(id) = gymclaw.json_util.get_str(spec, "id") else { continue }
+                            let name = gymclaw.json_util.get_str(spec, "name") ?? ""
+                            match gymclaw.json_util.get_str(spec, "guide_id") {
+                                .Some(_) => {
+                                    let _ = pictured.insert(id)
+                                }
+                                .None => {
+                                    if !named.contains(sorted_words_key(name)) {
+                                        match found.lookup(id) {
+                                            .Some(existing) => {
+                                                let updated = Missing {
+                                                    exercise_id: existing.exercise_id,
+                                                    name: existing.name,
+                                                    in_plan: true,
+                                                    logged_sets: existing.logged_sets,
+                                                    stand_in: existing.stand_in,
+                                                }
+                                                found.insert(id, move updated)
+                                            }
+                                            .None => {
+                                                let stand_in: Option<str> = match cat.closest(name) {
+                                                    .Some(e) => Option<str>.Some(e.guide_id)
+                                                    .None => Option<str>.None
+                                                }
+                                                found.insert(
+                                                    id.clone(),
+                                                    Missing {
+                                                        exercise_id: id,
+                                                        name,
+                                                        in_plan: true,
+                                                        logged_sets: 0,
+                                                        stand_in,
+                                                    },
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    let ex_rows = conn.query(
+        "SELECT e.exercise_id, json_extract(e.config_json, '$.name'), json_extract(e.config_json, '$.guide_id'), count(s.id) FROM workout_exercise e JOIN set_log s ON s.workout_exercise_id = e.id GROUP BY e.id",
+        [],
+    )?
+    for r in 0..ex_rows.len() {
+        let id = ex_rows[r].get_str(0)?
+        let name_opt = ex_rows[r].get_opt_str(1)?
+        let guide_opt = ex_rows[r].get_opt_str(2)?
+        let sets = ex_rows[r].get_i64(3)?
+        if guide_opt is .None && !pictured.contains(id) {
+            let name = name_opt ?? id.clone()
+            if !named.contains(sorted_words_key(name)) {
+                match found.lookup(id) {
+                    .Some(existing) => {
+                        let updated = Missing {
+                            exercise_id: existing.exercise_id,
+                            name: existing.name,
+                            in_plan: existing.in_plan,
+                            logged_sets: existing.logged_sets + sets,
+                            stand_in: existing.stand_in,
+                        }
+                        found.insert(id, move updated)
+                    }
+                    .None => {
+                        let stand_in: Option<str> = match cat.closest(name) {
+                            .Some(e) => Option<str>.Some(e.guide_id)
+                            .None => Option<str>.None
+                        }
+                        found.insert(
+                            id.clone(),
+                            Missing {
+                                exercise_id: id,
+                                name,
+                                in_plan: false,
+                                logged_sets: sets,
+                                stand_in,
+                            },
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    let list: Vec<Missing> = []
+    for k in found.keys_view() {
+        if found.lookup(k) is .Some(m) {
+            list.push(move m)
+        }
+    }
+    list.sort_by { a, b =>
+        let c1 = cmp_bool(!a.in_plan, !b.in_plan)
+        if c1 != Ordering.Equal { return c1 }
+        let c2 = cmp_i64(0 - a.logged_sets, 0 - b.logged_sets)
+        if c2 != Ordering.Equal { return c2 }
+        std.text.cmp(a.exercise_id, b.exercise_id)
+    }
+    list
+}
+
+/// Dashboard SVG route -> file.
+pub fn Catalog.svg_path(cat: Catalog, slug: str) -> Option<str> {
+    if cat.contains(slug) {
+        .Some(std.path.join(std.path.join(cat.assets_dir, slug), "frame-1.svg"))
+    } else {
+        .None
+    }
+}
+
+priv fn crop_rgba(src: image.Image, x0: u32, y0: u32, cw: u32, ch: u32) -> image.Image {
+    let out_pixels: Vec<u8> = Vec.with_capacity((cw.to_u64() * ch.to_u64() * 4u64))
+    let stride = src.w.to_u64() * 4u64
+    let y: u32 = 0
+    while y < ch {
+        let row_start = (y0 + y).to_u64() * stride + x0.to_u64() * 4u64
+        let row_len = cw.to_u64() * 4u64
+        let i: u64 = 0
+        while i < row_len {
+            out_pixels.push(src.pixels[row_start + i])
+            i += 1
+        }
+        y += 1
+    }
+    image.Image { w: cw, h: ch, pixels: out_pixels }
+}
+
+/// Tiny 16x16 white-on-transparent PNG data URI scaled down from the exercise's rendered PNG,
+/// used as an instant blurred placeholder while the full SVG lazy-loads on slow connections.
+pub fn Catalog.lqip_data_uri(cat: Catalog, slug: str) -> Option<str> needs { std.sys.Fs } {
+    if !cat.contains(slug) {
+        return .None
+    }
+    let path = std.path.join(std.path.join(cat.assets_dir, slug), "frame-1.png")
+    let bytes = try {
+        std.sys.Fs.read(path)?
+    } catch {
+        _ => return .None
+    }
+    let img = try {
+        image.decode(bytes.view_of(), image.Caps {})?
+    } catch {
+        _ => return .None
+    }
+    // `scripts/render-illustrations` centres 820 px art on a 1024 px black canvas; crop that box
+    // so the placeholder aligns 1:1 with `frame-1.svg`, then turn brightness into white alpha.
+    let cropped = if img.w == 1024 && img.h == 1024 {
+        crop_rgba(img, 102, 102, 820, 820)
+    } else {
+        img
+    }
+    let small = try {
+        image.resize(cropped, 16, 16)?
+    } catch {
+        _ => return .None
+    }
+    let out_pixels: Vec<u8> = Vec.with_capacity(16 * 16 * 4)
+    let i: u64 = 0
+    while i + 3 < small.pixels.len() {
+        let r = small.pixels[i].to_u32()
+        let g = small.pixels[i + 1].to_u32()
+        let b = small.pixels[i + 2].to_u32()
+        let luma = ((77u32 * r + 150u32 * g + 29u32 * b) >> 8u32).to_u8()
+        // Quantize alpha to 16 levels so PNG compresses tightly.
+        let alpha = (luma & 0xF0u8) | (luma >> 4u8)
+        out_pixels.push(255u8)
+        out_pixels.push(255u8)
+        out_pixels.push(255u8)
+        out_pixels.push(alpha)
+        i += 4
+    }
+    let white_img = image.Image { w: 16, h: 16, pixels: out_pixels }
+    let png = try {
+        image.png_encode(white_img)?
+    } catch {
+        _ => return .None
+    }
+    let b64 = std.enc.base64_str(png.view_of(), std.enc.Base64.Standard)
+    .Some("data:image/png;base64,$b64")
+}
+
+// Convenience top-level wrappers loading the configured catalog.
+pub fn for_exercise(name: str, guide_id: Option<str>) -> Option<Entry> needs { std.sys.Env, std.sys.Fs } fails { gymclaw.error.Error } {
+    Catalog.load()?.for_exercise(name, guide_id)
+}
+
+pub fn primary_muscle(guide_id: Option<str>) -> Option<str> needs { std.sys.Env, std.sys.Fs } fails { gymclaw.error.Error } {
+    Catalog.load()?.primary_muscle(guide_id)
+}
+
+pub fn missing(conn: gymclaw.db.sqlite.Connection) -> Vec<Missing> needs { std.sys.Env, std.sys.Fs, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
+    Catalog.load()?.missing(conn)?
+}
+
+test "catalog assets and stand-in pictures" {
+    provide { std.sys.Host } {
+        let cat = Catalog.load()?
+        for i in 0..cat.slugs.len() {
+            let .Some(p) = cat.svg_path(cat.slugs[i]) else {
+                assert false
+                return
+            }
+            assert std.sys.Fs.exists(p)?
+        }
+        let .Some(pose) = cat.for_exercise("Seated Cable Row", .None) else {
+            assert false
+            return
+        }
+        assert pose.equipment == "Cable"
+        assert pose.primary_muscle == "Back"
+        assert std.sys.Fs.exists(pose.telegram_png)?
+        // No guide_id: the closest picture of the same movement, never one that only shares equipment.
+        let .Some(hip) = cat.for_exercise("Hip Thrust Machine", .None) else {
+            assert false
+            return
+        }
+        assert hip.guide_id == "smith-machine-hip-thrust"
+        assert cat.for_exercise("some pulling machine", .None) is .None
+        assert cat.for_exercise("anything", .Some("../../private")) is .None
+        assert cat.svg_path("../README") is .None
+
+        let .Some(lqip) = cat.lqip_data_uri("bench-press") else {
+            assert false
+            return
+        }
+        assert lqip.starts_with("data:image/png;base64,")
+        assert lqip.len() < 600
+        assert cat.lqip_data_uri("../README") is .None
+    }
+}
+
+test "other apps names match the catalog" {
+    provide { std.sys.Host } {
+        let cat = Catalog.load()?
+        let cases: Vec<(str, Option<str>)> = [
+            ("Bench Press (Barbell)", .Some("bench-press")),
+            ("Squat (Barbell)", .Some("squat")),
+            ("Deadlift (Barbell)", .Some("deadlift")),
+            ("Lat Pulldown (Cable)", .Some("lat-pulldown")),
+            ("Pull Up", .Some("pull-up")),
+            ("RDL", .Some("romanian-deadlift")),
+            ("OHP", .Some("overhead-press")),
+            ("Skullcrusher (Barbell)", .Some("skull-crusher")),
+            ("Hip Abductor (Machine)", .Some("hip-abduction-machine")),
+            ("Incline Bench Press (Dumbbell)", .None),
+        ]
+        for i in 0..cases.len() {
+            let (name, expected) = cases[i]
+            let got: Option<str> = match cat.matching(name) {
+                .Some(e) => Option<str>.Some(e.guide_id)
+                .None => Option<str>.None
+            }
+            assert got == expected
+        }
+        // Not exact, but the bracketed equipment wins over a better word match on other equipment.
+        let top = cat.search("Incline Bench Press (Dumbbell)", .None, .None, 1)
+        assert top.len() == 1
+        assert top[0].guide_id == "incline-dumbbell-press"
+    }
+}
+
+test "missing lists plan and logged exercises without a picture" {
+    provide { std.sys.Host, gymclaw.db.sqlite.Sqlite3 } {
+        let cat = Catalog.load()?
+        let conn = gymclaw.db.test_db()?
+        defer conn.close()
+        let plan_json = """
+            {"id":"legs","name":"Legs","exercises":[{"id":"squat","name":"Squat","role":"squat","guide_id":"squat","primary":true,"target_weight":100,"warmup_weight":50},{"id":"hip-thrust-machine","name":"Hip Thrust Machine","role":"glutes","target_weight":60}]}
+            """
+        let _ = conn.execute(
+            "INSERT INTO workout_template (id, definition_json, updated_at) VALUES (?1, ?2, '2026-11-01 18:00:00.000000')",
+            [gymclaw.db.sqlite.val_text("legs"), gymclaw.db.sqlite.val_text(plan_json)],
+        )?
+        conn.execute_batch(
+            """
+            INSERT INTO workout_session (id, status, waited_for_equipment_count) VALUES ('w-squat', 'PLAN_UPDATED', 0);
+            INSERT INTO workout_exercise (id, workout_session_id, exercise_id, position, status, planned_working_sets, rep_min, rep_max, target_weight, rest_seconds, config_json)
+            VALUES ('e-squat', 'w-squat', 'squat', 0, 'COMPLETED', 1, 8, 8, 0, 90, '{"name":"Squat"}');
+            INSERT INTO set_log (id, workout_exercise_id, set_number, set_type, weight, reps, logged_at) VALUES ('s-squat', 'e-squat', 1, 'WORKING', 50, 8, '2026-11-01 18:00:00');
+
+            INSERT INTO workout_session (id, status, waited_for_equipment_count) VALUES ('w-old-press', 'PLAN_UPDATED', 0);
+            INSERT INTO workout_exercise (id, workout_session_id, exercise_id, position, status, planned_working_sets, rep_min, rep_max, target_weight, rest_seconds, config_json)
+            VALUES ('e-old-press', 'w-old-press', 'old-press', 0, 'COMPLETED', 1, 8, 8, 0, 90, '{"name":"Old Press"}');
+            INSERT INTO set_log (id, workout_exercise_id, set_number, set_type, weight, reps, logged_at) VALUES ('s-old-press', 'e-old-press', 1, 'WORKING', 50, 8, '2026-11-01 18:00:00');
+
+            INSERT INTO workout_session (id, status, waited_for_equipment_count) VALUES ('w-seated-row', 'PLAN_UPDATED', 0);
+            INSERT INTO workout_exercise (id, workout_session_id, exercise_id, position, status, planned_working_sets, rep_min, rep_max, target_weight, rest_seconds, config_json)
+            VALUES ('e-seated-row', 'w-seated-row', 'seated-row', 0, 'COMPLETED', 1, 8, 8, 0, 90, '{"name":"Cable Row Seated"}');
+            INSERT INTO set_log (id, workout_exercise_id, set_number, set_type, weight, reps, logged_at) VALUES ('s-seated-row', 'e-seated-row', 1, 'WORKING', 50, 8, '2026-11-01 18:00:00');
+            """,
+        )?
+        let list = cat.missing(conn)?
+        assert list.len() == 2
+        assert list[0].exercise_id == "hip-thrust-machine"
+        assert list[0].in_plan
+        assert list[0].logged_sets == 0
+        assert list[0].stand_in == .Some("smith-machine-hip-thrust")
+        assert list[1].exercise_id == "old-press"
+        assert !list[1].in_plan
+        assert list[1].logged_sets == 1
+    }
+}
+
+test "swap alternatives differ in equipment and never repeat artwork" {
+    provide { std.sys.Host } {
+        let cat = Catalog.load()?
+        let empty: Set<str> = Set.new()
+        let options = cat.similar("cable-rear-delt-fly", empty, empty, 3)
+        assert options.len() == 3
+        assert options[0].equipment != options[1].equipment
+
+        // Leg Curl and Lying Leg Curl share one picture: swapping one for the other isn't a swap.
+        let leg_opts = cat.similar("lying-leg-curl", empty, empty, 3)
+        for i in 0..leg_opts.len() {
+            assert leg_opts[i].guide_id != "leg-curl"
+        }
+        let ex: Set<str> = Set.new()
+        let _ = ex.insert("leg-curl")
+        let rdl_opts = cat.similar("dumbbell-romanian-deadlift", ex, empty, 3)
+        for i in 0..rdl_opts.len() {
+            assert rdl_opts[i].guide_id != "lying-leg-curl"
+        }
+
+        // Cable station taken: a fly elsewhere (pec deck = machine fly), not a press, even one done before.
+        let pref: Set<str> = Set.new()
+        let _ = pref.insert("bench-press")
+        let fly_opts = cat.similar("cable-fly", empty, pref, 3)
+        assert fly_opts.len() >= 2
+        assert fly_opts[0].guide_id == "dumbbell-fly"
+        assert fly_opts[1].guide_id == "pec-deck"
+    }
+}

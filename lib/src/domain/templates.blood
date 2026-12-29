@@ -1,0 +1,1169 @@
+/// Workout templates: validated on import, stored as JSON, snapshotted when a workout starts.
+namespace gymclaw.domain.templates
+
+/// How an exercise is done and logged.
+@derive(Copy, Eq, Hash, Show)
+pub enum Measure {
+    /// Sets of reps at a weight.
+    Reps
+    /// Timed (bike, rower, treadmill, plank): each working set is `minutes` long.
+    Time
+    /// Distance (rower, carry, sled): each working set is `meters` long.
+    Distance
+}
+
+pub fn Measure.as_str(m: Measure) -> str {
+    match m {
+        .Reps => "reps"
+        .Time => "time"
+        .Distance => "distance"
+    }
+}
+
+pub fn Measure.parse(s: str) -> Measure fails { gymclaw.error.Error } {
+    match s {
+        "reps" => .Reps
+        "time" => .Time
+        "distance" => .Distance
+        _ => fail gymclaw.error.domain("INVALID_TEMPLATE", "Unknown measure: $s")
+    }
+}
+
+/// How a set of this measure is typed, for error messages.
+pub fn Measure.example(m: Measure) -> str {
+    match m {
+        .Reps => "reps x weight"
+        .Time => "a time, e.g. 25 min"
+        .Distance => "a distance, e.g. 2 km"
+    }
+}
+
+/// What the logged weight of a reps exercise is.
+@derive(Copy, Eq, Hash, Show)
+pub enum LoadKind {
+    /// The weight lifted (bar, stack, dumbbells).
+    External
+    /// Added to bodyweight (dip belt, weighted vest): shown "+10 kg".
+    Added
+    /// Counterweight that helps (assisted pull-up machine): less is progress.
+    Assisted
+}
+
+pub fn LoadKind.as_str(l: LoadKind) -> str {
+    match l {
+        .External => "external"
+        .Added => "added"
+        .Assisted => "assisted"
+    }
+}
+
+pub fn LoadKind.parse(s: str) -> LoadKind fails { gymclaw.error.Error } {
+    match s {
+        "external" => .External
+        "added" => .Added
+        "assisted" => .Assisted
+        _ => fail gymclaw.error.domain("INVALID_TEMPLATE", "Unknown load kind: $s")
+    }
+}
+
+/// Minutes as whole seconds.
+pub fn in_seconds(minutes: f64) -> i64 {
+    std.f64.round(minutes * 60.0).to_i64()
+}
+
+/// A number in at most 6 significant digits without trailing zeros (printf `%g`): 80 -> "80", 22.5 -> "22.5".
+pub fn format_g(value: f64) -> str {
+    if value == 0.0 {
+        return "0"
+    }
+    let neg = value < 0.0
+    let abs_v = if neg { 0.0 - value } else { value }
+    let exp = std.f64.floor(std.f64.log10(abs_v)).to_i64()
+    if exp < -4 || exp >= 6 {
+        // Scientific notation with up to 5 fractional digits.
+        let scaled = abs_v / std.f64.pow(10.0, exp.to_f64())
+        let rounded = std.f64.round(scaled * 100_000.0).to_i64()
+        let whole = rounded / 100_000
+        let frac = rounded % 100_000
+        let out = if neg { "-" } else { "" }
+        out.push("$whole")
+        if frac > 0 {
+            let f = "$frac"
+            let padded = ""
+            let i = f.len()
+            while i < 5 {
+                padded.push("0")
+                i += 1
+            }
+            padded.push(f)
+            let end = padded.len()
+            while end > 0 && padded.byte(end - 1) == '0' {
+                end -= 1
+            }
+            if end > 0 {
+                out.push(".")
+                out.push(padded[0..end])
+            }
+        }
+        let sign = if exp < 0 { "-" } else { "+" }
+        let abs_e = if exp < 0 { 0 - exp } else { exp }
+        let e_str = if abs_e < 10 { "0$abs_e" } else { "$abs_e" }
+        out.push("e$sign$e_str")
+        return out
+    }
+    let decimals = if 5 - exp > 0 { 5 - exp } else { 0 }
+    let mult = std.f64.pow(10.0, decimals.to_f64())
+    let rounded = std.f64.round(abs_v * mult).to_i64()
+    let divisor = std.f64.round(mult).to_i64()
+    let whole = rounded / divisor
+    let frac = rounded % divisor
+    let out = if neg { "-" } else { "" }
+    out.push("$whole")
+    if decimals > 0 && frac > 0 {
+        let f = "$frac"
+        let padded = ""
+        let i = f.len()
+        while i < decimals.to_u64() {
+            padded.push("0")
+            i += 1
+        }
+        padded.push(f)
+        let end = padded.len()
+        while end > 0 && padded.byte(end - 1) == '0' {
+            end -= 1
+        }
+        if end > 0 {
+            out.push(".")
+            out.push(padded[0..end])
+        }
+    }
+    out
+}
+
+/// A time the way the owner says it: '25 min', '45 s', '1 min 30 s', '1 h 5 min'.
+pub fn format_time(seconds: i64) -> str {
+    let h = seconds / 3600
+    let m = (seconds % 3600) / 60
+    let s = seconds % 60
+    let parts: Vec<str> = []
+    if h > 0 { parts.push("$h h") }
+    if m > 0 { parts.push("$m min") }
+    if s > 0 { parts.push("$s s") }
+    if parts.is_empty() { "0 s" } else { std.text.join(parts, " ") }
+}
+
+/// A distance the way the owner says it: '40 m', '2 km', '2.5 km'.
+pub fn format_distance(meters: f64) -> str {
+    if meters < 1000.0 {
+        "${format_g(meters)} m"
+    } else {
+        "${format_g(meters / 1000.0)} km"
+    }
+}
+
+/// How an exercise's sets read: its load and whether reps count per side.
+@derive(Copy, Eq, Show)
+pub struct SetKind {
+    pub load: LoadKind
+    pub per_side: bool
+    pub unit: gymclaw.db.models.WeightUnit
+}
+
+pub fn SetKind.default() -> SetKind {
+    SetKind { load: LoadKind.External, per_side: false, unit: gymclaw.db.models.WeightUnit.Kg }
+}
+
+pub fn SetKind.in_unit(sk: SetKind, unit: gymclaw.db.models.WeightUnit) -> SetKind {
+    SetKind { load: sk.load, per_side: sk.per_side, unit }
+}
+
+/// A weight (canonical kg) as a display number with its sign: "80", "+10" (added), "20" (assistance).
+pub fn SetKind.number(sk: SetKind, weight_kg: f64) -> str {
+    let num = format_g(sk.unit.to_display(weight_kg))
+    if sk.load == LoadKind.Added { "+$num" } else { num }
+}
+
+/// The unit after `number`: "kg"/"lb", or "kg assist"/"lb assist" for a counterweight.
+pub fn SetKind.unit_label(sk: SetKind) -> str {
+    match sk.unit {
+        .Kg => if sk.load == LoadKind.Assisted { "kg assist" } else { "kg" }
+        .Lb => if sk.load == LoadKind.Assisted { "lb assist" } else { "lb" }
+    }
+}
+
+/// "80 kg", "+10 kg", "20 kg assist".
+pub fn SetKind.weight(sk: SetKind, weight: f64) -> str {
+    "${sk.number(weight)} ${sk.unit_label()}"
+}
+
+/// Reps (or a range like "8-10"), with "/side" when counted per side.
+pub fn SetKind.reps(sk: SetKind, reps: str) -> str {
+    if sk.per_side { "$reps/side" } else { reps.clone() }
+}
+
+/// A target the way the owner says it, reps first: "8–10 × 80 kg", "8/side × +10 kg".
+pub fn SetKind.target(sk: SetKind, rep_min: i64, rep_max: i64, weight: f64) -> str {
+    let range = if rep_min == rep_max { "$rep_min" } else { "$rep_min\u{2013}$rep_max" }
+    if weight != 0.0 {
+        "${sk.reps(range)} \u{00d7} ${sk.weight(weight)}"
+    } else if sk.per_side {
+        sk.reps(range)
+    } else {
+        "$range reps"
+    }
+}
+
+/// A logged set: "10 × 40 kg", "12 reps", "25 min", "2 km", "2 km in 10 min".
+pub fn SetKind.set(sk: SetKind, weight: f64, reps: i64, seconds: Option<i64>, meters: Option<f64>) -> str {
+    match (seconds, meters) {
+        (.Some(sec), .Some(met)) => "${format_distance(met)} in ${format_time(sec)}"
+        (.Some(sec), .None) => sk.reps(format_time(sec))
+        (.None, .Some(met)) => format_distance(met)
+        (.None, .None) => sk.target(reps, reps, weight)
+    }
+}
+
+/// The weight with "better" pointing up: an assisted set with less help ranks higher.
+pub fn SetKind.signed(sk: SetKind, weight: f64) -> f64 {
+    if sk.load == LoadKind.Assisted { 0.0 - weight } else { weight }
+}
+
+/// Catalog exercises done on an assisted machine (or with a band): their weight is help, not load.
+pub fn default_load(slug: str) -> LoadKind {
+    if slug.contains("assisted") { LoadKind.Assisted } else { LoadKind.External }
+}
+
+/// About half the working weight on the plate steps, never above half: a warm-up's default.
+pub fn half_weight(target_weight: f64, increment: f64) -> f64 {
+    std.f64.floor(target_weight / 2.0 / increment) * increment
+}
+
+@derive(Eq, Show)
+pub struct ExerciseSpec {
+    pub id: str
+    pub name: str
+    pub role: str
+    pub guide_id: Option<str>
+    pub muscle: Option<str>
+    pub primary: bool
+    pub working_sets: i64
+    pub rep_min: i64
+    pub rep_max: i64
+    pub target_weight: f64
+    pub increment: f64
+    pub rest_seconds: Option<i64>
+    pub warmup_weight: Option<f64>
+    pub warmup_reps: i64
+    pub priority: i64
+    pub requires_completed: Vec<str>
+    pub substitutes: Vec<str>
+    pub measure: Measure
+    pub minutes: Option<f64>
+    pub meters: Option<f64>
+    pub load: LoadKind
+    pub per_side: bool
+    pub group: Option<str>
+}
+
+@derive(Eq, Show)
+pub struct TemplateDef {
+    pub id: str
+    pub name: str
+    pub exercises: Vec<ExerciseSpec>
+    pub alternatives: Vec<ExerciseSpec>
+    pub set_duration_seconds: i64
+    pub transition_seconds: i64
+    pub source: str
+}
+
+priv fn invalid_tpl(message: str) -> gymclaw.error.Error {
+    gymclaw.error.domain("INVALID_TEMPLATE", message)
+}
+
+priv fn char_count(s: str) -> u64 {
+    let n: u64 = 0
+    for _ in s.chars() {
+        n += 1
+    }
+    n
+}
+
+priv fn is_identifier(value: str) -> bool {
+    let n = char_count(value)
+    n >= 1 && n <= 100
+}
+
+priv fn is_valid_guide_slug(slug: str) -> bool {
+    if slug.is_empty() || slug.len() > 100 { return false }
+    if slug.contains("..") || slug.contains("/") || slug.contains("\\") { return false }
+    for i in 0..slug.len() {
+        let b = slug.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-' || b == '_'
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn valid_muscles() -> Vec<str> {
+    ["Chest", "Back", "Shoulders", "Legs", "Arms", "Biceps", "Triceps", "Core", "Cardio", "Full Body", "Glutes", "Calves", "Forearms"]
+}
+
+/// Normalize informal muscle names ("Abs" -> "Core", "Quads" -> "Legs") to standard names.
+pub fn normalize_muscle(raw: str) -> Option<str> {
+    let trimmed = raw.trim()
+    let low = std.text.ascii_lower_str(trimmed)
+    let valid = valid_muscles()
+    for i in 0..valid.len() {
+        if std.text.ascii_lower_str(valid[i]) == low {
+            return .Some(valid[i].clone())
+        }
+    }
+    match low {
+        "abs" | "abdominals" | "obliques" | "midsection" => .Some("Core")
+        "pecs" | "pectorals" => .Some("Chest")
+        "lats" | "upper back" | "lower back" | "traps" | "rhomboids" => .Some("Back")
+        "delts" | "deltoids" => .Some("Shoulders")
+        "quads" | "quadriceps" | "hamstrings" | "adductors" | "abductors" => .Some("Legs")
+        "bicep" | "tricep" => .Some("Arms")
+        _ => .None
+    }
+}
+
+pub fn ExerciseSpec.set_seconds(spec: ExerciseSpec) -> Option<i64> {
+    if spec.measure != Measure.Time { return .None }
+    match spec.minutes {
+        .Some(m) => .Some(in_seconds(m))
+        .None => .None
+    }
+}
+
+pub fn ExerciseSpec.kind(spec: ExerciseSpec) -> SetKind {
+    SetKind { load: spec.load, per_side: spec.per_side, unit: gymclaw.db.models.WeightUnit.Kg }
+}
+
+pub fn ExerciseSpec.validate(spec: ExerciseSpec) fails { gymclaw.error.Error } {
+    if !is_identifier(spec.id) || !is_identifier(spec.name) || !is_identifier(spec.role) {
+        fail invalid_tpl("IDs, names, roles and groups are 1-100 characters")
+    }
+    for i in 0..spec.requires_completed.len() {
+        if !is_identifier(spec.requires_completed[i]) {
+            fail invalid_tpl("IDs, names, roles and groups are 1-100 characters")
+        }
+    }
+    for i in 0..spec.substitutes.len() {
+        if !is_identifier(spec.substitutes[i]) {
+            fail invalid_tpl("IDs, names, roles and groups are 1-100 characters")
+        }
+    }
+    if spec.group is .Some(g) {
+        if !is_identifier(g) {
+            fail invalid_tpl("IDs, names, roles and groups are 1-100 characters")
+        }
+    }
+    if spec.guide_id is .Some(guide) {
+        if !is_valid_guide_slug(guide) {
+            fail invalid_tpl("guide_id must match Workout Guide catalog: $guide")
+        }
+    }
+    if spec.muscle is .Some(m) {
+        if !valid_muscles().contains(m) {
+            let joined = std.text.join(valid_muscles(), ", ")
+            fail invalid_tpl("muscle must be one of: $joined")
+        }
+    }
+    let bad_rest = match spec.rest_seconds {
+        .Some(r) => r <= 0
+        .None => false
+    }
+    if spec.working_sets <= 0
+        || spec.rep_min <= 0
+        || spec.rep_max <= 0
+        || spec.warmup_reps <= 0
+        || bad_rest
+        || spec.priority < 0
+    {
+        fail invalid_tpl("Sets, reps and rest must be positive")
+    }
+    let bad_warmup = match spec.warmup_weight {
+        .Some(w) => !std.f64.is_finite(w) || w < 0.0
+        .None => false
+    }
+    if !std.f64.is_finite(spec.target_weight)
+        || spec.target_weight < 0.0
+        || bad_warmup
+        || !std.f64.is_finite(spec.increment)
+        || spec.increment <= 0.0
+    {
+        fail invalid_tpl("Weights must be >= 0 and the increment > 0")
+    }
+    if spec.rep_min > spec.rep_max {
+        fail invalid_tpl("Rep minimum exceeds maximum")
+    }
+    // Timed target check
+    if spec.measure == Measure.Time {
+        match spec.minutes {
+            .Some(v) => {
+                if !std.f64.is_finite(v) || v <= 0.0 {
+                    fail invalid_tpl("${spec.name} is timed: pass minutes (per set) > 0")
+                }
+            }
+            .None => fail invalid_tpl("${spec.name} is timed: pass minutes (per set) > 0")
+        }
+    } else if spec.minutes is .Some(_) {
+        fail invalid_tpl("${spec.name}: minutes is only for measure \"time\"")
+    }
+    // Distance target check
+    if spec.measure == Measure.Distance {
+        match spec.meters {
+            .Some(v) => {
+                if !std.f64.is_finite(v) || v <= 0.0 {
+                    fail invalid_tpl("${spec.name} is done for distance: pass meters (per set) > 0")
+                }
+            }
+            .None => fail invalid_tpl("${spec.name} is done for distance: pass meters (per set) > 0")
+        }
+    } else if spec.meters is .Some(_) {
+        fail invalid_tpl("${spec.name}: meters is only for measure \"distance\"")
+    }
+}
+
+pub fn TemplateDef.warmup_exercise(t: TemplateDef) -> Option<ExerciseSpec> {
+    for i in 0..t.exercises.len() {
+        let s = t.exercises[i]
+        if s.primary && s.measure == Measure.Reps {
+            return .Some(s.clone())
+        }
+    }
+    .None
+}
+
+pub fn TemplateDef.spec(t: TemplateDef, id: str) -> Option<ExerciseSpec> {
+    for i in 0..t.exercises.len() {
+        if t.exercises[i].id == id {
+            return .Some(t.exercises[i].clone())
+        }
+    }
+    for i in 0..t.alternatives.len() {
+        if t.alternatives[i].id == id {
+            return .Some(t.alternatives[i].clone())
+        }
+    }
+    .None
+}
+
+pub fn TemplateDef.validate(t: TemplateDef) fails { gymclaw.error.Error } {
+    if !is_identifier(t.id) || !is_identifier(t.name) {
+        fail invalid_tpl("Template id and name are 1-100 characters")
+    }
+    if t.exercises.is_empty() {
+        fail invalid_tpl("A template needs at least one exercise")
+    }
+    if t.set_duration_seconds <= 0 || t.transition_seconds < 0 {
+        fail invalid_tpl("Set duration must be positive")
+    }
+    let all: Vec<ExerciseSpec> = []
+    for i in 0..t.exercises.len() {
+        all.push(t.exercises[i].clone())
+    }
+    for i in 0..t.alternatives.len() {
+        all.push(t.alternatives[i].clone())
+    }
+    for i in 0..all.len() {
+        all[i].validate()?
+    }
+    let ex_len = t.exercises.len()
+    // Unique IDs
+    for i in 0..all.len() {
+        for j in 0..i {
+            if all[j].id == all[i].id {
+                let kj = if j < ex_len { "exercise" } else { "alternative" }
+                let ki = if i < ex_len { "exercise" } else { "alternative" }
+                fail invalid_tpl("Exercise IDs must be unique within template: $kj '${all[j].name}' (${all[j].id}) and $ki '${all[i].name}' (${all[i].id}) clash; rename or remove one")
+            }
+            let nj = std.text.ascii_lower_str(all[j].name.trim())
+            let ni = std.text.ascii_lower_str(all[i].name.trim())
+            if nj == ni {
+                let kj = if j < ex_len { "exercise" } else { "alternative" }
+                let ki = if i < ex_len { "exercise" } else { "alternative" }
+                fail invalid_tpl("Exercise names must be unique within template: $kj '${all[j].name}' (${all[j].id}) and $ki '${all[i].name}' (${all[i].id}) clash; rename or remove one")
+            }
+        }
+    }
+    let seen: Vec<str> = []
+    for i in 0..t.exercises.len() {
+        let spec = t.exercises[i]
+        for j in 0..spec.requires_completed.len() {
+            if !seen.contains(spec.requires_completed[j]) {
+                fail invalid_tpl("Dependencies must reference earlier planned exercises")
+            }
+        }
+        seen.push(spec.id.clone())
+    }
+    for i in 0..t.alternatives.len() {
+        let alt = t.alternatives[i]
+        for j in 0..alt.requires_completed.len() {
+            if !seen.contains(alt.requires_completed[j]) {
+                fail invalid_tpl("Alternative dependencies must reference planned exercises")
+            }
+        }
+    }
+    for i in 0..all.len() {
+        let spec = all[i]
+        for j in 0..spec.substitutes.len() {
+            let sub = spec.substitutes[j]
+            let found = false
+            for k in 0..t.alternatives.len() {
+                let alt = t.alternatives[k]
+                if alt.id == sub && alt.role == spec.role && sub != spec.id {
+                    found = true
+                    break
+                }
+            }
+            if !found {
+                fail invalid_tpl("Substitutes must reference same-role alternatives")
+            }
+        }
+    }
+    if t.warmup_exercise() is .Some(first) {
+        if first.warmup_weight is .None {
+            fail invalid_tpl("First primary exercise requires explicit warmup_weight")
+        }
+    }
+}
+
+priv fn str_list_val(xs: [str]) -> std.json.Value {
+    let out: Vec<std.json.Value> = []
+    for i in 0..xs.len() {
+        out.push(gymclaw.json_util.str_val(xs[i]))
+    }
+    gymclaw.json_util.list_val(move out)
+}
+
+priv fn parse_str_list(v: std.json.Value, field: str) -> Vec<str> fails { gymclaw.error.Error } {
+    match v {
+        .List { items } => {
+            let out: Vec<str> = []
+            for i in 0..items.len() {
+                let Some(s) = items[i].as_str() else {
+                    fail invalid_tpl("$field entries must be strings")
+                }
+                out.push(s.clone())
+            }
+            out
+        }
+        _ => fail invalid_tpl("$field must be an array")
+    }
+}
+
+pub fn ExerciseSpec.to_json(s: ExerciseSpec) -> std.json.Value {
+    let pairs: Vec<(str, std.json.Value)> = [
+        ("id", gymclaw.json_util.str_val(s.id)),
+        ("name", gymclaw.json_util.str_val(s.name)),
+        ("role", gymclaw.json_util.str_val(s.role)),
+        ("guide_id", gymclaw.json_util.opt_str_val(s.guide_id)),
+    ]
+    if s.muscle is .Some(m) {
+        pairs.push(("muscle", gymclaw.json_util.str_val(m)))
+    }
+    pairs.push(("primary", gymclaw.json_util.bool_val(s.primary)))
+    pairs.push(("working_sets", gymclaw.json_util.i64_val(s.working_sets)))
+    pairs.push(("rep_min", gymclaw.json_util.i64_val(s.rep_min)))
+    pairs.push(("rep_max", gymclaw.json_util.i64_val(s.rep_max)))
+    pairs.push(("target_weight", gymclaw.json_util.f64_val(s.target_weight)))
+    pairs.push(("increment", gymclaw.json_util.f64_val(s.increment)))
+    pairs.push(("rest_seconds", gymclaw.json_util.opt_i64_val(s.rest_seconds)))
+    pairs.push(("warmup_weight", gymclaw.json_util.opt_f64_val(s.warmup_weight)))
+    pairs.push(("warmup_reps", gymclaw.json_util.i64_val(s.warmup_reps)))
+    pairs.push(("priority", gymclaw.json_util.i64_val(s.priority)))
+    pairs.push(("requires_completed", str_list_val(s.requires_completed.view_of())))
+    pairs.push(("substitutes", str_list_val(s.substitutes.view_of())))
+    pairs.push(("measure", gymclaw.json_util.str_val(s.measure.as_str())))
+    if s.minutes is .Some(m) {
+        pairs.push(("minutes", gymclaw.json_util.f64_val(m)))
+    }
+    if s.meters is .Some(m) {
+        pairs.push(("meters", gymclaw.json_util.f64_val(m)))
+    }
+    if s.load != LoadKind.External {
+        pairs.push(("load", gymclaw.json_util.str_val(s.load.as_str())))
+    }
+    if s.per_side {
+        pairs.push(("per_side", gymclaw.json_util.bool_val(true)))
+    }
+    if s.group is .Some(g) {
+        pairs.push(("group", gymclaw.json_util.str_val(g)))
+    }
+    gymclaw.json_util.obj_val(move pairs)
+}
+
+pub fn ExerciseSpec.from_json(v: std.json.Value) -> ExerciseSpec fails { gymclaw.error.Error } {
+    let has_id = false
+    let has_name = false
+    let has_role = false
+    let has_weight = false
+    let spec = ExerciseSpec {
+        id: "",
+        name: "",
+        role: "",
+        guide_id: .None,
+        muscle: .None,
+        primary: false,
+        working_sets: 3,
+        rep_min: 8,
+        rep_max: 10,
+        target_weight: 0.0,
+        increment: 2.5,
+        rest_seconds: .None,
+        warmup_weight: .None,
+        warmup_reps: 8,
+        priority: 0,
+        requires_completed: [],
+        substitutes: [],
+        measure: Measure.Reps,
+        minutes: .None,
+        meters: .None,
+        load: LoadKind.External,
+        per_side: false,
+        group: .None,
+    }
+    match v {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                let k = keys[i]
+                let val = values[i]
+                match k {
+                    "id" => {
+                        let Some(s) = val.as_str() else { fail invalid_tpl("id must be a string") }
+                        spec.id = s.clone()
+                        has_id = true
+                    }
+                    "name" => {
+                        let Some(s) = val.as_str() else { fail invalid_tpl("name must be a string") }
+                        spec.name = s.clone()
+                        has_name = true
+                    }
+                    "role" => {
+                        let Some(s) = val.as_str() else { fail invalid_tpl("role must be a string") }
+                        spec.role = s.clone()
+                        has_role = true
+                    }
+                    "guide_id" => {
+                        if val.is_null() {
+                            spec.guide_id = .None
+                        } else {
+                            let Some(s) = val.as_str() else { fail invalid_tpl("guide_id must be a string or null") }
+                            spec.guide_id = .Some(s.clone())
+                        }
+                    }
+                    "muscle" => {
+                        if val.is_null() {
+                            spec.muscle = .None
+                        } else {
+                            let Some(s) = val.as_str() else { fail invalid_tpl("muscle must be a string or null") }
+                            spec.muscle = .Some(s.clone())
+                        }
+                    }
+                    "primary" => {
+                        let Some(b) = val.as_bool() else { fail invalid_tpl("primary must be a boolean") }
+                        spec.primary = b
+                    }
+                    "working_sets" => {
+                        let Some(n) = val.as_i64() else { fail invalid_tpl("working_sets must be an integer") }
+                        spec.working_sets = n
+                    }
+                    "rep_min" => {
+                        let Some(n) = val.as_i64() else { fail invalid_tpl("rep_min must be an integer") }
+                        spec.rep_min = n
+                    }
+                    "rep_max" => {
+                        let Some(n) = val.as_i64() else { fail invalid_tpl("rep_max must be an integer") }
+                        spec.rep_max = n
+                    }
+                    "target_weight" => {
+                        let Some(x) = val.as_f64() else { fail invalid_tpl("target_weight must be a number") }
+                        spec.target_weight = x
+                        has_weight = true
+                    }
+                    "increment" => {
+                        let Some(x) = val.as_f64() else { fail invalid_tpl("increment must be a number") }
+                        spec.increment = x
+                    }
+                    "rest_seconds" => {
+                        if val.is_null() {
+                            spec.rest_seconds = .None
+                        } else {
+                            let Some(n) = val.as_i64() else { fail invalid_tpl("rest_seconds must be an integer or null") }
+                            spec.rest_seconds = .Some(n)
+                        }
+                    }
+                    "warmup_weight" => {
+                        if val.is_null() {
+                            spec.warmup_weight = .None
+                        } else {
+                            let Some(x) = val.as_f64() else { fail invalid_tpl("warmup_weight must be a number or null") }
+                            spec.warmup_weight = .Some(x)
+                        }
+                    }
+                    "warmup_reps" => {
+                        let Some(n) = val.as_i64() else { fail invalid_tpl("warmup_reps must be an integer") }
+                        spec.warmup_reps = n
+                    }
+                    "priority" => {
+                        let Some(n) = val.as_i64() else { fail invalid_tpl("priority must be an integer") }
+                        spec.priority = n
+                    }
+                    "requires_completed" => {
+                        spec.requires_completed = parse_str_list(val, "requires_completed")?
+                    }
+                    "substitutes" => {
+                        spec.substitutes = parse_str_list(val, "substitutes")?
+                    }
+                    "measure" => {
+                        let Some(s) = val.as_str() else { fail invalid_tpl("measure must be a string") }
+                        spec.measure = Measure.parse(s)?
+                    }
+                    "minutes" => {
+                        if val.is_null() {
+                            spec.minutes = .None
+                        } else {
+                            let Some(x) = val.as_f64() else { fail invalid_tpl("minutes must be a number or null") }
+                            spec.minutes = .Some(x)
+                        }
+                    }
+                    "meters" => {
+                        if val.is_null() {
+                            spec.meters = .None
+                        } else {
+                            let Some(x) = val.as_f64() else { fail invalid_tpl("meters must be a number or null") }
+                            spec.meters = .Some(x)
+                        }
+                    }
+                    "load" => {
+                        let Some(s) = val.as_str() else { fail invalid_tpl("load must be a string") }
+                        spec.load = LoadKind.parse(s)?
+                    }
+                    "per_side" => {
+                        let Some(b) = val.as_bool() else { fail invalid_tpl("per_side must be a boolean") }
+                        spec.per_side = b
+                    }
+                    "group" => {
+                        if val.is_null() {
+                            spec.group = .None
+                        } else {
+                            let Some(s) = val.as_str() else { fail invalid_tpl("group must be a string or null") }
+                            spec.group = .Some(s.clone())
+                        }
+                    }
+                    other => fail invalid_tpl("Unknown exercise field: $other")
+                }
+            }
+        }
+        _ => fail invalid_tpl("ExerciseSpec must be a JSON object")
+    }
+    if !has_id || !has_name || !has_role || !has_weight {
+        fail invalid_tpl("ExerciseSpec requires id, name, role, and target_weight")
+    }
+    spec
+}
+
+pub fn TemplateDef.to_json(t: TemplateDef) -> std.json.Value {
+    let exs: Vec<std.json.Value> = []
+    for i in 0..t.exercises.len() {
+        exs.push(t.exercises[i].to_json())
+    }
+    let alts: Vec<std.json.Value> = []
+    for i in 0..t.alternatives.len() {
+        alts.push(t.alternatives[i].to_json())
+    }
+    gymclaw.json_util.obj_val([
+        ("id", gymclaw.json_util.str_val(t.id)),
+        ("name", gymclaw.json_util.str_val(t.name)),
+        ("exercises", gymclaw.json_util.list_val(move exs)),
+        ("alternatives", gymclaw.json_util.list_val(move alts)),
+        ("set_duration_seconds", gymclaw.json_util.i64_val(t.set_duration_seconds)),
+        ("transition_seconds", gymclaw.json_util.i64_val(t.transition_seconds)),
+        ("source", gymclaw.json_util.str_val(t.source)),
+    ])
+}
+
+pub fn TemplateDef.from_json(v: std.json.Value) -> TemplateDef fails { gymclaw.error.Error } {
+    let has_id = false
+    let has_name = false
+    let has_exercises = false
+    let tpl = TemplateDef {
+        id: "",
+        name: "",
+        exercises: [],
+        alternatives: [],
+        set_duration_seconds: 40,
+        transition_seconds: 60,
+        source: "user",
+    }
+    match v {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                let k = keys[i]
+                let val = values[i]
+                match k {
+                    "id" => {
+                        let Some(s) = val.as_str() else { fail invalid_tpl("template id must be a string") }
+                        tpl.id = s.clone()
+                        has_id = true
+                    }
+                    "name" => {
+                        let Some(s) = val.as_str() else { fail invalid_tpl("template name must be a string") }
+                        tpl.name = s.clone()
+                        has_name = true
+                    }
+                    "exercises" => {
+                        match val {
+                            .List { items } => {
+                                let out: Vec<ExerciseSpec> = []
+                                for j in 0..items.len() {
+                                    out.push(ExerciseSpec.from_json(items[j])?)
+                                }
+                                tpl.exercises = out
+                                has_exercises = true
+                            }
+                            _ => fail invalid_tpl("exercises must be an array")
+                        }
+                    }
+                    "alternatives" => {
+                        match val {
+                            .List { items } => {
+                                let out: Vec<ExerciseSpec> = []
+                                for j in 0..items.len() {
+                                    out.push(ExerciseSpec.from_json(items[j])?)
+                                }
+                                tpl.alternatives = out
+                            }
+                            _ => fail invalid_tpl("alternatives must be an array")
+                        }
+                    }
+                    "set_duration_seconds" => {
+                        let Some(n) = val.as_i64() else { fail invalid_tpl("set_duration_seconds must be an integer") }
+                        tpl.set_duration_seconds = n
+                    }
+                    "transition_seconds" => {
+                        let Some(n) = val.as_i64() else { fail invalid_tpl("transition_seconds must be an integer") }
+                        tpl.transition_seconds = n
+                    }
+                    "source" => {
+                        let Some(s) = val.as_str() else { fail invalid_tpl("source must be a string") }
+                        tpl.source = s.clone()
+                    }
+                    other => fail invalid_tpl("Unknown template field: $other")
+                }
+            }
+        }
+        _ => fail invalid_tpl("Template must be a JSON object")
+    }
+    if !has_id || !has_name || !has_exercises {
+        fail invalid_tpl("Template requires id, name, and exercises")
+    }
+    tpl
+}
+
+/// Save a whole template (new or replacing its id). Normalizes informal muscles and validates.
+pub fn upsert_template(db: gymclaw.db.sqlite.Connection, template: TemplateDef) -> std.json.Value needs { std.sys.Clock, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
+    let tpl = template.clone()
+    for i in 0..tpl.exercises.len() {
+        if tpl.exercises[i].muscle is .Some(m) {
+            if normalize_muscle(m) is .Some(norm) {
+                tpl.exercises[i].muscle = .Some(norm)
+            }
+        }
+    }
+    for i in 0..tpl.alternatives.len() {
+        if tpl.alternatives[i].muscle is .Some(m) {
+            if normalize_muscle(m) is .Some(norm) {
+                tpl.alternatives[i].muscle = .Some(norm)
+            }
+        }
+    }
+    tpl.validate()?
+    let def_val = tpl.to_json()
+    let def_str = def_val.encode()
+    let now = gymclaw.time.Ts.now()
+    let existing = db.query_opt("SELECT id FROM workout_template WHERE id = ?1", [gymclaw.db.sqlite.val_text(tpl.id)])?
+    if existing is .Some(_) {
+        let _ = db.execute(
+            "UPDATE workout_template SET definition_json = ?1, updated_at = ?2 WHERE id = ?3",
+            [gymclaw.db.sqlite.val_text(def_str), gymclaw.db.sqlite.val_ts(now), gymclaw.db.sqlite.val_text(tpl.id)],
+        )?
+    } else {
+        let _ = db.execute(
+            "INSERT INTO workout_template (id, definition_json, updated_at) VALUES (?1, ?2, ?3)",
+            [gymclaw.db.sqlite.val_text(tpl.id), gymclaw.db.sqlite.val_text(def_str), gymclaw.db.sqlite.val_ts(now)],
+        )?
+    }
+    def_val
+}
+
+pub fn template_ids(db: gymclaw.db.sqlite.Connection) -> Vec<str> needs { gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
+    let rows = db.query("SELECT id FROM workout_template ORDER BY id", [])?
+    let out: Vec<str> = []
+    for i in 0..rows.len() {
+        out.push(rows[i].get_str(0)?)
+    }
+    out
+}
+
+pub fn get_template(db: gymclaw.db.sqlite.Connection, template_id: str) -> TemplateDef needs { gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
+    let Some(row) = db.query_opt("SELECT definition_json FROM workout_template WHERE id = ?1", [gymclaw.db.sqlite.val_text(template_id)])? else {
+        let ids = std.text.join(template_ids(db)?, ", ")
+        fail gymclaw.error.domain("TEMPLATE_UNKNOWN", "Unknown workout template: $template_id. Templates: $ids")
+    }
+    let val = row.get_json(0)?
+    TemplateDef.from_json(val)?
+}
+
+pub fn list_templates(db: gymclaw.db.sqlite.Connection) -> Vec<TemplateDef> needs { gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
+    let rows = db.query("SELECT definition_json FROM workout_template ORDER BY id", [])?
+    let out: Vec<TemplateDef> = []
+    for i in 0..rows.len() {
+        out.push(TemplateDef.from_json(rows[i].get_json(0)?)?)
+    }
+    out
+}
+
+pub fn delete_template(db: gymclaw.db.sqlite.Connection, template_id: str) -> bool needs { gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
+    let n = db.execute("DELETE FROM workout_template WHERE id = ?1", [gymclaw.db.sqlite.val_text(template_id)])?
+    n > 0
+}
+
+/// `replacement` in exercise `index`'s slot (sets, reps, rest, role, order and superset group stay the
+/// slot's), the original kept as an alternative one swap away, dependencies following the new id.
+pub fn swapped(template: TemplateDef, index: u64, replacement: ExerciseSpec) -> TemplateDef {
+    let original = template.exercises[index].clone()
+    let original_id = original.id.clone()
+    let warmup: Option<f64> = match replacement.warmup_weight {
+        .Some(w) => .Some(w)
+        .None => {
+            if original.warmup_weight is .Some(_) && replacement.measure == Measure.Reps {
+                .Some(half_weight(replacement.target_weight, replacement.increment))
+            } else {
+                .None
+            }
+        }
+    }
+    let new_spec = ExerciseSpec {
+        id: replacement.id.clone(),
+        name: replacement.name.clone(),
+        role: original.role.clone(),
+        guide_id: replacement.guide_id.clone(),
+        muscle: replacement.muscle.clone(),
+        primary: original.primary,
+        working_sets: original.working_sets,
+        rep_min: original.rep_min,
+        rep_max: original.rep_max,
+        target_weight: replacement.target_weight,
+        increment: replacement.increment,
+        rest_seconds: original.rest_seconds,
+        warmup_weight: warmup,
+        warmup_reps: replacement.warmup_reps,
+        priority: original.priority,
+        requires_completed: original.requires_completed.clone(),
+        substitutes: [original_id.clone()],
+        measure: replacement.measure,
+        minutes: replacement.minutes,
+        meters: replacement.meters,
+        load: replacement.load,
+        per_side: replacement.per_side,
+        group: original.group.clone(),
+    }
+    let alts: Vec<ExerciseSpec> = []
+    for i in 0..template.alternatives.len() {
+        let a = template.alternatives[i]
+        if a.id != replacement.id && a.id != original_id {
+            alts.push(a.clone())
+        }
+    }
+    let orig_alt = original.clone()
+    orig_alt.substitutes = []
+    orig_alt.requires_completed = []
+    alts.push(move orig_alt)
+
+    let exs: Vec<ExerciseSpec> = []
+    for i in 0..template.exercises.len() {
+        if i == index {
+            exs.push(new_spec.clone())
+        } else {
+            let e = template.exercises[i].clone()
+            let reqs: Vec<str> = []
+            for j in 0..e.requires_completed.len() {
+                if e.requires_completed[j] == original_id {
+                    reqs.push(replacement.id.clone())
+                } else {
+                    reqs.push(e.requires_completed[j].clone())
+                }
+            }
+            let subs: Vec<str> = []
+            for j in 0..e.substitutes.len() {
+                if e.substitutes[j] != replacement.id {
+                    subs.push(e.substitutes[j].clone())
+                }
+            }
+            e.requires_completed = reqs
+            e.substitutes = subs
+            exs.push(move e)
+        }
+    }
+    TemplateDef {
+        id: template.id.clone(),
+        name: template.name.clone(),
+        exercises: exs,
+        alternatives: alts,
+        set_duration_seconds: template.set_duration_seconds,
+        transition_seconds: template.transition_seconds,
+        source: template.source.clone(),
+    }
+}
+
+/// Index of the exercise `key` names by id, name or guide_id (case-insensitive).
+pub fn pick(key: str, candidates: [(Option<str>, Option<str>, Option<str>)]) -> Option<u64> fails { gymclaw.error.Error } {
+    let low_key = std.text.ascii_lower_str(key.trim())
+    let hits: Vec<u64> = []
+    for i in 0..candidates.len() {
+        let (c_id, c_name, c_guide) = candidates[i]
+        let matched = (match c_id { .Some(s) => std.text.ascii_lower_str(s) == low_key, .None => false })
+            || (match c_name { .Some(s) => std.text.ascii_lower_str(s) == low_key, .None => false })
+            || (match c_guide { .Some(s) => std.text.ascii_lower_str(s) == low_key, .None => false })
+        if matched {
+            hits.push(i)
+        }
+    }
+    let unique_ids: Vec<str> = []
+    for i in 0..hits.len() {
+        let (c_id, _, _) = candidates[hits[i]]
+        let id_s = match c_id { .Some(s) => s.clone(), .None => "" }
+        if !unique_ids.contains(id_s) {
+            unique_ids.push(move id_s)
+        }
+    }
+    if unique_ids.len() > 1 {
+        let names: Vec<str> = []
+        for i in 0..hits.len() {
+            let (_, c_name, _) = candidates[hits[i]]
+            if c_name is .Some(n) {
+                if !names.contains(n) {
+                    names.push(n.clone())
+                }
+            }
+        }
+        names.sort()
+        let joined = std.text.join(names, ", ")
+        fail gymclaw.error.domain("EXERCISE_AMBIGUOUS", "'$low_key' matches several exercises; pass one of these names: $joined")
+    }
+    if hits.is_empty() { .None } else { .Some(hits[0]) }
+}
+
+/// Warning when an edit or import drops exercise ids that have logged history.
+pub fn orphaned_history(db: gymclaw.db.sqlite.Connection, before: TemplateDef, after: TemplateDef) -> Option<str> needs { gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
+    let orphaned: Vec<str> = []
+    let all_before: Vec<ExerciseSpec> = []
+    for i in 0..before.exercises.len() { all_before.push(before.exercises[i].clone()) }
+    for i in 0..before.alternatives.len() { all_before.push(before.alternatives[i].clone()) }
+    for i in 0..all_before.len() {
+        let spec = all_before[i]
+        if after.spec(spec.id) is .None {
+            let logged = db.query_i64("SELECT count(*) FROM workout_exercise WHERE exercise_id = ?1", [gymclaw.db.sqlite.val_text(spec.id)])?
+            if logged > 0 {
+                orphaned.push("${spec.name} (${spec.id}, $logged logged)")
+            }
+        }
+    }
+    if orphaned.is_empty() {
+        .None
+    } else {
+        let joined = std.text.join(orphaned, ", ")
+        .Some("No longer in the plan, with history left behind: $joined. History and next weight follow the exercise id, so to only rename or change the picture keep the id.")
+    }
+}
+
+test "template roundtrip, validation, and CRUD" {
+    provide { std.sys.Host, gymclaw.db.sqlite.Sqlite3 } {
+        let db = gymclaw.db.test_db()?
+        defer db.close()
+        let raw = std.sys.Fs.read_text("lib/src/domain/testdata/template.json")?
+        let val = gymclaw.json_util.parse(raw)?
+        let tpl = TemplateDef.from_json(val)?
+        let _ = upsert_template(db, tpl.clone())?
+        let loaded = get_template(db, "upper-a")?
+        assert loaded == tpl
+        assert list_templates(db)?.len() == 1
+
+        // Validation failures: missing warmup, bad dependency, bad role, duplicate id, bad guide_id
+        let no_warmup = tpl.clone()
+        no_warmup.exercises[0].warmup_weight = .None
+        assert (try { no_warmup.validate()?; "OK" } catch { e => e.code() }) == "INVALID_TEMPLATE"
+
+        let bad_dep = tpl.clone()
+        bad_dep.exercises[0].requires_completed = ["pec-deck"]
+        assert (try { bad_dep.validate()?; "OK" } catch { e => e.code() }) == "INVALID_TEMPLATE"
+
+        let bad_role = tpl.clone()
+        bad_role.alternatives[0].role = "press"
+        assert (try { bad_role.validate()?; "OK" } catch { e => e.code() }) == "INVALID_TEMPLATE"
+
+        let dup_id = tpl.clone()
+        dup_id.alternatives[0].id = "bench"
+        assert (try { dup_id.validate()?; "OK" } catch { e => e.code() }) == "INVALID_TEMPLATE"
+
+        let bad_guide = tpl.clone()
+        bad_guide.exercises[0].guide_id = .Some("../wrong")
+        assert (try { bad_guide.validate()?; "OK" } catch { e => e.code() }) == "INVALID_TEMPLATE"
+
+        // Delete works
+        assert delete_template(db, "upper-a")?
+        assert !delete_template(db, "upper-a")?
+        assert list_templates(db)?.is_empty()
+    }
+}
+
+test "set kind formatting and helpers" {
+    let kg = SetKind.default()
+    assert kg.weight(80.0) == "80 kg"
+    assert kg.weight(22.5) == "22.5 kg"
+    assert kg.target(8, 10, 80.0) == "8\u{2013}10 \u{00d7} 80 kg"
+    assert kg.target(12, 15, 0.0) == "12\u{2013}15 reps"
+    assert kg.set(0.0, 0, .Some(1500), .None) == "25 min"
+    assert kg.set(0.0, 0, .None, .Some(2500.0)) == "2.5 km"
+    assert kg.set(0.0, 0, .Some(600), .Some(2000.0)) == "2 km in 10 min"
+
+    let added = SetKind { load: LoadKind.Added, per_side: true, unit: gymclaw.db.models.WeightUnit.Kg }
+    assert added.target(8, 8, 10.0) == "8/side \u{00d7} +10 kg"
+    assert added.target(8, 8, 0.0) == "8/side"
+
+    let assisted = SetKind { load: LoadKind.Assisted, per_side: false, unit: gymclaw.db.models.WeightUnit.Kg }
+    assert assisted.weight(20.0) == "20 kg assist"
+    assert assisted.signed(20.0) == -20.0
+
+    assert half_weight(85.0, 2.5) == 42.5
+    assert half_weight(80.0, 2.5) == 40.0
+    assert default_load("assisted-pull-up") == LoadKind.Assisted
+    assert default_load("bench-press") == LoadKind.External
+    assert normalize_muscle("Abs") == .Some("Core")
+    assert normalize_muscle("Quads") == .Some("Legs")
+}
+
+test "swapped preserves slot and pick detects ambiguity" {
+    provide { std.sys.Host } {
+        let raw = std.sys.Fs.read_text("lib/src/domain/testdata/template.json")?
+        let tpl = TemplateDef.from_json(gymclaw.json_util.parse(raw)?)?
+        let alt = tpl.alternatives[0].clone()
+        let sw = swapped(tpl, 2, alt)
+        sw.validate()?
+        assert sw.exercises[2].id == "db-fly"
+        assert sw.exercises[2].substitutes == ["pec-deck"]
+        assert sw.alternatives[0].id == "pec-deck"
+
+        let cands: Vec<(Option<str>, Option<str>, Option<str>)> = [
+            (.Some("bench"), .Some("Bench Press"), .Some("bench-press")),
+            (.Some("bench-2"), .Some("Machine Bench"), .Some("bench-press")),
+        ]
+        assert pick("Machine Bench", cands.view_of())? == .Some(1)
+        let err = try { let _ = pick("bench-press", cands.view_of())?; "OK" } catch { e => e.code() }
+        assert err == "EXERCISE_AMBIGUOUS"
+    }
+}

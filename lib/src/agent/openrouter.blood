@@ -1,0 +1,604 @@
+/// OpenRouter chat completions (OpenAI format) with tools and audio transcription.
+namespace gymclaw.agent.openrouter
+
+/// Cap output tokens so runaway reasoning loops fail fast instead of burning 13k+ tokens.
+pub const MAX_TOKENS: i64 = 4096
+pub const REQUEST_TIMEOUT_SECS: u64 = 120
+/// Max elapsed time on attempt 1 that still qualifies for a retry, keeping total wall time well
+/// inside the turn `DEADLINE` (300 s).
+pub const MAX_RETRY_ELAPSED_MS: u64 = 30_000
+pub const MAX_RETRY_AFTER_SECS: u64 = 5
+pub const DEFAULT_ENDPOINT: str = "https://openrouter.ai/api/v1/chat/completions"
+
+/// What the transcriber is told. Sets come out in a form the coach's parser reads ("10 reps at 80").
+priv const TRANSCRIBE: str = "Transcribe this voice note from a gym app user, word for word, in the language spoken. Write numbers as digits. If it is only a logged set like \"ten at eighty\" or \"ten reps, eighty kilos\", write it as \"10 reps at 80\". Output only the transcript; if nothing is said, output nothing."
+
+@derive(Eq, Show)
+pub struct Usage {
+    pub input: Option<u64>
+    pub output: Option<u64>
+    pub reasoning: Option<u64>
+    pub cache_read: Option<u64>
+    /// Exact cost reported by the provider (OpenRouter `usage.cost`, in USD/credits), when present.
+    pub cost: Option<f64>
+}
+
+pub fn Usage.default() -> Usage {
+    Usage {
+        input: .None,
+        output: .None,
+        reasoning: .None,
+        cache_read: .None,
+        cost: .None,
+    }
+}
+
+/// One assistant message from the model.
+pub struct ModelReply {
+    /// OpenAI-format assistant message (`content`, `tool_calls`).
+    pub message: std.json.Value
+    pub finish_reason: Option<str>
+    pub usage: Usage
+    pub provider: Option<str>
+    /// OpenRouter's generation id: `GET /api/v1/generation?id=...` gives the exact cost.
+    pub generation_id: Option<str>
+    /// Request settings as sent (model, max_tokens, reasoning, tool_choice, provider, cache_control).
+    pub settings: std.json.Value
+    pub ms: u64
+    pub ttfb_ms: u64
+    pub req_bytes: u64
+    pub res_bytes: u64
+}
+
+pub fn ModelReply.default() -> ModelReply {
+    ModelReply {
+        message: gymclaw.json_util.null_val(),
+        finish_reason: .None,
+        usage: Usage.default(),
+        provider: .None,
+        generation_id: .None,
+        settings: gymclaw.json_util.null_val(),
+        ms: 0,
+        ttfb_ms: 0,
+        req_bytes: 0,
+        res_bytes: 0,
+    }
+}
+
+pub struct OpenRouter {
+    pub key: str
+    /// Provider tried first (`GYMCLAW_PROVIDER`, e.g. `inference-net/fp4`); `auto` or None = OpenRouter's routing.
+    pub provider: Option<str>
+    pub endpoint: str
+}
+
+pub fn OpenRouter.new(key: str, provider: Option<str>) -> OpenRouter {
+    let pin: Option<str> = match provider {
+        .Some(p) if p != "auto" && !p.is_empty() => .Some(p.clone())
+        _ => .None
+    }
+    OpenRouter {
+        key: key.clone(),
+        provider: pin,
+        endpoint: DEFAULT_ENDPOINT,
+    }
+}
+
+priv fn with_anthropic_cache(messages: [std.json.Value]) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = Vec.with_capacity(messages.len())
+    for i in 0..messages.len() {
+        if i == 0 {
+            let m0 = messages[0]
+            let patched = match m0.get_view("content") {
+                .Some(.List { items }) if items.len() > 0 => {
+                    let parts: Vec<std.json.Value> = Vec.with_capacity(items.len())
+                    let first = gymclaw.json_util.merge_objects(
+                        items[0],
+                        gymclaw.json_util.obj_val([
+                            ("cache_control", gymclaw.json_util.obj_val([
+                                ("type", gymclaw.json_util.str_val("ephemeral")),
+                                ("ttl", gymclaw.json_util.str_val("1h")),
+                            ])),
+                        ]),
+                    )
+                    parts.push(move first)
+                    for j in 1..items.len() {
+                        parts.push(items[j].clone())
+                    }
+                    gymclaw.json_util.merge_objects(
+                        m0,
+                        gymclaw.json_util.obj_val([("content", gymclaw.json_util.list_val(move parts))]),
+                    )
+                }
+                _ => m0.clone()
+            }
+            out.push(move patched)
+        } else {
+            out.push(messages[i].clone())
+        }
+    }
+    out
+}
+
+@derive(std.Json)
+priv struct ReasoningOpt {
+    pub effort: str
+}
+
+@derive(std.Json)
+priv struct UsageOpt {
+    pub include: bool
+}
+
+@derive(std.Json)
+priv struct ProviderPin {
+    pub order: Vec<str>
+    pub allow_fallbacks: bool
+}
+
+@derive(std.Json)
+priv struct CacheControl {
+    pub r#type: str
+}
+
+@derive(std.Json)
+priv struct ChatRequest {
+    pub model: str
+    pub messages: Vec<std.json.Value>
+    pub max_tokens: i64
+    pub reasoning: ReasoningOpt
+    pub usage: UsageOpt
+    @std.Json(omit_empty)
+    pub tools: Option<Vec<std.json.Value>> = .None
+    @std.Json(omit_empty)
+    pub tool_choice: Option<str> = .None
+    @std.Json(omit_empty)
+    pub provider: Option<ProviderPin> = .None
+    @std.Json(omit_empty)
+    pub cache_control: Option<CacheControl> = .None
+}
+
+@derive(std.Json)
+priv struct PromptTokensDetails {
+    pub cached_tokens: Option<u64>
+}
+
+@derive(std.Json)
+priv struct CompletionTokensDetails {
+    pub reasoning_tokens: Option<u64>
+}
+
+@derive(std.Json)
+priv struct RawUsage {
+    pub prompt_tokens: Option<u64>
+    pub completion_tokens: Option<u64>
+    pub prompt_tokens_details: Option<PromptTokensDetails>
+    pub completion_tokens_details: Option<CompletionTokensDetails>
+    pub cost: Option<f64>
+}
+
+/// Request body. `force_text` asks for a plain answer with no further tool calls.
+pub fn body(
+    model: str,
+    messages: [std.json.Value],
+    tools: [std.json.Value],
+    force_text: bool,
+    provider: Option<str>,
+) -> std.json.Value {
+    let is_anthropic = model.starts_with("anthropic/")
+    let msgs_vec: Vec<std.json.Value> = if is_anthropic {
+        with_anthropic_cache(messages)
+    } else {
+        let v: Vec<std.json.Value> = Vec.with_capacity(messages.len())
+        for i in 0..messages.len() {
+            v.push(messages[i].clone())
+        }
+        v
+    }
+    let req = ChatRequest {
+        model: model.clone(),
+        messages: move msgs_vec,
+        max_tokens: MAX_TOKENS,
+        reasoning: ReasoningOpt { effort: "minimal" },
+        usage: UsageOpt { include: true },
+        tools: if tools.is_empty() {
+            .None
+        } else {
+            let tvec: Vec<std.json.Value> = Vec.with_capacity(tools.len())
+            for i in 0..tools.len() { tvec.push(tools[i].clone()) }
+            .Some(move tvec)
+        },
+        tool_choice: if tools.is_empty() { .None } else { .Some(if force_text { "none" } else { "auto" }) },
+        provider: match provider {
+            .Some(p) => .Some(ProviderPin { order: [p.clone()], allow_fallbacks: true })
+            .None => .None
+        },
+        cache_control: if is_anthropic { .Some(CacheControl { r#type: "ephemeral" }) } else { .None },
+    }
+    gymclaw.json_util.to_value(req)
+}
+
+/// Retry delay (seconds) for pre-generation transient HTTP errors (429, 500, 502, 503, 504, 529).
+/// Never retries HTTP 200 inline errors (generation already started; retrying could double-bill),
+/// connection/timeout errors, or `Retry-After` waits longer than 5 s.
+pub fn retry_delay(http_status: u16, retry_after: Option<str>) -> Option<u64> {
+    let transient = http_status == 429u16
+        || http_status == 500u16
+        || http_status == 502u16
+        || http_status == 503u16
+        || http_status == 504u16
+        || http_status == 529u16
+    if !transient {
+        return .None
+    }
+    match retry_after {
+        .None => .Some(1u64)
+        .Some(raw) => {
+            let parsed_opt = try {
+                Option<u64>.Some(std.num.parse_u64(raw.trim())?)
+            } catch {
+                _ => Option<u64>.None
+            }
+            let Some(parsed) = parsed_opt else { return .None }
+            if parsed > MAX_RETRY_AFTER_SECS {
+                return .None
+            }
+            .Some(if parsed < 1u64 { 1u64 } else { parsed })
+        }
+    }
+}
+
+pub fn parse_usage(usage: std.json.Value) -> Usage {
+    let raw_opt: Option<RawUsage> = try {
+        Option<RawUsage>.Some(std.json.decode<RawUsage>(usage.encode())?)
+    } catch {
+        _ => Option<RawUsage>.None
+    }
+    let Some(raw) = raw_opt else {
+        return Usage { input: .None, output: .None, reasoning: .None, cache_read: .Some(0u64), cost: .None }
+    }
+    let cached = match raw.prompt_tokens_details {
+        .Some(d) => d.cached_tokens ?? 0u64
+        .None => 0u64
+    }
+    let input: Option<u64> = match raw.prompt_tokens {
+        .Some(p) => .Some(if p > cached { p - cached } else { 0u64 })
+        .None => .None
+    }
+    let reasoning: Option<u64> = match raw.completion_tokens_details {
+        .Some(d) => d.reasoning_tokens
+        .None => .None
+    }
+    Usage {
+        input,
+        output: raw.completion_tokens,
+        reasoning,
+        cache_read: .Some(cached),
+        cost: raw.cost,
+    }
+}
+
+/// Extract `choices[0]`, surfacing OpenRouter mid-generation errors (`finish_reason == "error"`
+/// or a non-null `choice.error`) as `MODEL_ERROR` instead of an empty silent reply.
+pub fn parse_choice(parsed: std.json.Value) -> std.json.Value fails { gymclaw.error.Error } {
+    let choice_opt: Option<std.json.Value> = match parsed.get_view("choices") {
+        .Some(.List { items }) if items.len() > 0 => .Some(items[0].clone())
+        _ => .None
+    }
+    let Some(choice) = choice_opt else {
+        fail gymclaw.error.domain("MODEL_ERROR", "upstream returned no choices")
+    }
+    let finish_err = gymclaw.json_util.get_str(choice, "finish_reason") == .Some("error")
+    let has_err = match choice.get_view("error") {
+        .Some(e) => !e.is_null()
+        .None => false
+    }
+    if finish_err || has_err {
+        let message = match choice.get_view("error") {
+            .Some(e) => gymclaw.json_util.get_str(e.to_owned(), "message") ?? "mid-generation error"
+            .None => "mid-generation error"
+        }
+        let code = match choice.get_view("error") {
+            .Some(e) => match e.get_view("code") {
+                .Some(c) if !c.is_null() => c.encode()
+                _ => "upstream"
+            }
+            .None => "upstream"
+        }
+        fail gymclaw.error.domain("MODEL_ERROR", "$code $message")
+    }
+    choice
+}
+
+priv fn strip_settings(request: std.json.Value) -> std.json.Value {
+    match request {
+        .Object { keys, values } => {
+            let out_k: Vec<str> = []
+            let out_v: Vec<std.json.Value> = []
+            for i in 0..keys.len() {
+                if keys[i] != "messages" && keys[i] != "tools" {
+                    out_k.push(keys[i].clone())
+                    out_v.push(values[i].clone())
+                }
+            }
+            std.json.Value.Object { keys: out_k.items, values: out_v.items }
+        }
+        other => other.clone()
+    }
+}
+
+/// Complete a chat request against OpenRouter over `gymclaw.providers.http`.
+pub fn OpenRouter.complete(
+    client: OpenRouter,
+    model: str,
+    messages: [std.json.Value],
+    tools: [std.json.Value],
+    force_text: bool,
+) -> ModelReply needs { http.Client, std.sys.Clock } fails { gymclaw.error.Error } {
+    let started = std.time.Timer.start()
+    let request = body(model, messages, tools, force_text, client.provider)
+    let req_bytes = request.encode().len()
+    let attempt: u64 = 0
+    let ttfb_ms: u64 = 0
+    let res_bytes: u64 = 0
+    let parsed = gymclaw.json_util.null_val()
+
+    loop {
+        let attempt_started = std.time.Timer.start()
+        let headers: Vec<(str, str)> = [
+            ("Authorization", "Bearer ${client.key}"),
+            ("X-Title", "gymclaw"),
+        ]
+        let resp = try {
+            gymclaw.providers.http.post_json(client.endpoint, request, headers.view_of(), REQUEST_TIMEOUT_SECS)?
+        } catch {
+            e => fail gymclaw.error.domain("MODEL_ERROR", "connection: ${e.message()}")
+        }
+        ttfb_ms = attempt_started.elapsed_ms()
+        let status = resp.status
+        let text = resp.text()
+        res_bytes = text.len()
+        parsed = try {
+            std.json.Value.parse(text)?
+        } catch {
+            _ => gymclaw.json_util.null_val()
+        }
+        let is_success = status >= 200u16 && status < 300u16
+        let has_err = match parsed.get_view("error") {
+            .Some(e) => !e.is_null()
+            .None => false
+        }
+        if !is_success || has_err {
+            let message = match parsed.get_view("error") {
+                .Some(e) => gymclaw.json_util.get_str(e.to_owned(), "message") ?? "no details"
+                .None => "no details"
+            }
+            let code = match parsed.get_view("error") {
+                .Some(e) => match e.get_view("code") {
+                    .Some(c) if !c.is_null() => c.encode()
+                    _ => "$status"
+                }
+                .None => "$status"
+            }
+            if attempt == 0 && started.elapsed_ms() < MAX_RETRY_ELAPSED_MS {
+                if retry_delay(status, resp.retry_after) is .Some(delay_secs) {
+                    attempt += 1
+                    std.time.sleep(std.time.seconds(delay_secs.to_i64()))
+                    continue
+                }
+            }
+            fail gymclaw.error.domain("MODEL_ERROR", "$code $message")
+        }
+        break
+    }
+
+    let choice = parse_choice(parsed)?
+    let usage_val = match parsed.get_view("usage") {
+        .Some(u) => u.to_owned()
+        .None => gymclaw.json_util.null_val()
+    }
+    let message = match choice.get_view("message") {
+        .Some(m) => m.to_owned()
+        .None => gymclaw.json_util.null_val()
+    }
+    ModelReply {
+        message,
+        finish_reason: gymclaw.json_util.get_str(choice, "finish_reason"),
+        usage: parse_usage(usage_val),
+        provider: gymclaw.json_util.get_str(parsed, "provider"),
+        generation_id: gymclaw.json_util.get_str(parsed, "id"),
+        settings: strip_settings(request),
+        ms: started.elapsed_ms(),
+        ttfb_ms,
+        req_bytes,
+        res_bytes,
+    }
+}
+
+/// Service layer wiring `OpenRouter` as the ambient `gymclaw.agent.ChatModel`.
+pub layer OpenRouterChat(client: OpenRouter): gymclaw.agent.ChatModel needs { http.Client, std.sys.Clock } {
+    fn complete(
+        model: str,
+        messages: [std.json.Value],
+        tools: [std.json.Value],
+        force_text: bool,
+    ) -> ModelReply fails { gymclaw.error.Error } {
+        client.complete(model, messages, tools, force_text)?
+    }
+}
+
+/// Audio format name for OpenRouter's `input_audio` from a Telegram MIME type (voice notes are
+/// `audio/ogg`, Opus). None = not a format models take.
+pub fn audio_format(mime: Option<str>) -> Option<str> {
+    match mime ?? "audio/ogg" {
+        "audio/ogg" | "audio/opus" => .Some("ogg")
+        "audio/mpeg" | "audio/mp3" => .Some("mp3")
+        "audio/mp4" | "audio/m4a" | "audio/x-m4a" => .Some("m4a")
+        "audio/wav" | "audio/x-wav" => .Some("wav")
+        "audio/aac" => .Some("aac")
+        "audio/flac" => .Some("flac")
+        _ => .None
+    }
+}
+
+/// Transcribe a voice note with an audio-input model (`GYMCLAW_MODEL_AUDIO`), sent as-is: no
+/// re-encoding. Empty speech is an error, so silence never reaches the agent.
+pub fn transcribe(
+    model: str,
+    audio: [u8],
+    format: str,
+) -> str needs { gymclaw.agent.ChatModel } fails { gymclaw.error.Error } {
+    let data = std.enc.base64_str(audio, std.enc.Base64.Standard)
+    let messages: Vec<std.json.Value> = [
+        gymclaw.json_util.obj_val([
+            ("role", gymclaw.json_util.str_val("system")),
+            ("content", gymclaw.json_util.str_val(TRANSCRIBE)),
+        ]),
+        gymclaw.json_util.obj_val([
+            ("role", gymclaw.json_util.str_val("user")),
+            ("content", gymclaw.json_util.list_val([
+                gymclaw.json_util.obj_val([
+                    ("type", gymclaw.json_util.str_val("input_audio")),
+                    ("input_audio", gymclaw.json_util.obj_val([
+                        ("data", gymclaw.json_util.str_val(data)),
+                        ("format", gymclaw.json_util.str_val(format)),
+                    ])),
+                ]),
+            ])),
+        ]),
+    ]
+    let empty_tools: Vec<std.json.Value> = []
+    let reply = gymclaw.agent.ChatModel.complete(model, messages.view_of(), empty_tools.view_of(), false)?
+    let text = (gymclaw.json_util.get_str(reply.message, "content") ?? "").trim()
+    if text.is_empty() {
+        fail gymclaw.error.domain("NOTHING_HEARD", "no speech in the voice note")
+    }
+    text
+}
+
+test "parse_usage extracts tokens and exact cost" {
+    let raw = """
+    {
+      "prompt_tokens": 1200,
+      "completion_tokens": 180,
+      "prompt_tokens_details": {"cached_tokens": 800},
+      "completion_tokens_details": {"reasoning_tokens": 40},
+      "cost": 0.00125
+    }
+    """
+    let u = parse_usage(gymclaw.json_util.parse(raw)?)
+    assert u.input == .Some(400u64)
+    assert u.output == .Some(180u64)
+    assert u.cache_read == .Some(800u64)
+    assert u.reasoning == .Some(40u64)
+    assert u.cost == .Some(0.00125)
+
+    let without_cost = parse_usage(gymclaw.json_util.parse("{\"prompt_tokens\": 100, \"completion_tokens\": 20}")?)
+    assert without_cost.cost is .None
+
+    let req = body("anthropic/claude-haiku-5.5", [], [], false, .None)
+    let usage_obj = match req.get_view("usage") {
+        .Some(v) => v.to_owned()
+        .None => gymclaw.json_util.empty_obj()
+    }
+    assert gymclaw.json_util.get_bool(usage_obj, "include") == .Some(true)
+    assert req.get_view("cache_control") is .Some(_)
+}
+
+test "retry_delay retries only pre-generation transient http errors" {
+    assert retry_delay(502u16, .None) == .Some(1u64)
+    assert retry_delay(529u16, .None) == .Some(1u64)
+    assert retry_delay(429u16, .Some("3")) == .Some(3u64)
+    assert retry_delay(429u16, .Some("0")) == .Some(1u64)
+    // Long or non-numeric Retry-After: skip retry instead of hammering the limit.
+    assert retry_delay(429u16, .Some("60")) is .None
+    assert retry_delay(429u16, .Some("Wed, 21 Oct 2026 07:28:00 GMT")) is .None
+    // HTTP 200 inline errors (already generating) and 4xx client errors never retry.
+    assert retry_delay(200u16, .None) is .None
+    assert retry_delay(400u16, .None) is .None
+    assert retry_delay(401u16, .None) is .None
+    assert retry_delay(402u16, .None) is .None
+    assert retry_delay(403u16, .None) is .None
+}
+
+test "parse_choice surfaces mid-generation errors" {
+    let ok = parse_choice(gymclaw.json_util.parse(
+        "{\"choices\": [{\"finish_reason\": \"stop\", \"message\": {\"role\": \"assistant\", \"content\": \"hi\"}}]}"
+    )?)?
+    let msg = match ok.get_view("message") {
+        .Some(v) => v.to_owned()
+        .None => gymclaw.json_util.empty_obj()
+    }
+    assert gymclaw.json_util.get_str(msg, "content") == .Some("hi")
+
+    let err_msg = try {
+        let _ = parse_choice(gymclaw.json_util.parse(
+            "{\"choices\": [{\"finish_reason\": \"error\", \"error\": {\"code\": 502, \"message\": \"Provider disconnected\"}, \"message\": {\"role\": \"assistant\", \"content\": \"\"}}]}"
+        )?)?
+        ""
+    } catch {
+        e => "${e.code()}: ${e.message()}"
+    }
+    assert err_msg.starts_with("MODEL_ERROR:") && err_msg.contains("502") && err_msg.contains("Provider disconnected")
+
+    let no_detail = try {
+        let _ = parse_choice(gymclaw.json_util.parse(
+            "{\"choices\": [{\"finish_reason\": \"error\", \"message\": {\"role\": \"assistant\", \"content\": \"\"}}]}"
+        )?)?
+        ""
+    } catch {
+        e => "${e.code()}: ${e.message()}"
+    }
+    assert no_detail.starts_with("MODEL_ERROR:") && no_detail.contains("upstream")
+
+    let missing_code = try {
+        let _ = parse_choice(gymclaw.json_util.parse("{\"choices\": []}")?)?
+        ""
+    } catch {
+        e => e.code()
+    }
+    assert missing_code == "MODEL_ERROR"
+}
+
+test "body provider pin, tool_choice and audio_format" {
+    let tool = gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("function"))])
+    let req_auto = body("openai/gpt-5", [], [tool.clone()], false, .Some("inference-net/fp4"))
+    assert gymclaw.json_util.get_str(req_auto, "tool_choice") == .Some("auto")
+    assert req_auto.get_view("provider") is .Some(_)
+
+    let req_none = body("openai/gpt-5", [], [tool], true, .None)
+    assert gymclaw.json_util.get_str(req_none, "tool_choice") == .Some("none")
+    assert req_none.get_view("provider") is .None
+
+    assert audio_format(.None) == .Some("ogg")
+    assert audio_format(.Some("audio/mp4")) == .Some("m4a")
+    assert audio_format(.Some("video/mp4")) is .None
+}
+
+test "complete over http stub extracts reply and strips messages from settings" {
+    provide { std.sys.Host } {
+        let config = http.ClientStubConfig.empty()
+        provide { http.Client.Stub(move config) } {
+            http.ClientStubCtrl.on_post(
+                "/api/v1/chat/completions",
+                200u16,
+                "{\"id\":\"gen-1\",\"provider\":\"OpenAI\",\"choices\":[{\"finish_reason\":\"stop\",\"message\":{\"role\":\"assistant\",\"content\":\"hello\"}}],\"usage\":{\"prompt_tokens\":50,\"completion_tokens\":10,\"cost\":0.002}}",
+            )
+            let client = OpenRouter.new("sk-test-key", .Some("auto"))
+            assert client.provider is .None
+            let msgs: Vec<std.json.Value> = [gymclaw.json_util.obj_val([
+                ("role", gymclaw.json_util.str_val("user")),
+                ("content", gymclaw.json_util.str_val("hi")),
+            ])]
+            let reply = client.complete("openai/gpt-5", msgs.view_of(), [], false)?
+            assert gymclaw.json_util.get_str(reply.message, "content") == .Some("hello")
+            assert reply.finish_reason == .Some("stop")
+            assert reply.provider == .Some("OpenAI")
+            assert reply.generation_id == .Some("gen-1")
+            assert reply.usage.input == .Some(50u64)
+            assert reply.usage.cost == .Some(0.002)
+            assert reply.settings.get_view("messages") is .None
+            assert reply.settings.get_view("tools") is .None
+        }
+    }
+}

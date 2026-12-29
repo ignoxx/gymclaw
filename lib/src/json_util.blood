@@ -1,0 +1,155 @@
+/// JSON construction and manipulation helpers built on `std.json.Value`.
+namespace gymclaw.json_util
+
+/// Convert any `@derive(std.Json)` value into a `std.json.Value`.
+pub fn to_value<T: std.Json>(v: T) -> std.json.Value {
+    let encoded = std.json.encode(v)
+    try {
+        parse(encoded)?
+    } catch {
+        _ => std.json.Value.Null
+    }
+}
+
+pub fn null_val() -> std.json.Value {
+    std.json.Value.Null
+}
+
+pub fn bool_val(b: bool) -> std.json.Value {
+    std.json.Value.Bool { value: b }
+}
+
+pub fn i64_val(n: i64) -> std.json.Value {
+    std.json.Value.from_i64(n)
+}
+
+pub fn f64_val(n: f64) -> std.json.Value {
+    std.json.Value.from_f64(n)
+}
+
+pub fn str_val(s: str) -> std.json.Value {
+    std.json.Value.Str { value: s.clone() }
+}
+
+pub fn opt_str_val(o: Option<str>) -> std.json.Value {
+    match o {
+        .Some(s) => std.json.Value.Str { value: s.clone() }
+        .None => std.json.Value.Null
+    }
+}
+
+pub fn opt_i64_val(o: Option<i64>) -> std.json.Value {
+    match o {
+        .Some(n) => std.json.Value.from_i64(n)
+        .None => std.json.Value.Null
+    }
+}
+
+pub fn opt_f64_val(o: Option<f64>) -> std.json.Value {
+    match o {
+        .Some(n) => std.json.Value.from_f64(n)
+        .None => std.json.Value.Null
+    }
+}
+
+pub fn list_val(move items: Vec<std.json.Value>) -> std.json.Value {
+    std.json.Value.List { items: items.items }
+}
+
+pub fn obj_val(move pairs: Vec<(str, std.json.Value)>) -> std.json.Value {
+    let keys: Vec<str> = []
+    let values: Vec<std.json.Value> = []
+    for (k, v) in move pairs {
+        keys.push(move k)
+        values.push(move v)
+    }
+    std.json.Value.Object { keys: keys.items, values: values.items }
+}
+
+pub fn empty_obj() -> std.json.Value {
+    let keys: Vec<str> = []
+    let values: Vec<std.json.Value> = []
+    std.json.Value.Object { keys: keys.items, values: values.items }
+}
+
+pub fn parse(text: str) -> std.json.Value fails { gymclaw.error.Error } {
+    try {
+        std.json.Value.parse(text)?
+    } catch {
+        e => fail gymclaw.error.json(e.format())
+    }
+}
+
+pub fn get_str(v: std.json.Value, key: str) -> Option<str> {
+    match v.get_view(key) {
+        .Some(child) => child.as_str()
+        .None => .None
+    }
+}
+
+pub fn get_i64(v: std.json.Value, key: str) -> Option<i64> {
+    match v.get_view(key) {
+        .Some(child) => child.as_i64()
+        .None => .None
+    }
+}
+
+pub fn get_f64(v: std.json.Value, key: str) -> Option<f64> {
+    match v.get_view(key) {
+        .Some(child) => child.as_f64()
+        .None => .None
+    }
+}
+
+pub fn get_bool(v: std.json.Value, key: str) -> Option<bool> {
+    match v.get_view(key) {
+        .Some(child) => child.as_bool()
+        .None => .None
+    }
+}
+
+/// Return a new object with `extra`'s top-level keys merged into `base`.
+pub fn merge_objects(base: std.json.Value, extra: std.json.Value) -> std.json.Value {
+    let keys: Vec<str> = []
+    let values: Vec<std.json.Value> = []
+    match base {
+        .Object { keys: bk, values: bv } => {
+            for i in 0..bk.len() {
+                keys.push(bk[i].clone())
+                values.push(bv[i].clone())
+            }
+        }
+        _ => {}
+    }
+    match extra {
+        .Object { keys: ek, values: ev } => {
+            for i in 0..ek.len() {
+                let k = ek[i].clone()
+                let v = ev[i].clone()
+                let found = false
+                for j in 0..keys.len() {
+                    if keys[j] == k {
+                        values[j] = v.clone()
+                        found = true
+                        break
+                    }
+                }
+                if !found {
+                    keys.push(move k)
+                    values.push(move v)
+                }
+            }
+        }
+        _ => {}
+    }
+    std.json.Value.Object { keys: keys.items, values: values.items }
+}
+
+test "json_util object build and merge" {
+    let a = obj_val([("a", i64_val(1)), ("b", str_val("old"))])
+    let b = obj_val([("b", str_val("new")), ("c", bool_val(true))])
+    let m = merge_objects(a, b)
+    assert get_i64(m, "a") == .Some(1)
+    assert get_str(m, "b") == .Some("new")
+    assert get_bool(m, "c") == .Some(true)
+}

@@ -1,0 +1,9 @@
+Package {
+    name: "gymclaw-cli"
+    entry: "gymclaw_cli.main"
+    deps: [
+        Dep { name: "gymclaw", source: .Path { path: "../lib" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler], allow_ffi: true }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "http.tls", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

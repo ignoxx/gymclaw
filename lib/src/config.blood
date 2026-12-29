@@ -1,0 +1,195 @@
+/// Runtime settings from the environment.
+/// In Blood, only functions declaring `needs { std.sys.Env }` can read environment variables,
+/// enforcing this boundary at compile time without lints or architecture tests.
+namespace gymclaw.config
+
+/// Auto-redacting secret string wrapper backed by `std.crypto.Secret` for zeroizing byte access.
+/// Prints and encodes as `"[REDACTED]"` in `Show` and `std.Json` so tokens can never leak into logs.
+@derive(Eq)
+pub struct SecretText {
+    priv value: str
+}
+
+pub fn SecretText.new(value: str) -> SecretText {
+    SecretText { value: value.clone() }
+}
+
+pub fn SecretText.expose(s: SecretText) -> str {
+    s.value.clone()
+}
+
+/// Borrow secret bytes inside a linear `std.crypto.Secret<Vec<u8>>` that wipes its heap slot on exit.
+pub fn SecretText.with_secret_bytes<R>(s: SecretText, f: |[u8]| -> R from { f }) -> R {
+    let sec = std.crypto.Secret.new(std.bytes.of_str(s.value))
+    let res = std.crypto.Secret.with_bytes(sec, f)
+    std.crypto.Secret.wipe(move sec)
+    res
+}
+
+impl std.Show for SecretText {
+    fn show(_s: SecretText, mut out: str) {
+        out.push("[REDACTED]")
+    }
+}
+
+impl std.Json for SecretText {
+    fn to_json(_s: SecretText, mut out: [u8], mut at: u64) {
+        std.Json.to_json("[REDACTED]", mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> SecretText fails { std.json.Bad } {
+        SecretText { value: std.Json.from_json(bytes, mut at)? }
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> SecretText fails { std.json.Bad } {
+        SecretText { value: std.Json.from_json_at(bytes, mut at, depth)? }
+    }
+    fn absent() -> SecretText fails { std.json.Bad } {
+        SecretText { value: std.Json.absent()? }
+    }
+}
+
+@derive(Show)
+pub struct Config {
+    pub data_dir: str
+    pub db_path: str
+    /// The only Telegram user the bot talks to (DM chat id == user id).
+    pub owner_id: i64
+    pub telegram_token: SecretText
+    pub openrouter_key: SecretText
+    /// Conversation model.
+    pub model: str
+    /// Model that reads photos (scale, plan screenshots).
+    pub model_vision: str
+    /// Model that transcribes voice notes.
+    pub model_audio: str
+    /// Optional model for silent post-turn memory curation.
+    pub model_curator: Option<str>
+    /// OpenRouter provider pin, e.g. `inference-net/fp4`.
+    pub provider: Option<str>
+    /// Public HTTPS hostname of the dashboard; the Telegram menu button opens it.
+    pub dashboard_host: Option<str>
+    /// Where full agent turns are logged, if anywhere.
+    pub turn_log_dir: Option<str>
+    /// Crowd source config JSON, if crowd polling is configured.
+    pub crowd_config: Option<str>
+}
+
+priv fn env_var(name: str) -> Option<str> needs { std.sys.Env } {
+    match std.sys.Env.var(name) {
+        .Some(v) => {
+            if v.trim().is_empty() { .None } else { .Some(v) }
+        }
+        .None => .None
+    }
+}
+
+pub fn model() -> str needs { std.sys.Env } {
+    env_var("GYMCLAW_MODEL") ?? "anthropic/claude-haiku-5.5"
+}
+
+pub fn provider() -> Option<str> needs { std.sys.Env } {
+    env_var("GYMCLAW_PROVIDER")
+}
+
+pub fn telegram_token() -> Option<str> needs { std.sys.Env } {
+    env_var("TELEGRAM_BOT_TOKEN")
+}
+
+pub fn openrouter_key() -> Option<str> needs { std.sys.Env } {
+    env_var("OPENROUTER_API_KEY")
+}
+
+pub fn owner_id() -> i64 needs { std.sys.Env } fails { gymclaw.error.Error } {
+    let raw = match env_var("GYMCLAW_TELEGRAM_USER_ID") {
+        .Some(v) => v
+        .None => fail gymclaw.error.domain("CONFIG_ERROR", "GYMCLAW_TELEGRAM_USER_ID is required")
+    }
+    try {
+        std.num.parse_i64(raw.trim())?
+    } catch {
+        _ => fail gymclaw.error.domain("CONFIG_ERROR", "GYMCLAW_TELEGRAM_USER_ID must be a numeric Telegram user id")
+    }
+}
+
+pub fn timezone_seed() -> str needs { std.sys.Env } {
+    match env_var("GYMCLAW_TIMEZONE") {
+        .Some(v) => v.trim()
+        .None => "Europe/Berlin"
+    }
+}
+
+pub fn assets_dir() -> str needs { std.sys.Env } {
+    env_var("GYMCLAW_ASSETS_DIR") ?? "assets/workout-guide"
+}
+
+pub fn crowd_config() -> str needs { std.sys.Env } {
+    env_var("GYMCLAW_CROWD_CONFIG") ?? "data/crowd-config.json"
+}
+
+pub fn paths() -> (str, str) needs { std.sys.Env } {
+    let data_dir = env_var("GYMCLAW_DATA_DIR") ?? "data"
+    let db_path = env_var("GYMCLAW_DB") ?? std.path.join(data_dir, "gymclaw.db")
+    (data_dir, db_path)
+}
+
+pub fn from_env() -> Config needs { std.sys.Env } fails { gymclaw.error.Error } {
+    let (data_dir, db_path) = paths()
+    let oid = owner_id()?
+    let tg = match env_var("TELEGRAM_BOT_TOKEN") {
+        .Some(v) => v
+        .None => fail gymclaw.error.domain("CONFIG_ERROR", "TELEGRAM_BOT_TOKEN is required")
+    }
+    let or_key = match env_var("OPENROUTER_API_KEY") {
+        .Some(v) => v
+        .None => fail gymclaw.error.domain("CONFIG_ERROR", "OPENROUTER_API_KEY is required")
+    }
+    let m = model()
+    let vision = env_var("GYMCLAW_MODEL_VISION") ?? m.clone()
+    let audio = env_var("GYMCLAW_MODEL_AUDIO") ?? "google/gemini-3.5-flash-lite"
+    let curator: Option<str> = match env_var("GYMCLAW_MODEL_CURATOR") {
+        .Some(v) => {
+            let low = std.text.ascii_lower_str(v.trim())
+            if low == "off" || low == "none" || low == "false" || low == "0" {
+                .None
+            } else {
+                .Some(v)
+            }
+        }
+        .None => .Some(m.clone())
+    }
+    Config {
+        data_dir,
+        db_path,
+        owner_id: oid,
+        telegram_token: SecretText.new(tg),
+        openrouter_key: SecretText.new(or_key),
+        model: m,
+        model_vision: vision,
+        model_audio: audio,
+        model_curator: curator,
+        provider: provider(),
+        dashboard_host: env_var("GYMCLAW_DASHBOARD_HOST"),
+        turn_log_dir: env_var("GYMCLAW_TURN_LOG_DIR"),
+        crowd_config: .Some(crowd_config()),
+    }
+}
+
+test "config defaults with isolated Env.Test" {
+    provide { std.sys.Env.Test } {
+        assert model() == "anthropic/claude-haiku-5.5"
+        assert timezone_seed() == "Europe/Berlin"
+        let (d, db) = paths()
+        assert d == "data"
+        assert db == "data/gymclaw.db"
+        assert provider() is .None
+    }
+}
+
+test "SecretText auto-redacts in Show and Json and wipes via std.crypto.Secret" {
+    let tok = SecretText.new("123456:SUPER_SECRET_BOT_TOKEN")
+    assert "$tok" == "[REDACTED]"
+    assert !("$tok").contains("SUPER_SECRET")
+    assert std.json.encode(tok) == "\"[REDACTED]\""
+    assert tok.expose() == "123456:SUPER_SECRET_BOT_TOKEN"
+    let n = tok.with_secret_bytes(|b: [u8]| -> u64 { b.len() })
+    assert n == 29u64
+}

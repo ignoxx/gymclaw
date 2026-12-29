@@ -1,0 +1,440 @@
+/// Runtime operations: deliveries, pause/resume, runtime status.
+namespace gymclaw.tools.ops
+
+@derive(Eq, Show)
+pub struct Authority {
+    pub configured: bool
+    pub enabled: bool
+    pub template_id: Option<str>
+    pub crowd_polling_enabled: bool
+}
+
+pub fn Authority.state(a: Authority) -> str {
+    if a.enabled {
+        "on"
+    } else if a.configured {
+        "paused"
+    } else {
+        "not set up"
+    }
+}
+
+pub fn Authority.to_json(a: Authority) -> std.json.Value {
+    gymclaw.json_util.obj_val([
+        ("configured", gymclaw.json_util.bool_val(a.configured)),
+        ("enabled", gymclaw.json_util.bool_val(a.enabled)),
+        ("template_id", gymclaw.json_util.opt_str_val(a.template_id)),
+        ("crowd_polling_enabled", gymclaw.json_util.bool_val(a.crowd_polling_enabled)),
+    ])
+}
+
+priv fn get_runtime_settings(db: gymclaw.db.sqlite.Connection) -> Option<gymclaw.db.models.RuntimeSettings> needs { gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
+    match db.query_opt("SELECT id, recipient, enabled, crowd_polling_enabled FROM runtime_settings WHERE id = 1", [])? {
+        .Some(r) => .Some(gymclaw.db.models.RuntimeSettings {
+            id: r.get_i64(0)?,
+            recipient: r.get_str(1)?,
+            enabled: r.get_bool(2)?,
+            crowd_polling_enabled: r.get_bool(3)?,
+        })
+        .None => .None
+    }
+}
+
+priv fn planning_template(db: gymclaw.db.sqlite.Connection) -> Option<str> needs { gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
+    match db.query_opt("SELECT split_json FROM onboarding_state WHERE id = 1", [])? {
+        .Some(r) => {
+            let v = r.get_json(0)?
+            match v {
+                .List { items } if items.len() > 0 => items[0].as_str()
+                _ => .None
+            }
+        }
+        .None => .None
+    }
+}
+
+/// What the runtime may do: send (enabled), plan with which template, poll the gym.
+pub fn runtime_authority(db: gymclaw.db.sqlite.Connection) -> Authority needs { gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
+    let tpl = planning_template(db)?
+    match get_runtime_settings(db)? {
+        .None => Authority {
+            configured: false,
+            enabled: false,
+            template_id: tpl,
+            crowd_polling_enabled: false,
+        }
+        .Some(s) => Authority {
+            configured: true,
+            enabled: s.enabled,
+            template_id: tpl,
+            crowd_polling_enabled: s.crowd_polling_enabled,
+        }
+    }
+}
+
+priv fn read_delivery_row(r: gymclaw.db.sqlite.Row) -> gymclaw.db.models.NotificationDelivery fails { gymclaw.error.Error } {
+    gymclaw.db.models.NotificationDelivery {
+        id: r.get_str(0)?,
+        notification_job_id: r.get_opt_str(1)?,
+        agent_event_id: r.get_opt_str(2)?,
+        recipient: r.get_str(3)?,
+        message: r.get_str(4)?,
+        result_json: r.get_json(5)?,
+        status: gymclaw.db.models.DeliveryStatus.parse(r.get_str(6)?)?,
+        created_at: r.get_ts(7)?,
+        handled_at: r.get_opt_ts(8)?,
+        external_message_id: r.get_opt_str(9)?,
+    }
+}
+
+/// The delivery as tools and the CLI show it.
+pub fn delivery_data(row: gymclaw.db.models.NotificationDelivery) -> std.json.Value {
+    let handled = match row.handled_at {
+        .Some(t) => gymclaw.json_util.str_val(t.iso())
+        .None => gymclaw.json_util.null_val()
+    }
+    gymclaw.json_util.obj_val([
+        ("id", gymclaw.json_util.str_val(row.id)),
+        ("job_id", gymclaw.json_util.opt_str_val(row.notification_job_id)),
+        ("status", gymclaw.json_util.str_val(row.status.as_str())),
+        ("created_at", gymclaw.json_util.str_val(row.created_at.iso())),
+        ("handled_at", move handled),
+        ("external_message_id", gymclaw.json_util.opt_str_val(row.external_message_id)),
+        ("event_id", gymclaw.json_util.opt_str_val(row.agent_event_id)),
+    ])
+}
+
+/// The owner's answer about an ambiguous delivery: `sent` closes it, `not-sent` queues it again.
+pub fn resolve_delivery(
+    db: gymclaw.db.sqlite.Connection,
+    delivery_id: str,
+    sent: bool,
+    now: gymclaw.time.Ts,
+) -> std.json.Value needs { std.sys.Random, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
+    let Some(r) = db.query_opt(
+        "SELECT id, notification_job_id, agent_event_id, recipient, message, result_json, status, created_at, handled_at, external_message_id FROM notification_delivery WHERE id = ?1",
+        [gymclaw.db.sqlite.val_text(delivery_id)],
+    )? else {
+        fail gymclaw.error.domain("DELIVERY_NOT_FOUND", "Unknown notification delivery")
+    }
+    let row = read_delivery_row(r)?
+    if row.status != gymclaw.db.models.DeliveryStatus.Unknown && row.status != gymclaw.db.models.DeliveryStatus.Sending {
+        fail gymclaw.error.domain("INVALID_DELIVERY_RESOLUTION", "Resolve only ambiguous delivery with sent or not-sent")
+    }
+    let new_status = if sent { gymclaw.db.models.DeliveryStatus.Sent } else { gymclaw.db.models.DeliveryStatus.Pending }
+    let _ = db.execute(
+        "UPDATE notification_delivery SET status = ?1, handled_at = ?2 WHERE id = ?3",
+        [gymclaw.db.sqlite.val_text(new_status.as_str()), gymclaw.db.sqlite.val_ts(now), gymclaw.db.sqlite.val_text(row.id)],
+    )?
+    // Close open delivery_unknown question
+    let _ = db.execute(
+        "UPDATE agent_event SET handled_at = ?1 WHERE type = 'notifications.delivery_unknown' AND handled_at IS NULL AND payload_json ->> 'delivery_id' = ?2",
+        [gymclaw.db.sqlite.val_ts(now), gymclaw.db.sqlite.val_text(row.id)],
+    )?
+    if sent {
+        if row.agent_event_id is .Some(eid) {
+            let _ = db.execute(
+                "UPDATE agent_event SET handled_at = ?1 WHERE id = ?2",
+                [gymclaw.db.sqlite.val_ts(now), gymclaw.db.sqlite.val_text(eid)],
+            )?
+        }
+    }
+    let outcome = if sent { "sent" } else { "not-sent" }
+    let _ = gymclaw.domain.core.emit(
+        db,
+        "notifications.delivery_resolved",
+        now,
+        gymclaw.json_util.obj_val([
+            ("delivery_id", gymclaw.json_util.str_val(row.id)),
+            ("outcome", gymclaw.json_util.str_val(outcome)),
+            ("source", gymclaw.json_util.str_val("operator_confirmation")),
+        ]),
+    )?
+    let updated = gymclaw.db.models.NotificationDelivery {
+        id: row.id,
+        notification_job_id: row.notification_job_id,
+        agent_event_id: row.agent_event_id,
+        recipient: row.recipient,
+        message: row.message,
+        result_json: row.result_json,
+        status: new_status,
+        created_at: row.created_at,
+        handled_at: .Some(now),
+        external_message_id: row.external_message_id,
+    }
+    delivery_data(updated)
+}
+
+priv fn settings_or_err(cx: gymclaw.tools.Ctx) -> gymclaw.db.models.RuntimeSettings needs { gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
+    match get_runtime_settings(cx.db)? {
+        .Some(s) => s
+        .None => fail gymclaw.error.domain("RUNTIME_NOT_CONFIGURED", "No runtime authority configured")
+    }
+}
+
+pub fn run_deliveries(
+    cx: gymclaw.tools.Ctx,
+    args: std.json.Value,
+) -> std.json.Value needs { gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
+    let status_opt = gymclaw.tools.opt_str_field("deliveries", args, "status")?
+    let rows = match status_opt {
+        .Some(s) => {
+            let parsed = gymclaw.db.models.DeliveryStatus.parse(s)?
+            cx.db.query(
+                "SELECT id, notification_job_id, agent_event_id, recipient, message, result_json, status, created_at, handled_at, external_message_id FROM notification_delivery WHERE status = ?1 ORDER BY created_at DESC LIMIT 30",
+                [gymclaw.db.sqlite.val_text(parsed.as_str())],
+            )?
+        }
+        .None => cx.db.query(
+            "SELECT id, notification_job_id, agent_event_id, recipient, message, result_json, status, created_at, handled_at, external_message_id FROM notification_delivery ORDER BY created_at DESC LIMIT 30",
+            [],
+        )?
+    }
+    let out: Vec<std.json.Value> = Vec.with_capacity(rows.len())
+    let k = rows.len()
+    while k > 0 {
+        k -= 1
+        let d = read_delivery_row(rows[k])?
+        let base = delivery_data(d)
+        let with_msg = gymclaw.json_util.merge_objects(base, gymclaw.json_util.obj_val([("message", gymclaw.json_util.str_val(d.message))]))
+        out.push(move with_msg)
+    }
+    gymclaw.json_util.list_val(move out)
+}
+
+pub fn run_delivery_resolve(
+    cx: gymclaw.tools.Ctx,
+    args: std.json.Value,
+) -> std.json.Value needs { std.sys.Random, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
+    let delivery_id = gymclaw.tools.req_str_field("delivery_resolve", args, "delivery_id")?
+    let outcome = gymclaw.tools.req_str_field("delivery_resolve", args, "outcome")?
+    let sent = match outcome {
+        "sent" => true
+        "not-sent" => false
+        _ => fail gymclaw.error.domain("INVALID_DELIVERY_RESOLUTION", "Resolve only ambiguous delivery with sent or not-sent")
+    }
+    resolve_delivery(cx.db, delivery_id, sent, cx.now)?
+}
+
+pub fn run_runtime_status(
+    cx: gymclaw.tools.Ctx,
+) -> std.json.Value needs { gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
+    let authority = runtime_authority(cx.db)?
+    let pending = cx.db.query_i64("SELECT count(*) FROM notification_delivery WHERE status = 'PENDING'", [])?
+    let sending = cx.db.query_i64("SELECT count(*) FROM notification_delivery WHERE status = 'SENDING'", [])?
+    let unknown = cx.db.query_i64("SELECT count(*) FROM notification_delivery WHERE status = 'UNKNOWN'", [])?
+    let next_job = match cx.db.query_opt("SELECT id, kind, due_at FROM notification_job WHERE status = 'PENDING' ORDER BY due_at LIMIT 1", [])? {
+        .Some(r) => {
+            let jid = r.get_str(0)?
+            let jkind = r.get_str(1)?
+            let jdue = r.get_ts(2)?
+            gymclaw.json_util.obj_val([
+                ("id", gymclaw.json_util.str_val(jid)),
+                ("kind", gymclaw.json_util.str_val(jkind)),
+                ("due_at", gymclaw.json_util.str_val(jdue.iso())),
+            ])
+        }
+        .None => gymclaw.json_util.null_val()
+    }
+    gymclaw.json_util.obj_val([
+        ("authority", authority.to_json()),
+        ("deliveries", gymclaw.json_util.obj_val([
+            ("pending", gymclaw.json_util.i64_val(pending)),
+            ("sending", gymclaw.json_util.i64_val(sending)),
+            ("unknown", gymclaw.json_util.i64_val(unknown)),
+        ])),
+        ("next_job", move next_job),
+    ])
+}
+
+pub fn run_runtime_pause(
+    cx: gymclaw.tools.Ctx,
+) -> std.json.Value needs { gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
+    let _ = settings_or_err(cx)?
+    let _ = cx.db.execute("UPDATE runtime_settings SET enabled = 0 WHERE id = 1", [])?
+    runtime_authority(cx.db)?.to_json()
+}
+
+pub fn run_runtime_resume(
+    cx: gymclaw.tools.Ctx,
+    args: std.json.Value,
+) -> std.json.Value needs { gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
+    let owner_asked = gymclaw.tools.req_bool_field("runtime_resume", args, "owner_asked")?
+    let crowd_polling = gymclaw.tools.opt_bool_field("runtime_resume", args, "crowd_polling")?
+    if !owner_asked || cx.background() {
+        fail gymclaw.error.domain("RUNTIME_NOT_APPROVED", "Resuming needs the owner's explicit request; ask them first")
+    }
+    let settings = match get_runtime_settings(cx.db)? {
+        .Some(s) => s
+        .None => {
+            let Some(recipient) = cx.recipient else {
+                fail gymclaw.error.domain("RUNTIME_NOT_CONFIGURED", "No delivery recipient configured")
+            }
+            let _ = cx.db.execute(
+                "INSERT INTO runtime_settings (id, recipient, enabled, crowd_polling_enabled) VALUES (1, ?1, 1, 0)",
+                [gymclaw.db.sqlite.val_text(recipient)],
+            )?
+            gymclaw.db.models.RuntimeSettings {
+                id: 1,
+                recipient: recipient.clone(),
+                enabled: true,
+                crowd_polling_enabled: false,
+            }
+        }
+    }
+    let next_poll = crowd_polling ?? settings.crowd_polling_enabled
+    let _ = cx.db.execute(
+        "UPDATE runtime_settings SET enabled = 1, crowd_polling_enabled = ?1 WHERE id = 1",
+        [gymclaw.db.sqlite.val_bool(next_poll)],
+    )?
+    runtime_authority(cx.db)?.to_json()
+}
+
+pub fn run_delivery(
+    cx: gymclaw.tools.Ctx,
+    args: std.json.Value,
+) -> std.json.Value needs { std.sys.Random, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
+    let action = gymclaw.tools.req_str_field("delivery", args, "action")?
+    match action {
+        "list" => run_deliveries(cx, args)?
+        "resolve" => run_delivery_resolve(cx, args)?
+        _ => fail gymclaw.error.domain("INVALID_ARGUMENTS", "delivery: unknown action '$action' (expected list or resolve)")
+    }
+}
+
+pub fn run_runtime(
+    cx: gymclaw.tools.Ctx,
+    args: std.json.Value,
+) -> std.json.Value needs { gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
+    let action = gymclaw.tools.req_str_field("runtime", args, "action")?
+    match action {
+        "pause" => run_runtime_pause(cx)?
+        "resume" => run_runtime_resume(cx, args)?
+        _ => fail gymclaw.error.domain("INVALID_ARGUMENTS", "runtime: unknown action '$action' (expected pause or resume)")
+    }
+}
+
+priv fn delivery_status_enum() -> std.json.Value {
+    gymclaw.json_util.obj_val([
+        ("type", gymclaw.json_util.str_val("string")),
+        ("enum", gymclaw.json_util.list_val([
+            gymclaw.json_util.str_val("PENDING"),
+            gymclaw.json_util.str_val("SENDING"),
+            gymclaw.json_util.str_val("SENT"),
+            gymclaw.json_util.str_val("UNKNOWN"),
+            gymclaw.json_util.str_val("CANCELLED"),
+        ])),
+        ("description", gymclaw.json_util.str_val("Only this status; default all.")),
+    ])
+}
+
+pub fn tools() -> Vec<gymclaw.tools.ToolDef> {
+    [
+        gymclaw.tools.ToolDef {
+            name: "delivery",
+            description: "Inspect proactive Telegram sends or settle an UNKNOWN delivery after the owner checked Telegram.",
+            listed: gymclaw.tools.Listed.Always,
+            schema: gymclaw.tools.schemas.require("delivery"),
+        },
+        gymclaw.tools.ToolDef {
+            name: "runtime",
+            description: "Pause reminders/planning ticks, or resume them (and toggle crowd polling with owner_asked: true).",
+            listed: gymclaw.tools.Listed.Always,
+            schema: gymclaw.tools.schemas.require("runtime"),
+        },
+        gymclaw.tools.ToolDef {
+            name: "deliveries",
+            description: "Proactive messages (reminders, briefings, alerts) and whether they reached Telegram, newest last (at most 30).",
+            listed: gymclaw.tools.Listed.Never,
+            schema: gymclaw.tools.schemas.require("deliveries"),
+        },
+        gymclaw.tools.ToolDef {
+            name: "delivery_resolve",
+            description: "Settle an UNKNOWN delivery after the owner checked Telegram.",
+            listed: gymclaw.tools.Listed.Never,
+            schema: gymclaw.tools.schemas.require("delivery_resolve"),
+        },
+        gymclaw.tools.ToolDef {
+            name: "runtime_status",
+            description: "Whether reminders and briefings are on, crowd-polling authority, open deliveries and the next reminder.",
+            listed: gymclaw.tools.Listed.Never,
+            schema: gymclaw.tools.schemas.require("runtime_status"),
+        },
+        gymclaw.tools.ToolDef {
+            name: "runtime_pause",
+            description: "Stop all reminders, briefings and planning ticks until the owner explicitly resumes.",
+            listed: gymclaw.tools.Listed.Never,
+            schema: gymclaw.tools.schemas.require("runtime_pause"),
+        },
+        gymclaw.tools.ToolDef {
+            name: "runtime_resume",
+            description: "Turn reminders, briefings and planning ticks back on (or toggle crowd polling). Needs the owner's explicit request.",
+            listed: gymclaw.tools.Listed.Never,
+            schema: gymclaw.tools.schemas.require("runtime_resume"),
+        },
+    ]
+}
+
+pub fn call_tool(
+    cx: gymclaw.tools.Ctx,
+    name: str,
+    args: std.json.Value,
+) -> Option<std.json.Value> needs { std.sys.Random, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
+    match name {
+        "delivery" => .Some(run_delivery(cx, args)?)
+        "runtime" => .Some(run_runtime(cx, args)?)
+        "deliveries" => .Some(run_deliveries(cx, args)?)
+        "delivery_resolve" => .Some(run_delivery_resolve(cx, args)?)
+        "runtime_status" => .Some(run_runtime_status(cx)?)
+        "runtime_pause" => .Some(run_runtime_pause(cx)?)
+        "runtime_resume" => .Some(run_runtime_resume(cx, args)?)
+        _ => .None
+    }
+}
+
+test "resume needs the owner" {
+    provide { std.sys.Host, gymclaw.db.sqlite.Sqlite3 } {
+        let db = gymclaw.db.test_db()?
+        defer db.close()
+        let _ = db.execute("INSERT INTO runtime_settings (id, recipient, enabled, crowd_polling_enabled) VALUES (1, '42', 1, 0)", [])?
+        let now = gymclaw.time.Ts.parse("2026-10-11T17:00:00+00:00", .None)?
+        let cx = gymclaw.tools.Ctx.new(db, now, "r", "/tmp", .Some("99"))
+
+        let paused = gymclaw.tools.call(mut cx, "runtime_pause", gymclaw.json_util.empty_obj())?
+        assert gymclaw.json_util.get_bool(paused, "enabled") == .Some(false)
+
+        let unapproved = try {
+            let _ = gymclaw.tools.call(mut cx, "runtime_resume", gymclaw.json_util.obj_val([("owner_asked", gymclaw.json_util.bool_val(false))]))?
+            ""
+        } catch {
+            e => e.code()
+        }
+        assert unapproved == "RUNTIME_NOT_APPROVED"
+
+        let resumed = gymclaw.tools.call(mut cx, "runtime_resume", gymclaw.json_util.obj_val([
+            ("owner_asked", gymclaw.json_util.bool_val(true)),
+            ("crowd_polling", gymclaw.json_util.bool_val(true)),
+        ]))?
+        assert gymclaw.json_util.get_bool(resumed, "enabled") == .Some(true)
+        assert gymclaw.json_util.get_bool(resumed, "crowd_polling_enabled") == .Some(true)
+
+        // Omitting crowd_polling leaves it on; passing false turns it off
+        let kept = gymclaw.tools.call(mut cx, "runtime_resume", gymclaw.json_util.obj_val([("owner_asked", gymclaw.json_util.bool_val(true))]))?
+        assert gymclaw.json_util.get_bool(kept, "crowd_polling_enabled") == .Some(true)
+
+        let off = gymclaw.tools.call(mut cx, "runtime_resume", gymclaw.json_util.obj_val([
+            ("owner_asked", gymclaw.json_util.bool_val(true)),
+            ("crowd_polling", gymclaw.json_util.bool_val(false)),
+        ]))?
+        assert gymclaw.json_util.get_bool(off, "crowd_polling_enabled") == .Some(false)
+
+        // Fresh DB without RuntimeSettings initializes from cx.recipient without reading env vars
+        let fresh = gymclaw.db.test_db()?
+        defer fresh.close()
+        let cx2 = gymclaw.tools.Ctx.new(fresh, now, "r", "/tmp", .Some("99"))
+        let created = gymclaw.tools.call(mut cx2, "runtime_resume", gymclaw.json_util.obj_val([("owner_asked", gymclaw.json_util.bool_val(true))]))?
+        assert gymclaw.json_util.get_bool(created, "enabled") == .Some(true)
+        let saved = get_runtime_settings(fresh)?
+        assert saved is .Some(s) && s.recipient == "99"
+    }
+}

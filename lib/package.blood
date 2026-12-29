@@ -1,0 +1,26 @@
+Package {
+    name: "gymclaw"
+    deps: [
+        Dep { name: "time", source: .Blood, caps: [.Fs] }
+        Dep { name: "regex", source: .Blood }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "http.tls", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+        Dep { name: "tls.io", source: .Blood, caps: [.Fs, .Net] }
+        Dep { name: "image", source: .Blood }
+    ]
+    test_deps: [
+        Dep { name: "verify", source: .Blood }
+    ]
+    ffi: Ffi {
+        symbols: ["sqlite3_*", "sqlite3session_*", "sqlite3changeset_*", "gymclaw_sqlite_*", "gymclaw_heif_*"]
+        common: Link {
+            c_sources: ["src/db/sqlite_shim.c", "src/providers/heif_shim.c"]
+            libs: ["sqlite3", "heif"]
+        }
+        macos: Link {
+            c_flags: ["-I/opt/homebrew/include"]
+            ld_flags: ["-L/opt/homebrew/lib"]
+        }
+    }
+}

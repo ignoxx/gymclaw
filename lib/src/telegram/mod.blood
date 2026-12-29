@@ -1,0 +1,722 @@
+/// Telegram Bot API types, update parsing, owner DM filtering, message splitting, and the
+/// `Telegram` service surface.
+namespace gymclaw.telegram
+
+/// Message effects Telegram plays when a message arrives: for moments worth celebrating, so keep them rare.
+pub const EFFECT_CONFETTI: str = "5046509860389126442"
+pub const EFFECT_FIRE: str = "5104841245755180586"
+
+/// Telegram Bot API message text limit (4096 UTF-16 code units; margin for formatting).
+pub const TEXT_LIMIT: u64 = 4000
+/// Telegram Bot API photo caption limit (1024 UTF-16 code units; margin for formatting).
+pub const CAPTION_LIMIT: u64 = 1000
+
+// Inline keyboard rows: `Vec<Vec<gymclaw.domain.view.Button>>`. Empty = no keyboard.
+
+/// Length in UTF-16 code units (how Telegram measures message and caption limits).
+pub fn utf16_len(text: str) -> u64 {
+    let units: u64 = 0
+    for c in text.chars() {
+        if c > 65535u32 {
+            units += 2
+        } else {
+            units += 1
+        }
+    }
+    units
+}
+
+priv fn char_utf16_len(c: u32) -> u64 {
+    if c > 65535u32 { 2 } else { 1 }
+}
+
+priv fn find_break(prefix: str, hard: u64) -> u64 {
+    let p = try {
+        let i = std.text.rfind(prefix, "\n\n")?
+        if i > 0 { Option<u64>.Some(i) } else { Option<u64>.None }
+    } catch {
+        _ => Option<u64>.None
+    }
+    if p is .Some(i) {
+        return i
+    }
+    let l = try {
+        let i = std.text.rfind(prefix, "\n")?
+        if i > 0 { Option<u64>.Some(i) } else { Option<u64>.None }
+    } catch {
+        _ => Option<u64>.None
+    }
+    if l is .Some(i) {
+        return i
+    }
+    let s = try {
+        let i = std.text.rfind(prefix, " ")?
+        if i > 0 { Option<u64>.Some(i) } else { Option<u64>.None }
+    } catch {
+        _ => Option<u64>.None
+    }
+    if s is .Some(i) {
+        return i
+    }
+    hard
+}
+
+priv fn trim_start_newlines(s: str) -> str {
+    let at: u64 = 0
+    while at < s.len() && (s.byte(at) == '\r' || s.byte(at) == '\n') {
+        at += 1
+    }
+    s[at..s.len()].clone()
+}
+
+priv fn trim_start_spaces(s: str) -> str {
+    let at: u64 = 0
+    while at < s.len() && s.byte(at) == ' ' {
+        at += 1
+    }
+    s[at..s.len()].clone()
+}
+
+/// Split `text` into chunks each at most `limit` UTF-16 code units, preferring paragraph (`\n\n`),
+/// line (`\n`), then word boundaries. Returns a single empty string for empty input.
+pub fn split_message(text: str, limit: u64) -> Vec<str> {
+    if limit == 0 || utf16_len(text) <= limit {
+        return [text.clone()]
+    }
+    let chunks: Vec<str> = []
+    let rest = text.clone()
+    while utf16_len(rest) > limit {
+        let units: u64 = 0
+        let hard: u64 = 0
+        let at: u64 = 0
+        while at < rest.len() {
+            let d = std.text.decode_char(rest, at)
+            let len16 = char_utf16_len(d.c)
+            if units + len16 > limit {
+                break
+            }
+            units += len16
+            at += d.len
+            hard = at
+        }
+        if hard == 0 && !rest.is_empty() {
+            // Single character exceeds limit; advance by one char to guarantee progress.
+            let d = std.text.decode_char(rest, 0)
+            hard = d.len
+        }
+        let prefix = rest[0..hard].clone()
+        let cut = find_break(prefix, hard)
+        let head = std.text.trim_end(rest[0..cut].clone())
+        if !head.is_empty() {
+            chunks.push(move head)
+        }
+        let after = rest[cut..rest.len()].clone()
+        if after.starts_with("\n") || after.starts_with("\r\n") {
+            rest = trim_start_newlines(after)
+        } else {
+            rest = trim_start_spaces(after)
+        }
+        if rest.is_empty() {
+            break
+        }
+    }
+    if !rest.is_empty() {
+        chunks.push(move rest)
+    }
+    if chunks.is_empty() {
+        chunks.push("")
+    }
+    chunks
+}
+
+/// Telegram's answer when the message we edit is gone (deleted by the owner or another step).
+pub fn is_gone(error: gymclaw.error.Error) -> bool {
+    let text = std.text.ascii_lower_str(error.message())
+    text.contains("message to edit not found")
+        || text.contains("message can't be edited")
+        || text.contains("message_id_invalid")
+        || text.contains("message to delete not found")
+}
+
+/// Telegram's answer to an edit that changes nothing ("message is not modified").
+pub fn is_noop(error: gymclaw.error.Error) -> bool {
+    error.message().contains("message is not modified")
+}
+
+/// The small Bot API surface the runtime and coach need; `client.BotTelegram` implements it over
+/// HTTPS and tests supply fakes.
+pub shareable service Telegram {
+    /// Send text (or a local photo with `text` as caption), with an optional animated effect
+    /// (`EFFECT_*`, private chats only). Returns the message id.
+    fn send(
+        chat: i64,
+        text: str,
+        photo: Option<str>,
+        buttons: Vec<Vec<gymclaw.domain.view.Button>>,
+        effect: Option<str>,
+    ) -> i64 fails { gymclaw.error.Error }
+    /// Replace text (or caption, for photo messages) and keyboard.
+    fn edit(chat: i64, message: i64, text: str, buttons: Vec<Vec<gymclaw.domain.view.Button>>, caption: bool) fails { gymclaw.error.Error }
+    /// Replace only the keyboard (empty removes it).
+    fn edit_buttons(chat: i64, message: i64, buttons: Vec<Vec<gymclaw.domain.view.Button>>) fails { gymclaw.error.Error }
+    fn remove(chat: i64, message: i64) fails { gymclaw.error.Error }
+    /// Pin (silently) or unpin a message.
+    fn pin(chat: i64, message: i64, pinned: bool) fails { gymclaw.error.Error }
+    /// Set one emoji reaction; `.None` clears ours.
+    fn react(chat: i64, message: i64, emoji: Option<str>) fails { gymclaw.error.Error }
+    fn typing(chat: i64) fails { gymclaw.error.Error }
+    fn answer_callback(callback_id: str, text: Option<str>) fails { gymclaw.error.Error }
+    /// Long-poll for updates after `offset` (single poller).
+    fn updates(offset: i64, timeout_secs: u64) -> Vec<Update> fails { gymclaw.error.Error }
+    /// Download a file the owner sent.
+    fn download(file_id: str) -> Vec<u8> fails { gymclaw.error.Error }
+}
+
+@derive(Eq, Show)
+pub struct User {
+    pub id: i64
+}
+
+pub fn User.from_json(v: std.json.Value) -> User fails { gymclaw.error.Error } {
+    let Some(id) = gymclaw.json_util.get_i64(v, "id") else {
+        fail gymclaw.error.json("telegram User missing id")
+    }
+    User { id }
+}
+
+@derive(Eq, Show)
+pub struct Chat {
+    pub id: i64
+    pub kind: str
+}
+
+pub fn Chat.from_json(v: std.json.Value) -> Chat fails { gymclaw.error.Error } {
+    let Some(id) = gymclaw.json_util.get_i64(v, "id") else {
+        fail gymclaw.error.json("telegram Chat missing id")
+    }
+    let Some(kind) = gymclaw.json_util.get_str(v, "type") else {
+        fail gymclaw.error.json("telegram Chat missing type")
+    }
+    Chat { id, kind }
+}
+
+@derive(Eq, Show)
+pub struct PhotoSize {
+    pub file_id: str
+    pub file_unique_id: str
+    pub width: i64
+}
+
+pub fn PhotoSize.from_json(v: std.json.Value) -> PhotoSize fails { gymclaw.error.Error } {
+    let Some(file_id) = gymclaw.json_util.get_str(v, "file_id") else {
+        fail gymclaw.error.json("telegram PhotoSize missing file_id")
+    }
+    let Some(file_unique_id) = gymclaw.json_util.get_str(v, "file_unique_id") else {
+        fail gymclaw.error.json("telegram PhotoSize missing file_unique_id")
+    }
+    let width = gymclaw.json_util.get_i64(v, "width") ?? 0
+    PhotoSize { file_id, file_unique_id, width }
+}
+
+@derive(Eq, Show)
+pub struct Document {
+    pub file_id: str
+    pub file_unique_id: str
+    pub file_name: Option<str>
+    pub mime_type: Option<str>
+}
+
+pub fn Document.from_json(v: std.json.Value) -> Document fails { gymclaw.error.Error } {
+    let Some(file_id) = gymclaw.json_util.get_str(v, "file_id") else {
+        fail gymclaw.error.json("telegram Document missing file_id")
+    }
+    let Some(file_unique_id) = gymclaw.json_util.get_str(v, "file_unique_id") else {
+        fail gymclaw.error.json("telegram Document missing file_unique_id")
+    }
+    let file_name = gymclaw.json_util.get_str(v, "file_name")
+    let mime_type = gymclaw.json_util.get_str(v, "mime_type")
+    Document { file_id, file_unique_id, file_name, mime_type }
+}
+
+/// A voice note or an audio file.
+@derive(Eq, Show)
+pub struct Audio {
+    pub file_id: str
+    pub duration: i64
+    pub mime_type: Option<str>
+}
+
+pub fn Audio.from_json(v: std.json.Value) -> Audio fails { gymclaw.error.Error } {
+    let Some(file_id) = gymclaw.json_util.get_str(v, "file_id") else {
+        fail gymclaw.error.json("telegram Audio missing file_id")
+    }
+    let duration = gymclaw.json_util.get_i64(v, "duration") ?? 0
+    let mime_type = gymclaw.json_util.get_str(v, "mime_type")
+    Audio { file_id, duration, mime_type }
+}
+
+/// One reaction; only emoji ones carry `emoji` (custom emoji and paid stars don't).
+@derive(Eq, Show)
+pub struct Reaction {
+    pub emoji: Option<str>
+}
+
+pub fn Reaction.from_json(v: std.json.Value) -> Reaction {
+    Reaction { emoji: gymclaw.json_util.get_str(v, "emoji") }
+}
+
+/// The owner changed their reactions on a message: `new_reaction` is the full set now.
+@derive(Eq, Show)
+pub struct MessageReaction {
+    pub chat: Chat
+    pub message_id: i64
+    pub user: Option<User>
+    pub new_reaction: Vec<Reaction>
+}
+
+pub fn MessageReaction.from_json(v: std.json.Value) -> MessageReaction fails { gymclaw.error.Error } {
+    let Some(chat_v) = v.get_view("chat") else {
+        fail gymclaw.error.json("telegram MessageReaction missing chat")
+    }
+    let chat = Chat.from_json(chat_v.to_owned())?
+    let Some(message_id) = gymclaw.json_util.get_i64(v, "message_id") else {
+        fail gymclaw.error.json("telegram MessageReaction missing message_id")
+    }
+    let user: Option<User> = match v.get_view("user") {
+        .Some(uv) => {
+            match uv {
+                .Null => .None
+                _ => .Some(User.from_json(uv.to_owned())?)
+            }
+        }
+        .None => .None
+    }
+    let new_reaction: Vec<Reaction> = []
+    if v.get_view("new_reaction") is .Some(rv) {
+        match rv {
+            .List { items } => {
+                for i in 0..items.len() {
+                    new_reaction.push(Reaction.from_json(items[i].clone()))
+                }
+            }
+            _ => {}
+        }
+    }
+    MessageReaction { chat, message_id, user, new_reaction }
+}
+
+@derive(Eq, Show)
+pub struct Message {
+    pub message_id: i64
+    pub from: Option<User>
+    pub chat: Chat
+    pub text: Option<str>
+    pub caption: Option<str>
+    pub photo: Option<Vec<PhotoSize>>
+    pub document: Option<Document>
+    pub voice: Option<Audio>
+    pub audio: Option<Audio>
+    /// The message this one replies to (Telegram "Reply"), as Telegram has it now.
+    pub reply_to_message: Option<Box<Message>>
+    /// Set on every photo of an album: Telegram sends each as its own message, about a second apart.
+    pub media_group_id: Option<str>
+}
+
+/// Text or photo caption.
+pub fn Message.body(m: Message) -> Option<str> {
+    if m.text is .Some(t) {
+        .Some(t.clone())
+    } else if m.caption is .Some(c) {
+        .Some(c.clone())
+    } else {
+        .None
+    }
+}
+
+pub fn Message.from_json(v: std.json.Value) -> Message fails { gymclaw.error.Error } {
+    let Some(message_id) = gymclaw.json_util.get_i64(v, "message_id") else {
+        fail gymclaw.error.json("telegram Message missing message_id")
+    }
+    let Some(chat_v) = v.get_view("chat") else {
+        fail gymclaw.error.json("telegram Message missing chat")
+    }
+    let chat = Chat.from_json(chat_v.to_owned())?
+    let from: Option<User> = match v.get_view("from") {
+        .Some(uv) => {
+            match uv {
+                .Null => .None
+                _ => .Some(User.from_json(uv.to_owned())?)
+            }
+        }
+        .None => .None
+    }
+    let text = gymclaw.json_util.get_str(v, "text")
+    let caption = gymclaw.json_util.get_str(v, "caption")
+    let photo: Option<Vec<PhotoSize>> = match v.get_view("photo") {
+        .Some(pv) => {
+            match pv {
+                .List { items } => {
+                    let list: Vec<PhotoSize> = []
+                    for i in 0..items.len() {
+                        list.push(PhotoSize.from_json(items[i].clone())?)
+                    }
+                    .Some(move list)
+                }
+                _ => .None
+            }
+        }
+        .None => .None
+    }
+    let document: Option<Document> = match v.get_view("document") {
+        .Some(dv) => {
+            match dv {
+                .Null => .None
+                _ => .Some(Document.from_json(dv.to_owned())?)
+            }
+        }
+        .None => .None
+    }
+    let voice: Option<Audio> = match v.get_view("voice") {
+        .Some(vv) => {
+            match vv {
+                .Null => .None
+                _ => .Some(Audio.from_json(vv.to_owned())?)
+            }
+        }
+        .None => .None
+    }
+    let audio: Option<Audio> = match v.get_view("audio") {
+        .Some(av) => {
+            match av {
+                .Null => .None
+                _ => .Some(Audio.from_json(av.to_owned())?)
+            }
+        }
+        .None => .None
+    }
+    let reply_to_message: Option<Box<Message>> = match v.get_view("reply_to_message") {
+        .Some(rv) => {
+            match rv {
+                .Null => .None
+                _ => {
+                    let inner = Message.from_json(rv.to_owned())?
+                    .Some(Box.new(move inner))
+                }
+            }
+        }
+        .None => .None
+    }
+    let media_group_id = gymclaw.json_util.get_str(v, "media_group_id")
+    Message {
+        message_id,
+        from,
+        chat,
+        text,
+        caption,
+        photo,
+        document,
+        voice,
+        audio,
+        reply_to_message,
+        media_group_id,
+    }
+}
+
+@derive(Eq, Show)
+pub struct CallbackQuery {
+    pub id: str
+    pub from: User
+    pub message: Option<Message>
+    pub data: Option<str>
+}
+
+pub fn CallbackQuery.from_json(v: std.json.Value) -> CallbackQuery fails { gymclaw.error.Error } {
+    let Some(id) = gymclaw.json_util.get_str(v, "id") else {
+        fail gymclaw.error.json("telegram CallbackQuery missing id")
+    }
+    let Some(from_v) = v.get_view("from") else {
+        fail gymclaw.error.json("telegram CallbackQuery missing from")
+    }
+    let from = User.from_json(from_v.to_owned())?
+    let message: Option<Message> = match v.get_view("message") {
+        .Some(mv) => {
+            match mv {
+                .Null => .None
+                _ => .Some(Message.from_json(mv.to_owned())?)
+            }
+        }
+        .None => .None
+    }
+    let data = gymclaw.json_util.get_str(v, "data")
+    CallbackQuery { id, from, message, data }
+}
+
+@derive(Eq, Show)
+pub struct Update {
+    pub update_id: i64
+    pub message: Option<Message>
+    pub callback_query: Option<CallbackQuery>
+    pub message_reaction: Option<MessageReaction>
+}
+
+pub fn Update.from_json(v: std.json.Value) -> Update fails { gymclaw.error.Error } {
+    let Some(update_id) = gymclaw.json_util.get_i64(v, "update_id") else {
+        fail gymclaw.error.json("telegram Update missing update_id")
+    }
+    let message: Option<Message> = match v.get_view("message") {
+        .Some(mv) => {
+            match mv {
+                .Null => .None
+                _ => .Some(Message.from_json(mv.to_owned())?)
+            }
+        }
+        .None => .None
+    }
+    let callback_query: Option<CallbackQuery> = match v.get_view("callback_query") {
+        .Some(cv) => {
+            match cv {
+                .Null => .None
+                _ => .Some(CallbackQuery.from_json(cv.to_owned())?)
+            }
+        }
+        .None => .None
+    }
+    let message_reaction: Option<MessageReaction> = match v.get_view("message_reaction") {
+        .Some(rv) => {
+            match rv {
+                .Null => .None
+                _ => .Some(MessageReaction.from_json(rv.to_owned())?)
+            }
+        }
+        .None => .None
+    }
+    Update { update_id, message, callback_query, message_reaction }
+}
+
+pub fn parse_updates_json(v: std.json.Value) -> Vec<Update> fails { gymclaw.error.Error } {
+    let out: Vec<Update> = []
+    match v {
+        .List { items } => {
+            for i in 0..items.len() {
+                out.push(Update.from_json(items[i].clone())?)
+            }
+        }
+        _ => fail gymclaw.error.json("telegram getUpdates result is not a JSON array")
+    }
+    out
+}
+
+/// Telegram user id for a private DM update (message, callback query, or reaction), or `.None`
+/// for group chats, channel posts, or updates without a matching sender.
+pub fn Update.dm_user_id(u: Update) -> Option<i64> {
+    if u.callback_query is .Some(q) {
+        let chat_ok = match q.message {
+            .Some(m) => m.chat.kind == "private" && m.chat.id == q.from.id
+            .None => true
+        }
+        return if chat_ok { .Some(q.from.id) } else { .None }
+    }
+    if u.message_reaction is .Some(r) {
+        let Some(user) = r.user else { return .None }
+        return if r.chat.kind == "private" && r.chat.id == user.id { .Some(user.id) } else { .None }
+    }
+    let Some(m) = u.message else { return .None }
+    let Some(from) = m.from else { return .None }
+    if m.chat.kind == "private" && m.chat.id == from.id { .Some(from.id) } else { .None }
+}
+
+/// True iff this update is a private DM from `owner_id`.
+pub fn Update.is_owner_dm(u: Update, owner_id: i64) -> bool {
+    u.dm_user_id() == .Some(owner_id)
+}
+
+/// An image the owner sent, saved under `data/media` (originals keep EXIF for scale backfill).
+@derive(Eq, Show)
+pub struct Media {
+    pub path: str
+    pub mime: str
+}
+
+priv fn make_test_msg(chat_id: i64, kind: str, from_id: Option<i64>) -> Message {
+    let from: Option<User> = match from_id {
+        .Some(id) => .Some(User { id })
+        .None => .None
+    }
+    Message {
+        message_id: 1,
+        from,
+        chat: Chat { id: chat_id, kind: kind.clone() },
+        text: .Some("hi"),
+        caption: .None,
+        photo: .None,
+        document: .None,
+        voice: .None,
+        audio: .None,
+        reply_to_message: .None,
+        media_group_id: .None,
+    }
+}
+
+test "dm_user_id extracts private sender and ignores groups" {
+    let dm = Update {
+        update_id: 1,
+        message: .Some(make_test_msg(42, "private", .Some(42))),
+        callback_query: .None,
+        message_reaction: .None,
+    }
+    assert dm.dm_user_id() == .Some(42)
+    assert dm.is_owner_dm(42)
+    assert !dm.is_owner_dm(99)
+
+    let group = Update {
+        update_id: 2,
+        message: .Some(make_test_msg(-100, "supergroup", .Some(42))),
+        callback_query: .None,
+        message_reaction: .None,
+    }
+    assert group.dm_user_id() is .None
+
+    let cb_ok = Update {
+        update_id: 3,
+        message: .None,
+        callback_query: .Some(CallbackQuery {
+            id: "c1",
+            from: User { id: 42 },
+            message: .Some(make_test_msg(42, "private", .Some(99))),
+            data: .None,
+        }),
+        message_reaction: .None,
+    }
+    assert cb_ok.dm_user_id() == .Some(42)
+
+    let cb_group = Update {
+        update_id: 4,
+        message: .None,
+        callback_query: .Some(CallbackQuery {
+            id: "c2",
+            from: User { id: 42 },
+            message: .Some(make_test_msg(-100, "group", .Some(99))),
+            data: .None,
+        }),
+        message_reaction: .None,
+    }
+    assert cb_group.dm_user_id() is .None
+
+    let react = Update {
+        update_id: 5,
+        message: .None,
+        callback_query: .None,
+        message_reaction: .Some(MessageReaction {
+            chat: Chat { id: 42, kind: "private" },
+            message_id: 1,
+            user: .Some(User { id: 42 }),
+            new_reaction: [],
+        }),
+    }
+    assert react.dm_user_id() == .Some(42)
+}
+
+test "split_message respects utf16 limit and prefers breaks" {
+    assert split_message("short", 100) == ["short"]
+    assert split_message("para one\n\npara two", 12) == ["para one", "para two"]
+    assert split_message("line one\nline two", 10) == ["line one", "line two"]
+    assert split_message("hello world again", 12) == ["hello world", "again"]
+
+    // Emoji are multi-code-unit in UTF-16: "🏋️" is U+1F3CB (2 units) + U+FE0F (1 unit) = 3 units.
+    let emojis = std.text.repeat("🏋️", 10)
+    assert utf16_len(emojis) == 30
+    let parts = split_message(emojis, 10)
+    assert parts.len() >= 3
+    let joined = ""
+    for p in parts {
+        assert utf16_len(p) <= 10
+        joined.push(p)
+    }
+    assert joined == emojis
+
+    // Whitespace-only input over the limit never returns an empty vec.
+    assert split_message(std.text.repeat(" ", 20), 10) == [""]
+}
+
+test "update json parsing extracts photo voice reaction and reply" {
+    let raw = """
+    [
+      {
+        "update_id": 101,
+        "message": {
+          "message_id": 7,
+          "from": {"id": 42},
+          "chat": {"id": 42, "type": "private"},
+          "caption": "scale photo",
+          "photo": [
+            {"file_id": "p1", "file_unique_id": "u1", "width": 90},
+            {"file_id": "p2", "file_unique_id": "u2", "width": 800}
+          ],
+          "voice": {"file_id": "v1", "duration": 5, "mime_type": "audio/ogg"},
+          "media_group_id": "mg1",
+          "reply_to_message": {
+            "message_id": 6,
+            "chat": {"id": 42, "type": "private"},
+            "text": "Bench 3x8"
+          }
+        }
+      },
+      {
+        "update_id": 102,
+        "callback_query": {
+          "id": "cb1",
+          "from": {"id": 42},
+          "message": {"message_id": 8, "chat": {"id": 42, "type": "private"}, "text": "card"},
+          "data": "gc:log:abcd1234:40:10"
+        }
+      },
+      {
+        "update_id": 103,
+        "message_reaction": {
+          "chat": {"id": 42, "type": "private"},
+          "message_id": 8,
+          "user": {"id": 42},
+          "new_reaction": [{"type": "emoji", "emoji": "🔥"}]
+        }
+      }
+    ]
+    """
+    let parsed = gymclaw.json_util.parse(raw)?
+    let updates = parse_updates_json(parsed)?
+    assert updates.len() == 3
+
+    let u0 = updates[0].clone()
+    assert u0.dm_user_id() == .Some(42)
+    let Some(m0) = u0.message else { assert false; return }
+    assert m0.body() == .Some("scale photo")
+    assert m0.media_group_id == .Some("mg1")
+    let Some(photos) = m0.photo else { assert false; return }
+    assert photos.len() == 2
+    assert photos[1].file_id == "p2"
+    assert photos[1].width == 800
+    let Some(voice) = m0.voice else { assert false; return }
+    assert voice.file_id == "v1"
+    assert voice.duration == 5
+    let Some(reply) = m0.reply_to_message else { assert false; return }
+    assert reply.get().message_id == 6
+    assert reply.get().text == .Some("Bench 3x8")
+
+    let u1 = updates[1].clone()
+    assert u1.dm_user_id() == .Some(42)
+    let Some(cb) = u1.callback_query else { assert false; return }
+    assert cb.data == .Some("gc:log:abcd1234:40:10")
+
+    let u2 = updates[2].clone()
+    assert u2.dm_user_id() == .Some(42)
+    let Some(mr) = u2.message_reaction else { assert false; return }
+    assert mr.new_reaction.len() == 1
+    assert mr.new_reaction[0].emoji == .Some("🔥")
+}
+
+test "is_gone and is_noop" {
+    assert is_gone(gymclaw.error.telegram("editMessageText", 400u16, "Bad Request: message to edit not found", .None))
+    assert is_gone(gymclaw.error.telegram("deleteMessage", 400u16, "Bad Request: message to delete not found", .None))
+    assert is_gone(gymclaw.error.telegram("editMessageText", 400u16, "MESSAGE_ID_INVALID", .None))
+    assert !is_gone(gymclaw.error.telegram("editMessageText", 400u16, "message is not modified", .None))
+    assert is_noop(gymclaw.error.telegram("editMessageText", 400u16, "Bad Request: message is not modified", .None))
+}

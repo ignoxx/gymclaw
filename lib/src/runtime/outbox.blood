@@ -1,0 +1,1569 @@
+/// Outbox: every proactive owner message is a `notification_delivery` row committed before the send.
+///
+/// PENDING -> claim SENDING (committed, no network under the write lock) -> send -> SENT with the
+/// Telegram message id. Ambiguous send errors (network, timeout, 5xx) -> UNKNOWN plus a
+/// `notifications.delivery_unknown` event, never retried automatically: Telegram has no idempotent
+/// send, so the owner checks and resolves. Definitive 4xx rejections were not sent: 429 (rate limit)
+/// and 401/404 (bad credentials) return the row to PENDING; 403 (bot blocked) cancels it; other 4xx
+/// (such as 400) cancel the delivery without acknowledging its source event and record a
+/// `notifications.delivery_failed` open issue.
+/// Once a resend would no longer go out (`settle_unknown`), it closes itself without asking.
+namespace gymclaw.runtime.outbox
+
+@derive(Eq, Show)
+pub struct Authority {
+    pub configured: bool
+    pub enabled: bool
+    pub template_id: Option<str>
+    pub crowd_polling_enabled: bool
+}
+
+/// "on", "paused" or "not set up" (no `runtime_resume` yet).
+pub fn Authority.state(a: Authority) -> str {
+    if a.enabled {
+        "on"
+    } else if a.configured {
+        "paused"
+    } else {
+        "not set up"
+    }
+}
+
+pub fn Authority.to_json(a: Authority) -> std.json.Value {
+    gymclaw.json_util.obj_val([
+        ("configured", gymclaw.json_util.bool_val(a.configured)),
+        ("enabled", gymclaw.json_util.bool_val(a.enabled)),
+        ("template_id", gymclaw.json_util.opt_str_val(a.template_id)),
+        ("crowd_polling_enabled", gymclaw.json_util.bool_val(a.crowd_polling_enabled)),
+    ])
+}
+
+/// The first template of the owner's confirmed split: what default drafts start from.
+priv fn planning_template(
+    db: gymclaw.db.sqlite.Connection,
+) -> Option<str> needs { gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
+    let Some(row) = db.query_opt("SELECT split_json FROM onboarding_state WHERE id = 1", [])? else {
+        return .None
+    }
+    let val = row.get_json(0)?
+    match val {
+        .List { items } => {
+            if items.len() == 0 {
+                .None
+            } else {
+                match items[0] {
+                    .Str(s) => .Some(s.clone())
+                    _ => .None
+                }
+            }
+        }
+        _ => .None
+    }
+}
+
+priv fn get_runtime_settings(
+    db: gymclaw.db.sqlite.Connection,
+) -> Option<gymclaw.db.models.RuntimeSettings> needs { gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
+    let Some(r) = db.query_opt(
+        "SELECT id, recipient, enabled, crowd_polling_enabled FROM runtime_settings WHERE id = 1",
+        [],
+    )? else {
+        return .None
+    }
+    .Some(gymclaw.db.models.RuntimeSettings {
+        id: r.get_i64(0)?,
+        recipient: r.get_str(1)?,
+        enabled: r.get_bool(2)?,
+        crowd_polling_enabled: r.get_bool(3)?,
+    })
+}
+
+/// What the runtime may do: send (enabled), plan with which template, poll the gym.
+pub fn runtime_authority(
+    db: gymclaw.db.sqlite.Connection,
+) -> Authority needs { gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
+    let tpl = planning_template(db)?
+    let Some(settings) = get_runtime_settings(db)? else {
+        return Authority {
+            configured: false,
+            enabled: false,
+            template_id: tpl,
+            crowd_polling_enabled: false,
+        }
+    }
+    Authority {
+        configured: true,
+        enabled: settings.enabled,
+        template_id: tpl,
+        crowd_polling_enabled: settings.crowd_polling_enabled,
+    }
+}
+
+priv const DELIVERY_COLS: str = "id, notification_job_id, agent_event_id, recipient, message, result_json, status, created_at, handled_at, external_message_id"
+priv const JOB_COLS: str = "id, kind, workout_session_id, planned_session_id, set_log_id, due_at, status, payload_json, handled_at"
+priv const EVENT_COLS: str = "id, type, created_at, payload_json, handled_at, correlation_id"
+priv const PLANNED_COLS: str = "id, week_id, workout_template_id, workout_plan_json, status, planned_start_at, planned_end_at, prep_start_at, leave_home_at, user_locked, source_revision, created_at, updated_at, follows_session_id"
+priv const WORKOUT_COLS: str = "id, planned_session_id, template_id, template_snapshot, last_action_at, started_at, started_by_button, completed_at, status, initial_eta, final_eta, actual_duration_seconds, crowd_feedback, waited_for_equipment_count"
+
+priv fn delivery_from_row(r: gymclaw.db.sqlite.Row) -> gymclaw.db.models.NotificationDelivery fails { gymclaw.error.Error } {
+    gymclaw.db.models.NotificationDelivery {
+        id: r.get_str(0)?,
+        notification_job_id: r.get_opt_str(1)?,
+        agent_event_id: r.get_opt_str(2)?,
+        recipient: r.get_str(3)?,
+        message: r.get_str(4)?,
+        result_json: r.get_json(5)?,
+        status: gymclaw.db.models.DeliveryStatus.parse(r.get_str(6)?)?,
+        created_at: r.get_ts(7)?,
+        handled_at: r.get_opt_ts(8)?,
+        external_message_id: r.get_opt_str(9)?,
+    }
+}
+
+priv fn get_delivery(
+    db: gymclaw.db.sqlite.Connection,
+    id: str,
+) -> Option<gymclaw.db.models.NotificationDelivery> needs { gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
+    let Some(r) = db.query_opt(
+        "SELECT $DELIVERY_COLS FROM notification_delivery WHERE id = ?1",
+        [gymclaw.db.sqlite.val_text(id)],
+    )? else {
+        return .None
+    }
+    .Some(delivery_from_row(r)?)
+}
+
+priv fn insert_delivery(
+    db: gymclaw.db.sqlite.Connection,
+    row: gymclaw.db.models.NotificationDelivery,
+) needs { gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
+    let _ = db.execute(
+        "INSERT INTO notification_delivery (id, notification_job_id, agent_event_id, recipient, message, result_json, status, created_at, handled_at, external_message_id) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+        [
+            gymclaw.db.sqlite.val_text(row.id),
+            gymclaw.db.sqlite.val_opt_text(row.notification_job_id),
+            gymclaw.db.sqlite.val_opt_text(row.agent_event_id),
+            gymclaw.db.sqlite.val_text(row.recipient),
+            gymclaw.db.sqlite.val_text(row.message),
+            gymclaw.db.sqlite.val_text(row.result_json.encode()),
+            gymclaw.db.sqlite.val_text(row.status.as_str()),
+            gymclaw.db.sqlite.val_ts(row.created_at),
+            gymclaw.db.sqlite.val_opt_ts(row.handled_at),
+            gymclaw.db.sqlite.val_opt_text(row.external_message_id),
+        ],
+    )?
+}
+
+priv fn update_delivery(
+    db: gymclaw.db.sqlite.Connection,
+    row: gymclaw.db.models.NotificationDelivery,
+) needs { gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
+    let _ = db.execute(
+        "UPDATE notification_delivery SET status = ?2, handled_at = ?3, external_message_id = ?4 WHERE id = ?1",
+        [
+            gymclaw.db.sqlite.val_text(row.id),
+            gymclaw.db.sqlite.val_text(row.status.as_str()),
+            gymclaw.db.sqlite.val_opt_ts(row.handled_at),
+            gymclaw.db.sqlite.val_opt_text(row.external_message_id),
+        ],
+    )?
+}
+
+priv fn job_from_row(r: gymclaw.db.sqlite.Row) -> gymclaw.db.models.NotificationJob fails { gymclaw.error.Error } {
+    gymclaw.db.models.NotificationJob {
+        id: r.get_str(0)?,
+        kind: gymclaw.db.models.JobKind.parse(r.get_str(1)?)?,
+        workout_session_id: r.get_opt_str(2)?,
+        planned_session_id: r.get_opt_str(3)?,
+        set_log_id: r.get_opt_str(4)?,
+        due_at: r.get_ts(5)?,
+        status: gymclaw.db.models.JobStatus.parse(r.get_str(6)?)?,
+        payload_json: r.get_json(7)?,
+        handled_at: r.get_opt_ts(8)?,
+    }
+}
+
+priv fn get_job(
+    db: gymclaw.db.sqlite.Connection,
+    id: str,
+) -> Option<gymclaw.db.models.NotificationJob> needs { gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
+    let Some(r) = db.query_opt(
+        "SELECT $JOB_COLS FROM notification_job WHERE id = ?1",
+        [gymclaw.db.sqlite.val_text(id)],
+    )? else {
+        return .None
+    }
+    .Some(job_from_row(r)?)
+}
+
+priv fn get_event(
+    db: gymclaw.db.sqlite.Connection,
+    id: str,
+) -> Option<gymclaw.db.models.AgentEvent> needs { gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
+    let Some(r) = db.query_opt(
+        "SELECT $EVENT_COLS FROM agent_event WHERE id = ?1",
+        [gymclaw.db.sqlite.val_text(id)],
+    )? else {
+        return .None
+    }
+    .Some(gymclaw.db.models.AgentEvent {
+        id: r.get_str(0)?,
+        kind: r.get_str(1)?,
+        created_at: r.get_ts(2)?,
+        payload_json: r.get_json(3)?,
+        handled_at: r.get_opt_ts(4)?,
+        correlation_id: r.get_opt_str(5)?,
+    })
+}
+
+priv fn get_planned(
+    db: gymclaw.db.sqlite.Connection,
+    id: str,
+) -> Option<gymclaw.db.models.PlannedSession> needs { gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
+    let Some(r) = db.query_opt(
+        "SELECT $PLANNED_COLS FROM planned_session WHERE id = ?1",
+        [gymclaw.db.sqlite.val_text(id)],
+    )? else {
+        return .None
+    }
+    .Some(gymclaw.db.models.PlannedSession {
+        id: r.get_str(0)?,
+        week_id: r.get_str(1)?,
+        workout_template_id: r.get_opt_str(2)?,
+        workout_plan_json: r.get_json(3)?,
+        status: gymclaw.db.models.SessionStatus.parse(r.get_str(4)?)?,
+        planned_start_at: r.get_ts(5)?,
+        planned_end_at: r.get_ts(6)?,
+        prep_start_at: r.get_ts(7)?,
+        leave_home_at: r.get_ts(8)?,
+        user_locked: r.get_bool(9)?,
+        source_revision: r.get_i64(10)?,
+        created_at: r.get_ts(11)?,
+        updated_at: r.get_ts(12)?,
+        follows_session_id: r.get_opt_str(13)?,
+    })
+}
+
+priv fn get_workout(
+    db: gymclaw.db.sqlite.Connection,
+    id: str,
+) -> Option<gymclaw.db.models.WorkoutSession> needs { gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
+    let Some(r) = db.query_opt(
+        "SELECT $WORKOUT_COLS FROM workout_session WHERE id = ?1",
+        [gymclaw.db.sqlite.val_text(id)],
+    )? else {
+        return .None
+    }
+    .Some(gymclaw.db.models.WorkoutSession {
+        id: r.get_str(0)?,
+        planned_session_id: r.get_opt_str(1)?,
+        template_id: r.get_opt_str(2)?,
+        template_snapshot: r.get_json(3)?,
+        last_action_at: r.get_opt_ts(4)?,
+        started_at: r.get_opt_ts(5)?,
+        started_by_button: r.get_bool(6)?,
+        completed_at: r.get_opt_ts(7)?,
+        status: gymclaw.db.models.WorkoutStatus.parse(r.get_str(8)?)?,
+        initial_eta: r.get_opt_ts(9)?,
+        final_eta: r.get_opt_ts(10)?,
+        actual_duration_seconds: r.get_opt_i64(11)?,
+        crowd_feedback: r.get_opt_str(12)?,
+        waited_for_equipment_count: r.get_i64(13)?,
+    })
+}
+
+priv fn json_field_encoded(v: std.json.Value, key: str) -> Option<str> {
+    match v.get_view(key) {
+        .Some(inner) => .Some(inner.to_owned().encode())
+        .None => .None
+    }
+}
+
+/// Why a reminder/rest job (or its queued delivery) should no longer reach the owner.
+priv fn stale_reason(
+    db: gymclaw.db.sqlite.Connection,
+    job: gymclaw.db.models.NotificationJob,
+    now: gymclaw.time.Ts,
+    delivery: Option<gymclaw.db.models.NotificationDelivery>,
+) -> Option<str> needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
+    if job.status == gymclaw.db.models.JobStatus.Cancelled {
+        return .Some("cancelled")
+    }
+    if job.kind == gymclaw.db.models.JobKind.Rest {
+        let end_us = gymclaw.time.Ts { ns: now.ns + gymclaw.time.NS_PER_US }
+        if !gymclaw.domain.availability.blocks(db, now, end_us)?.is_empty() {
+            return .Some("availability_override")
+        }
+        let workout_opt: Option<gymclaw.db.models.WorkoutSession> = match job.workout_session_id {
+            .Some(id) => get_workout(db, id)?
+            .None => .None
+        }
+        let Some(w) = workout_opt else {
+            return .Some("workout_finished")
+        }
+        if w.status == gymclaw.db.models.WorkoutStatus.WorkoutComplete
+            || w.status == gymclaw.db.models.WorkoutStatus.PlanUpdated
+        {
+            return .Some("workout_finished")
+        }
+        if delivery is .Some(deliv) {
+            let actual = gymclaw.domain.workout.current(db, w.id, now)?
+            let expected = match deliv.result_json.get_view("data") {
+                .Some(d) => d.to_owned()
+                .None => gymclaw.json_util.null_val()
+            }
+            let keys: Vec<str> = ["status", "active_exercise", "queue", "rest_job"]
+            let moved = false
+            for k in keys {
+                if json_field_encoded(actual, k) != json_field_encoded(expected, k) {
+                    moved = true
+                    break
+                }
+            }
+            if w.last_action_at != job.handled_at || moved {
+                return .Some("workout_advanced")
+            }
+        }
+    } else {
+        let planned_opt: Option<gymclaw.db.models.PlannedSession> = match job.planned_session_id {
+            .Some(id) => get_planned(db, id)?
+            .None => .None
+        }
+        let Some(planned) = planned_opt else {
+            return .Some("plan_changed")
+        }
+        let rev_ok = planned.status == gymclaw.db.models.SessionStatus.Committed
+            && gymclaw.json_util.get_i64(job.payload_json, "revision") == .Some(planned.source_revision)
+        if !rev_ok {
+            return .Some("plan_changed")
+        }
+        if gymclaw.domain.availability.session_blocked(db, planned)? {
+            return .Some("availability_override")
+        }
+        if now.ns > job.due_at.mins(15).ns {
+            return .Some("reminder_expired")
+        }
+    }
+    .None
+}
+
+/// Why a queued proactive message (briefing, nudge, alert) no longer applies.
+priv fn event_stale_reason(
+    db: gymclaw.db.sqlite.Connection,
+    row: gymclaw.db.models.NotificationDelivery,
+    now: gymclaw.time.Ts,
+) -> Option<str> needs { gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
+    if now.ns > row.created_at.hours(24).ns {
+        return .Some("event_message_expired")
+    }
+    let event_opt: Option<gymclaw.db.models.AgentEvent> = match row.agent_event_id {
+        .Some(id) => get_event(db, id)?
+        .None => .None
+    }
+    if event_opt is .Some(event) {
+        if event.kind == "planning.no_show" {
+            let planned_opt: Option<gymclaw.db.models.PlannedSession> = match gymclaw.json_util.get_str(event.payload_json, "session_id") {
+                .Some(id) => get_planned(db, id)?
+                .None => .None
+            }
+            let open = match planned_opt {
+                .Some(p) => {
+                    p.status == gymclaw.db.models.SessionStatus.Committed
+                        && p.planned_end_at.ns > now.ns
+                        && gymclaw.json_util.get_str(event.payload_json, "start") == .Some(p.planned_start_at.iso())
+                }
+                .None => false
+            }
+            if !open {
+                return .Some("session_resolved")
+            }
+        }
+    }
+    .None
+}
+
+/// The delivery as tools and the CLI show it.
+pub fn delivery_data(row: gymclaw.db.models.NotificationDelivery) -> std.json.Value {
+    let handled_val = match row.handled_at {
+        .Some(ts) => gymclaw.json_util.str_val(ts.iso())
+        .None => gymclaw.json_util.null_val()
+    }
+    gymclaw.json_util.obj_val([
+        ("id", gymclaw.json_util.str_val(row.id)),
+        ("job_id", gymclaw.json_util.opt_str_val(row.notification_job_id)),
+        ("status", gymclaw.json_util.str_val(row.status.as_str())),
+        ("created_at", gymclaw.json_util.str_val(row.created_at.iso())),
+        ("handled_at", handled_val),
+        ("external_message_id", gymclaw.json_util.opt_str_val(row.external_message_id)),
+        ("event_id", gymclaw.json_util.opt_str_val(row.agent_event_id)),
+    ])
+}
+
+/// Mark the event a delivery was sent for handled: the owner has it, or it no longer applies.
+priv fn acknowledge_delivery_event(
+    db: gymclaw.db.sqlite.Connection,
+    row: gymclaw.db.models.NotificationDelivery,
+    now: gymclaw.time.Ts,
+) needs { gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
+    if row.agent_event_id is .Some(id) {
+        let _ = db.execute(
+            "UPDATE agent_event SET handled_at = ?1 WHERE id = ?2",
+            [gymclaw.db.sqlite.val_ts(now), gymclaw.db.sqlite.val_text(id)],
+        )?
+    }
+}
+
+priv fn new_delivery(
+    job_id: Option<str>,
+    event_id: Option<str>,
+    recipient: str,
+    message: str,
+    result: std.json.Value,
+    now: gymclaw.time.Ts,
+) -> gymclaw.db.models.NotificationDelivery needs { std.sys.Random } {
+    gymclaw.db.models.NotificationDelivery {
+        id: gymclaw.db.new_id(),
+        notification_job_id: job_id.clone(),
+        agent_event_id: event_id.clone(),
+        recipient: recipient.clone(),
+        message: message.clone(),
+        result_json: result.clone(),
+        status: gymclaw.db.models.DeliveryStatus.Pending,
+        created_at: now,
+        handled_at: .None,
+        external_message_id: .None,
+    }
+}
+
+/// Advance a due job and queue its exact message in the same transaction. Returns the delivery id to
+/// send (the existing one on a retry), or `.None` when the job is stale or has nothing to say.
+pub fn prepare_notification(
+    db: gymclaw.db.sqlite.Connection,
+    job_id: str,
+    now: gymclaw.time.Ts,
+    recipient: str,
+) -> Option<str> needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
+    let Some(job) = get_job(db, job_id)? else {
+        fail gymclaw.error.domain("JOB_NOT_FOUND", "Unknown notification job")
+    }
+    if db.query_opt(
+        "SELECT $DELIVERY_COLS FROM notification_delivery WHERE notification_job_id = ?1 LIMIT 1",
+        [gymclaw.db.sqlite.val_text(job_id)],
+    )? is .Some(r) {
+        let existing = delivery_from_row(r)?
+        if existing.recipient != recipient {
+            fail gymclaw.error.domain("DELIVERY_ROUTE_MISMATCH", "Stored delivery belongs to a different owner")
+        }
+        return .Some(existing.id)
+    }
+    if job.status != gymclaw.db.models.JobStatus.Pending {
+        return .None
+    }
+    if now.ns < job.due_at.ns {
+        fail gymclaw.error.domain("NOTIFICATION_NOT_DUE", "Notification has not reached due_at")
+    }
+    if stale_reason(db, job.clone(), now, .None)? is .Some(reason) {
+        let _ = db.execute(
+            "UPDATE notification_job SET status = 'CANCELLED', handled_at = ?1 WHERE id = ?2",
+            [gymclaw.db.sqlite.val_ts(now), gymclaw.db.sqlite.val_text(job.id)],
+        )?
+        let _ = gymclaw.domain.core.emit(
+            db,
+            "notifications.suppressed",
+            now,
+            gymclaw.json_util.obj_val([
+                ("job_id", gymclaw.json_util.str_val(job.id)),
+                ("reason", gymclaw.json_util.str_val(reason)),
+            ]),
+        )?
+        return .None
+    }
+    let result = if job.kind == gymclaw.db.models.JobKind.Rest {
+        gymclaw.domain.workout.rest_complete(db, job_id, now, "rest-due:$job_id")?
+    } else {
+        let _ = db.execute(
+            "UPDATE notification_job SET status = 'FIRED', handled_at = ?1 WHERE id = ?2",
+            [gymclaw.db.sqlite.val_ts(now), gymclaw.db.sqlite.val_text(job.id)],
+        )?
+        let event = gymclaw.domain.core.emit(
+            db,
+            "notifications.due",
+            now,
+            gymclaw.json_util.obj_val([
+                ("job_id", gymclaw.json_util.str_val(job.id)),
+                ("session_id", gymclaw.json_util.opt_str_val(job.planned_session_id)),
+            ]),
+        )?
+        let instr = match job.payload_json.get_view("instruction") {
+            .Some(iv) => iv.to_owned()
+            .None => gymclaw.json_util.null_val()
+        }
+        gymclaw.json_util.obj_val([
+            ("data", gymclaw.json_util.obj_val([("job_id", gymclaw.json_util.str_val(job.id))])),
+            ("events", gymclaw.json_util.list_val([
+                gymclaw.json_util.obj_val([
+                    ("id", gymclaw.json_util.str_val(event.id)),
+                    ("type", gymclaw.json_util.str_val(event.kind)),
+                ]),
+            ])),
+            ("user_message_hint", instr),
+        ])
+    }
+    let Some(message) = gymclaw.json_util.get_str(result, "user_message_hint") else {
+        return .None
+    }
+    if message.is_empty() {
+        return .None
+    }
+    let delivery = new_delivery(.Some(job_id.clone()), .None, recipient, message, result, now)
+    let delivery_id = delivery.id.clone()
+    insert_delivery(db, delivery)?
+    .Some(delivery_id)
+}
+
+/// Alias for `prepare_notification`.
+pub fn prepare_job_message(
+    db: gymclaw.db.sqlite.Connection,
+    job_id: str,
+    now: gymclaw.time.Ts,
+    recipient: str,
+) -> Option<str> needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
+    prepare_notification(db, job_id, now, recipient)?
+}
+
+/// Freeze a proactive message (briefing, nudge, alert): one delivery per durable event.
+pub fn prepare_event_message(
+    db: gymclaw.db.sqlite.Connection,
+    event_id: str,
+    message: str,
+    now: gymclaw.time.Ts,
+    recipient: str,
+) -> std.json.Value needs { std.sys.Random, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
+    if get_event(db, event_id)?.is_none() {
+        fail gymclaw.error.domain("EVENT_NOT_FOUND", "Unknown proactive message event")
+    }
+    if db.query_opt(
+        "SELECT $DELIVERY_COLS FROM notification_delivery WHERE agent_event_id = ?1 LIMIT 1",
+        [gymclaw.db.sqlite.val_text(event_id)],
+    )? is .Some(r) {
+        let existing = delivery_from_row(r)?
+        if existing.recipient != recipient {
+            fail gymclaw.error.domain("DELIVERY_ROUTE_MISMATCH", "Event delivery belongs to another owner")
+        }
+        return delivery_data(existing)
+    }
+    let row = new_delivery(.None, .Some(event_id.clone()), recipient, message, gymclaw.json_util.empty_obj(), now)
+    insert_delivery(db, row.clone())?
+    delivery_data(row)
+}
+
+/// Ids of PENDING deliveries for the owner, oldest first.
+pub fn pending(
+    db: gymclaw.db.sqlite.Connection,
+    recipient: str,
+) -> Vec<str> needs { gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
+    let rows = db.query(
+        "SELECT id FROM notification_delivery WHERE status = 'PENDING' AND recipient = ?1 ORDER BY created_at, id",
+        [gymclaw.db.sqlite.val_text(recipient)],
+    )?
+    let out: Vec<str> = []
+    for i in 0..rows.len() {
+        out.push(rows[i].get_str(0)?)
+    }
+    out
+}
+
+/// Why a delivery (of `job`, if it has one) would no longer go out: the check `claim` makes before a send.
+priv fn delivery_stale_reason(
+    db: gymclaw.db.sqlite.Connection,
+    row: gymclaw.db.models.NotificationDelivery,
+    job: Option<gymclaw.db.models.NotificationJob>,
+    now: gymclaw.time.Ts,
+) -> Option<str> needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
+    match job {
+        .Some(j) => stale_reason(db, j, now, .Some(row.clone()))?
+        .None => event_stale_reason(db, row, now)?
+    }
+}
+
+/// Acknowledge the `notifications.delivery_unknown` event of a delivery.
+priv fn close_unknown_question(
+    db: gymclaw.db.sqlite.Connection,
+    delivery_id: str,
+    now: gymclaw.time.Ts,
+) needs { gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
+    let _ = db.execute(
+        "UPDATE agent_event SET handled_at = ?1 WHERE type = 'notifications.delivery_unknown' AND handled_at IS NULL AND payload_json ->> 'delivery_id' = ?2",
+        [gymclaw.db.sqlite.val_ts(now), gymclaw.db.sqlite.val_text(delivery_id)],
+    )?
+}
+
+/// Cancel a delivery that no longer applies and close what it left open: its source event and any
+/// unanswered "did it arrive?" question.
+priv fn suppress(
+    db: gymclaw.db.sqlite.Connection,
+    mut row: gymclaw.db.models.NotificationDelivery,
+    reason: str,
+    now: gymclaw.time.Ts,
+) needs { std.sys.Random, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
+    row.status = gymclaw.db.models.DeliveryStatus.Cancelled
+    row.handled_at = .Some(now)
+    update_delivery(db, row.clone())?
+    acknowledge_delivery_event(db, row.clone(), now)?
+    close_unknown_question(db, row.id, now)?
+    let _ = gymclaw.domain.core.emit(
+        db,
+        "notifications.delivery_suppressed",
+        now,
+        gymclaw.json_util.obj_val([
+            ("delivery_id", gymclaw.json_util.str_val(row.id)),
+            ("reason", gymclaw.json_util.str_val(reason)),
+        ]),
+    )?
+}
+
+/// Close UNKNOWN deliveries that a resend would no longer deliver (the session started or was
+/// resolved, the reminder expired, the message is too old). A delivery that is still timely stays
+/// UNKNOWN for the owner to check.
+pub fn settle_unknown(
+    db: gymclaw.db.sqlite.Connection,
+    recipient: str,
+    now: gymclaw.time.Ts,
+) -> Vec<str> needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
+    let rows = db.query(
+        "SELECT $DELIVERY_COLS FROM notification_delivery WHERE status = 'UNKNOWN' AND recipient = ?1 ORDER BY created_at, id",
+        [gymclaw.db.sqlite.val_text(recipient)],
+    )?
+    let settled: Vec<str> = []
+    for i in 0..rows.len() {
+        let row = delivery_from_row(rows[i])?
+        let job: Option<gymclaw.db.models.NotificationJob> = match row.notification_job_id {
+            .Some(id) => get_job(db, id)?
+            .None => .None
+        }
+        if delivery_stale_reason(db, row.clone(), job, now)? is .Some(reason) {
+            let id = row.id.clone()
+            suppress(db, mut row, reason, now)?
+            settled.push(move id)
+        }
+    }
+    settled
+}
+
+/// The Sunday recap: sent with its effect, pinned in place of last week's.
+priv struct Recap {
+    effect: Option<str>
+    unpin: Option<i64>
+}
+
+priv enum Claim {
+    Done(std.json.Value)
+    Send {
+        chat: i64
+        message: str
+        buttons: Vec<Vec<gymclaw.domain.view.Button>>
+        session: Option<str>
+        recap: Option<Recap>
+    }
+}
+
+/// Starts the workout in one tap (handled by the coach, no model).
+priv fn start_button(session_id: str) -> Vec<gymclaw.domain.view.Button> {
+    let id = gymclaw.domain.coach.reference(session_id)
+    [gymclaw.domain.view.Button { text: "▶️ Start workout", data: "gc:begin:$id" }]
+}
+
+/// Start, or hand skip/move to the agent as if the owner had typed it: those are decisions.
+priv fn no_show_buttons(
+    db: gymclaw.db.sqlite.Connection,
+    session_id: str,
+    now: gymclaw.time.Ts,
+) -> Vec<Vec<gymclaw.domain.view.Button>> needs { std.sys.Random, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
+    let name: str = match get_planned(db, session_id)? {
+        .Some(s) => {
+            match s.workout_plan_json.get_view("template") {
+                .Some(tv) => gymclaw.json_util.get_str(tv.to_owned(), "name") ?? "workout"
+                .None => "workout"
+            }
+        }
+        .None => "workout"
+    }
+    let pairs: Vec<(str, str)> = [
+        ("Skip", "Skip today's $name"),
+        ("Move", "Move today's $name"),
+    ]
+    let choices: Vec<gymclaw.domain.view.Button> = []
+    for p in pairs {
+        let full_id = gymclaw.db.new_id()
+        let id = full_id[0..8].clone()
+        let _ = db.execute(
+            "INSERT INTO agent_button (id, label, value, created_at) VALUES (?1, ?2, ?3, ?4)",
+            [
+                gymclaw.db.sqlite.val_text(id),
+                gymclaw.db.sqlite.val_text(p.0),
+                gymclaw.db.sqlite.val_text(p.1),
+                gymclaw.db.sqlite.val_ts(now),
+            ],
+        )?
+        choices.push(gymclaw.domain.view.Button { text: p.0.clone(), data: "btn:$id" })
+    }
+    [start_button(session_id), choices]
+}
+
+/// Check route, authority and staleness, then commit SENDING. Nothing goes out unless this says so.
+priv fn claim(
+    db: gymclaw.db.sqlite.Connection,
+    delivery_id: str,
+    now: gymclaw.time.Ts,
+) -> Claim needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
+    let Some(row) = get_delivery(db, delivery_id)? else {
+        fail gymclaw.error.domain("DELIVERY_NOT_FOUND", "Unknown notification delivery")
+    }
+    if get_runtime_settings(db)? is .Some(settings) {
+        if !settings.enabled || settings.recipient != row.recipient {
+            fail gymclaw.error.domain("RUNTIME_PAUSED", "Delivery authority paused or owner mismatch")
+        }
+    }
+    if row.status != gymclaw.db.models.DeliveryStatus.Pending {
+        return Claim.Done(delivery_data(row))
+    }
+    let job: Option<gymclaw.db.models.NotificationJob> = match row.notification_job_id {
+        .Some(id) => get_job(db, id)?
+        .None => .None
+    }
+    if delivery_stale_reason(db, row.clone(), job.clone(), now)? is .Some(reason) {
+        suppress(db, mut row, reason, now)?
+        return Claim.Done(delivery_data(row))
+    }
+    row.status = gymclaw.db.models.DeliveryStatus.Sending
+    row.handled_at = .Some(now)
+    update_delivery(db, row.clone())?
+
+    let event: Option<gymclaw.db.models.AgentEvent> = match row.agent_event_id {
+        .Some(id) => get_event(db, id)?
+        .None => .None
+    }
+    let recap: Option<Recap> = match event {
+        .Some(ev) if ev.kind == "planning.weekly_recap" => {
+            let unpin: Option<i64> = match db.query_opt(
+                "SELECT external_message_id FROM notification_delivery WHERE status = 'SENT' AND id != ?1 AND agent_event_id IN (SELECT id FROM agent_event WHERE type = 'planning.weekly_recap') ORDER BY created_at DESC LIMIT 1",
+                [gymclaw.db.sqlite.val_text(row.id)],
+            )? {
+                .Some(r) => {
+                    match r.get_opt_str(0)? {
+                        .Some(s) => try { Option<i64>.Some(std.num.parse_i64(s)?) } catch { _ => .None }
+                        .None => .None
+                    }
+                }
+                .None => .None
+            }
+            .Some(Recap {
+                effect: gymclaw.json_util.get_str(ev.payload_json, "effect"),
+                unpin,
+            })
+        }
+        _ => .None
+    }
+    let is_no_show = match event {
+        .Some(ev) => ev.kind == "planning.no_show"
+        .None => false
+    }
+    let session: Option<str> = match job {
+        .Some(j) => j.planned_session_id.clone()
+        .None => {
+            if is_no_show {
+                match event {
+                    .Some(ev) => gymclaw.json_util.get_str(ev.payload_json, "session_id")
+                    .None => .None
+                }
+            } else {
+                .None
+            }
+        }
+    }
+    let buttons: Vec<Vec<gymclaw.domain.view.Button>> = match job {
+        .Some(j) => {
+            if j.kind == gymclaw.db.models.JobKind.SessionStart {
+                match session {
+                    .Some(sid) => [start_button(sid)]
+                    .None => []
+                }
+            } else {
+                []
+            }
+        }
+        .None => {
+            match session {
+                .Some(sid) => no_show_buttons(db, sid, now)?
+                .None => []
+            }
+        }
+    }
+    let chat = try {
+        std.num.parse_i64(row.recipient)?
+    } catch {
+        _ => fail gymclaw.error.domain("DELIVERY_ROUTE_MISMATCH", "Recipient is not a Telegram user id")
+    }
+    Claim.Send {
+        chat,
+        message: row.message.clone(),
+        buttons,
+        session,
+        recap,
+    }
+}
+
+/// Flag matching session messages (`removed` or `settled`) and return their Telegram ids.
+priv fn retire(
+    db: gymclaw.db.sqlite.Connection,
+    filter: str,
+    arg: gymclaw.db.sqlite.SqlVal,
+    flag: str,
+) -> Vec<i64> needs { gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
+    let rows = db.query(
+        "SELECT id, telegram_message_id FROM chat_message WHERE telegram_message_id IS NOT NULL AND $filter",
+        [arg.clone()],
+    )?
+    let ids: Vec<i64> = []
+    for i in 0..rows.len() {
+        let row_id = rows[i].get_i64(0)?
+        if rows[i].get_opt_i64(1)? is .Some(tg_id) {
+            ids.push(tg_id)
+        }
+        let _ = db.execute(
+            "UPDATE chat_message SET meta_json = json_set(meta_json, '$.$flag', json('true')) WHERE id = ?1",
+            [gymclaw.db.sqlite.val_int(row_id)],
+        )?
+    }
+    ids
+}
+
+/// Send one PENDING delivery. Returns its data; an ambiguous send error (network, timeout, 5xx)
+/// leaves it UNKNOWN and fails with TELEGRAM_DELIVERY_UNKNOWN. Definitive 4xx rejections were not
+/// sent: 429/401/404 return the row to PENDING, 403 cancels and acknowledges, and other 4xx (e.g.
+/// 400) cancel without acknowledging while recording a `notifications.delivery_failed` open issue.
+pub fn deliver(
+    db_path: str,
+    delivery_id: str,
+    now: gymclaw.time.Ts,
+) -> std.json.Value needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, gymclaw.telegram.Telegram } fails { gymclaw.error.Error } {
+    let claimed = {
+        let conn = gymclaw.db.open(db_path)?
+        defer conn.close()
+        gymclaw.db.in_tx(conn) { claim(conn, delivery_id, now)? }?
+    }
+    let (chat, message, buttons, session, recap) = match claimed {
+        .Done(data) => return data
+        .Send { chat, message, buttons, session, recap } => (chat, message, buttons, session, recap)
+    }
+    let has_buttons = !buttons.is_empty()
+    let effect: Option<str> = match recap {
+        .Some(r) => r.effect.clone()
+        .None => .None
+    }
+    let send_res: Result<i64, gymclaw.error.Error> = try {
+        Result<i64, gymclaw.error.Error>.Ok(gymclaw.telegram.Telegram.send(chat, message, .None, buttons, effect)?)
+    } catch {
+        e => Result<i64, gymclaw.error.Error>.Err(e)
+    }
+    match send_res {
+        .Err(err) => {
+            match err.telegram_status() {
+                .Some(429u16) | .Some(401u16) | .Some(404u16) => {
+                    let conn = gymclaw.db.open(db_path)?
+                    defer conn.close()
+                    gymclaw.db.in_tx(conn) {
+                        let _ = conn.execute(
+                            "UPDATE notification_delivery SET status = 'PENDING', handled_at = NULL WHERE id = ?1 AND status = 'SENDING'",
+                            [gymclaw.db.sqlite.val_text(delivery_id)],
+                        )?
+                    }?
+                    fail err
+                }
+                .Some(status) if status >= 400u16 && status < 500u16 => {
+                    let blocked = status == 403u16
+                    let err_msg = err.message()
+                    let conn = gymclaw.db.open(db_path)?
+                    defer conn.close()
+                    gymclaw.db.in_tx(conn) {
+                        if get_delivery(conn, delivery_id)? is .Some(row) {
+                            if row.status == gymclaw.db.models.DeliveryStatus.Sending {
+                                row.status = gymclaw.db.models.DeliveryStatus.Cancelled
+                                row.handled_at = .Some(now)
+                                update_delivery(conn, row.clone())?
+                                // Only acknowledge on 403; for other 4xx the owner never saw the message.
+                                if blocked {
+                                    acknowledge_delivery_event(conn, row.clone(), now)?
+                                }
+                                let ev_kind = if blocked {
+                                    "notifications.delivery_blocked"
+                                } else {
+                                    "notifications.delivery_failed"
+                                }
+                                let _ = gymclaw.domain.core.emit(
+                                    conn,
+                                    ev_kind,
+                                    now,
+                                    gymclaw.json_util.obj_val([
+                                        ("delivery_id", gymclaw.json_util.str_val(row.id)),
+                                        ("status", gymclaw.json_util.i64_val(status.to_i64())),
+                                        ("error", gymclaw.json_util.str_val(err_msg)),
+                                    ]),
+                                )?
+                            }
+                        }
+                    }?
+                    fail err
+                }
+                _ => {
+                    let conn = gymclaw.db.open(db_path)?
+                    defer conn.close()
+                    gymclaw.db.in_tx(conn) {
+                        let _ = conn.execute(
+                            "UPDATE notification_delivery SET status = 'UNKNOWN' WHERE id = ?1 AND status = 'SENDING'",
+                            [gymclaw.db.sqlite.val_text(delivery_id)],
+                        )?
+                        let _ = gymclaw.domain.core.emit(
+                            conn,
+                            "notifications.delivery_unknown",
+                            now,
+                            gymclaw.json_util.obj_val([
+                                ("delivery_id", gymclaw.json_util.str_val(delivery_id)),
+                                ("instruction", gymclaw.json_util.str_val("Check Telegram before explicitly resolving; do not auto-retry.")),
+                            ]),
+                        )?
+                    }?
+                    fail gymclaw.error.domain(
+                        "TELEGRAM_DELIVERY_UNKNOWN",
+                        "Delivery outcome unknown; inspect Telegram, then resolve it. No automatic resend.",
+                    )
+                }
+            }
+        }
+        .Ok(message_id) => {
+            let (data, replaced) = {
+                let conn = gymclaw.db.open(db_path)?
+                defer conn.close()
+                gymclaw.db.in_tx(conn) {
+                    let _ = conn.execute(
+                        "UPDATE notification_delivery SET status = 'SENT', external_message_id = ?2 WHERE id = ?1 AND status = 'SENDING'",
+                        [gymclaw.db.sqlite.val_text(delivery_id), gymclaw.db.sqlite.val_text("$message_id")],
+                    )?
+                    let Some(row) = get_delivery(conn, delivery_id)? else {
+                        fail gymclaw.error.domain("DELIVERY_NOT_FOUND", "Claimed delivery missing")
+                    }
+                    acknowledge_delivery_event(conn, row.clone(), now)?
+                    let _ = gymclaw.domain.core.emit(
+                        conn,
+                        "notifications.sent",
+                        now,
+                        gymclaw.json_util.obj_val([
+                            ("delivery_id", gymclaw.json_util.str_val(delivery_id)),
+                            ("message_id", gymclaw.json_util.str_val("$message_id")),
+                        ]),
+                    )?
+                    // A session keeps one message in the chat: each step replaces the one before.
+                    let replaced: Vec<i64> = match session {
+                        .Some(sid) => retire(
+                            conn,
+                            "meta_json ->> 'session_id' = ?1 AND meta_json ->> 'removed' IS NULL",
+                            gymclaw.db.sqlite.val_text(sid),
+                            "removed",
+                        )?
+                        .None => []
+                    }
+                    let meta = gymclaw.json_util.obj_val([
+                        ("kind", gymclaw.json_util.str_val("delivery")),
+                        ("delivery_id", gymclaw.json_util.str_val(delivery_id)),
+                        ("session_id", gymclaw.json_util.opt_str_val(session)),
+                        ("buttons", gymclaw.json_util.bool_val(has_buttons)),
+                    ])
+                    let _ = conn.execute(
+                        "INSERT INTO chat_message (at, role, text, telegram_message_id, meta_json) VALUES (?1, 'bot', ?2, ?3, ?4)",
+                        [
+                            gymclaw.db.sqlite.val_ts(now),
+                            gymclaw.db.sqlite.val_text(row.message),
+                            gymclaw.db.sqlite.val_int(message_id),
+                            gymclaw.db.sqlite.val_text(meta.encode()),
+                        ],
+                    )?
+                    (delivery_data(row), replaced)
+                }?
+            }
+            for old in replaced {
+                try {
+                    gymclaw.telegram.Telegram.remove(chat, old)?
+                } catch {
+                    _ => {}
+                }
+            }
+            if recap is .Some(r) {
+                // Pin first, so a failed pin leaves last week's in place.
+                let pinned_ok = try {
+                    gymclaw.telegram.Telegram.pin(chat, message_id, true)?
+                    true
+                } catch {
+                    _ => false
+                }
+                if pinned_ok && r.unpin is .Some(old_msg) {
+                    try {
+                        gymclaw.telegram.Telegram.pin(chat, old_msg, false)?
+                    } catch {
+                        _ => {}
+                    }
+                }
+            }
+            data
+        }
+    }
+}
+
+/// Once a session can't be started anymore (started, skipped, cancelled, missed on an earlier day), its
+/// message drops its buttons, so the chat never offers a choice that no longer applies.
+pub fn settle_session_messages(
+    db_path: str,
+    chat: i64,
+    now: gymclaw.time.Ts,
+) needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, gymclaw.telegram.Telegram } fails { gymclaw.error.Error } {
+    let done = {
+        let conn = gymclaw.db.open(db_path)?
+        defer conn.close()
+        gymclaw.db.in_tx(conn) {
+            let rows = conn.query(
+                "SELECT id, meta_json FROM chat_message WHERE telegram_message_id IS NOT NULL AND meta_json ->> 'buttons' = 1 AND meta_json ->> 'removed' IS NULL AND meta_json ->> 'settled' IS NULL",
+                [],
+            )?
+            let out: Vec<i64> = []
+            for i in 0..rows.len() {
+                let row_id = rows[i].get_i64(0)?
+                let meta = rows[i].get_json(1)?
+                let is_startable = match gymclaw.json_util.get_str(meta, "session_id") {
+                    .Some(sid) => {
+                        match get_planned(conn, sid)? {
+                            .Some(s) => gymclaw.domain.workout.startable(conn, s, now)?
+                            .None => false
+                        }
+                    }
+                    .None => false
+                }
+                if !is_startable {
+                    let retired = retire(conn, "id = ?1", gymclaw.db.sqlite.val_int(row_id), "settled")?
+                    for tg_id in retired {
+                        out.push(tg_id)
+                    }
+                }
+            }
+            out
+        }?
+    }
+    for message in done {
+        try {
+            gymclaw.telegram.Telegram.edit_buttons(chat, message, [])?
+        } catch {
+            _ => {}
+        }
+    }
+}
+
+/// Summary of one `drain_outbox` pass.
+@derive(Eq, Show)
+pub struct DrainResult {
+    pub sent: Vec<str>
+    pub rate_limited_retry_after: Option<u64>
+    pub stopped_on_error: Option<gymclaw.error.Error>
+}
+
+/// Drain all PENDING deliveries for `recipient` when runtime authority is enabled, settling stale
+/// UNKNOWN deliveries first and clearing stale session buttons afterwards.
+pub fn drain_outbox(
+    db_path: str,
+    recipient: str,
+    now: gymclaw.time.Ts,
+) -> DrainResult needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, gymclaw.telegram.Telegram } fails { gymclaw.error.Error } {
+    let ids: Vec<str> = {
+        let conn = gymclaw.db.open(db_path)?
+        defer conn.close()
+        gymclaw.db.in_tx(conn) {
+            if !runtime_authority(conn)?.enabled {
+                []
+            } else {
+                let _ = settle_unknown(conn, recipient, now)?
+                pending(conn, recipient)?
+            }
+        }?
+    }
+    let sent: Vec<str> = []
+    let rate_limited_retry_after: Option<u64> = .None
+    let stopped_on_error: Option<gymclaw.error.Error> = .None
+    for id in ids {
+        let res: Result<std.json.Value, gymclaw.error.Error> = try {
+            Result<std.json.Value, gymclaw.error.Error>.Ok(deliver(db_path, id, now)?)
+        } catch {
+            e => Result<std.json.Value, gymclaw.error.Error>.Err(e)
+        }
+        match res {
+            .Ok(_) => sent.push(id.clone())
+            .Err(e) => {
+                match e.telegram_status() {
+                    .Some(429u16) => {
+                        rate_limited_retry_after = e.retry_after()
+                        stopped_on_error = .Some(e)
+                        break
+                    }
+                    .Some(401u16) | .Some(404u16) => {
+                        stopped_on_error = .Some(e)
+                        break
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    let chat_opt = try { Option<i64>.Some(std.num.parse_i64(recipient)?) } catch { _ => .None }
+    if chat_opt is .Some(chat) {
+        try {
+            settle_session_messages(db_path, chat, now)?
+        } catch {
+            _ => {}
+        }
+    }
+    DrainResult { sent, rate_limited_retry_after, stopped_on_error }
+}
+
+/// The owner's answer about an ambiguous delivery: `sent` closes it, `not-sent` queues it again (the
+/// claim still drops it if it no longer applies).
+pub fn resolve_delivery(
+    db: gymclaw.db.sqlite.Connection,
+    delivery_id: str,
+    sent: bool,
+    now: gymclaw.time.Ts,
+) -> std.json.Value needs { std.sys.Random, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
+    let Some(row) = get_delivery(db, delivery_id)? else {
+        fail gymclaw.error.domain("DELIVERY_NOT_FOUND", "Unknown notification delivery")
+    }
+    if row.status != gymclaw.db.models.DeliveryStatus.Unknown
+        && row.status != gymclaw.db.models.DeliveryStatus.Sending
+    {
+        fail gymclaw.error.domain("INVALID_DELIVERY_RESOLUTION", "Resolve only ambiguous delivery with sent or not-sent")
+    }
+    row.status = if sent { gymclaw.db.models.DeliveryStatus.Sent } else { gymclaw.db.models.DeliveryStatus.Pending }
+    row.handled_at = .Some(now)
+    update_delivery(db, row.clone())?
+    // The owner answered the open question either way; left open it sat in the agent's open issues.
+    close_unknown_question(db, row.id, now)?
+    if sent {
+        acknowledge_delivery_event(db, row.clone(), now)?
+    }
+    let outcome = if sent { "sent" } else { "not-sent" }
+    let _ = gymclaw.domain.core.emit(
+        db,
+        "notifications.delivery_resolved",
+        now,
+        gymclaw.json_util.obj_val([
+            ("delivery_id", gymclaw.json_util.str_val(row.id)),
+            ("outcome", gymclaw.json_util.str_val(outcome)),
+            ("source", gymclaw.json_util.str_val("operator_confirmation")),
+        ]),
+    )?
+    delivery_data(row)
+}
+
+// ---- Tests ----
+
+priv struct MockSendState {
+    sent: Vec<str>
+    next_id: i64
+    fail_err: Option<gymclaw.error.Error>
+}
+
+priv shareable service MockOutboxCtrl {
+    fn sent_messages() -> Vec<str>
+}
+
+priv fn mock_state_new(fail_err: Option<gymclaw.error.Error>) -> std.sync.Shared<std.sync.Mutex<MockSendState>> {
+    std.sync.Shared.new(
+        std.sync.Mutex.new(MockSendState { sent: [], next_id: 100, fail_err: fail_err.clone() }),
+    )
+}
+
+priv layer MockTelegram(fail_err: Option<gymclaw.error.Error>): gymclaw.telegram.Telegram, MockOutboxCtrl {
+    let state: std.sync.Shared<std.sync.Mutex<MockSendState>> = mock_state_new(fail_err)
+
+    fn send(
+        chat: i64,
+        text: str,
+        photo: Option<str>,
+        buttons: Vec<Vec<gymclaw.domain.view.Button>>,
+        effect: Option<str>,
+    ) -> i64 fails { gymclaw.error.Error } {
+        let _ = chat
+        let _ = photo
+        let _ = buttons
+        let _ = effect
+        let err_opt = std.sync.Shared.with_mutex<MockSendState, Option<gymclaw.error.Error>>(state, |mut st: MockSendState| -> Option<gymclaw.error.Error> {
+            st.fail_err.clone()
+        })
+        if err_opt is .Some(e) {
+            fail e
+        }
+        std.sync.Shared.with_mutex<MockSendState, i64>(state, |mut st: MockSendState| -> i64 {
+            st.sent.push(text.clone())
+            let id = st.next_id
+            st.next_id += 1
+            id
+        })
+    }
+    fn edit(chat: i64, message: i64, text: str, buttons: Vec<Vec<gymclaw.domain.view.Button>>, caption: bool) fails { gymclaw.error.Error } {
+        let _ = chat
+        let _ = message
+        let _ = text
+        let _ = buttons
+        let _ = caption
+    }
+    fn edit_buttons(chat: i64, message: i64, buttons: Vec<Vec<gymclaw.domain.view.Button>>) fails { gymclaw.error.Error } {
+        let _ = chat
+        let _ = message
+        let _ = buttons
+    }
+    fn remove(chat: i64, message: i64) fails { gymclaw.error.Error } {
+        let _ = chat
+        let _ = message
+    }
+    fn pin(chat: i64, message: i64, pinned: bool) fails { gymclaw.error.Error } {
+        let _ = chat
+        let _ = message
+        let _ = pinned
+    }
+    fn react(chat: i64, message: i64, emoji: Option<str>) fails { gymclaw.error.Error } {
+        let _ = chat
+        let _ = message
+        let _ = emoji
+    }
+    fn typing(chat: i64) fails { gymclaw.error.Error } {
+        let _ = chat
+    }
+    fn answer_callback(callback_id: str, text: Option<str>) fails { gymclaw.error.Error } {
+        let _ = callback_id
+        let _ = text
+    }
+    fn updates(offset: i64, timeout_secs: u64) -> Vec<gymclaw.telegram.Update> fails { gymclaw.error.Error } {
+        let _ = offset
+        let _ = timeout_secs
+        []
+    }
+    fn download(file_id: str) -> Vec<u8> fails { gymclaw.error.Error } {
+        let _ = file_id
+        []
+    }
+    fn sent_messages() -> Vec<str> {
+        std.sync.Shared.with_mutex<MockSendState, Vec<str>>(state, |mut st: MockSendState| -> Vec<str> {
+            st.sent.clone()
+        })
+    }
+}
+
+priv fn test_now() -> gymclaw.time.Ts fails { gymclaw.error.Error } {
+    gymclaw.time.Ts.parse("2026-10-12T10:00:00Z", .None)?
+}
+
+priv fn open_temp_db(dir: std.r#test.TempDir) -> (str, gymclaw.db.sqlite.Connection) needs { std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
+    let path = std.path.join(dir.path(), "test.db")
+    let conn = gymclaw.db.open(path)?
+    gymclaw.db.migrate(conn)?
+    (path, conn)
+}
+
+priv fn queue_briefing(
+    db: gymclaw.db.sqlite.Connection,
+    at: gymclaw.time.Ts,
+) -> (str, str) needs { std.sys.Random, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
+    let ev = gymclaw.domain.core.emit(db, "test.message", at, gymclaw.json_util.empty_obj())?
+    let data = prepare_event_message(db, ev.id, "Moved Push to 14:30.", at, "42")?
+    let id = gymclaw.json_util.get_str(data, "id") ?? ""
+    (id, ev.id)
+}
+
+test "exactly once delivery, crash safety, and staleness" {
+    provide { std.sys.Host, gymclaw.db.sqlite.Sqlite3 } {
+        let dir = std.r#test.TempDir.with_prefix("gymclaw-outbox-")?
+        defer { try { std.r#test.TempDir.close(move dir)? } catch { _ => {} } }
+        let (path, db) = open_temp_db(dir)?
+        let now = test_now()?
+        let (id, ev_id) = queue_briefing(db, now)?
+        // Idempotent prepare_event_message returns the same delivery id.
+        let again = prepare_event_message(db, ev_id, "Moved Push to 14:30.", now, "42")?
+        assert gymclaw.json_util.get_str(again, "id") == .Some(id.clone())
+        db.close()
+
+        provide { MockTelegram(.None) } {
+            let r1 = deliver(path, id, now)?
+            assert gymclaw.json_util.get_str(r1, "status") == .Some("SENT")
+            let r2 = deliver(path, id, now.mins(1))?
+            assert gymclaw.json_util.get_str(r2, "status") == .Some("SENT")
+            let msgs = MockOutboxCtrl.sent_messages()
+            assert msgs.len() == 1
+            assert msgs[0] == "Moved Push to 14:30."
+
+            let db2 = gymclaw.db.open(path)?
+            let ev = get_event(db2, ev_id)?
+            assert ev is .Some(e) && e.handled_at.is_some()
+
+            // Crash after claim (SENDING) never auto-resends; expired delivery (>24h) cancels.
+            let (sending_id, _) = queue_briefing(db2, now)?
+            let _ = db2.execute("UPDATE notification_delivery SET status = 'SENDING' WHERE id = ?1", [gymclaw.db.sqlite.val_text(sending_id)])?
+            let (expired_id, _) = queue_briefing(db2, now)?
+            db2.close()
+
+            let rs = deliver(path, sending_id, now.mins(5))?
+            assert gymclaw.json_util.get_str(rs, "status") == .Some("SENDING")
+            let re = deliver(path, expired_id, now.mins(24 * 60 + 1))?
+            assert gymclaw.json_util.get_str(re, "status") == .Some("CANCELLED")
+            assert MockOutboxCtrl.sent_messages().len() == 1
+        }
+
+    }
+}
+
+test "unknown delivery never resends until resolved or expired" {
+    provide { std.sys.Host, gymclaw.db.sqlite.Sqlite3 } {
+        let dir = std.r#test.TempDir.with_prefix("gymclaw-outbox-unk-")?
+        defer { try { std.r#test.TempDir.close(move dir)? } catch { _ => {} } }
+        let (path, db) = open_temp_db(dir)?
+        let now = test_now()?
+        let (id, _) = queue_briefing(db, now)?
+        db.close()
+
+        let fail_err = gymclaw.error.domain("TELEGRAM_ERROR", "sendMessage: timeout")
+        provide { MockTelegram(.Some(fail_err.clone())) } {
+            let res: Result<std.json.Value, gymclaw.error.Error> = try {
+                Result<std.json.Value, gymclaw.error.Error>.Ok(deliver(path, id, now)?)
+            } catch {
+                e => Result<std.json.Value, gymclaw.error.Error>.Err(e)
+            }
+            assert res is .Err(e) && e.code() == "TELEGRAM_DELIVERY_UNKNOWN"
+        }
+
+        let db2 = gymclaw.db.open(path)?
+        let row = get_delivery(db2, id)?
+        assert row is .Some(r) && r.status == gymclaw.db.models.DeliveryStatus.Unknown
+        let has_open_unk = db2.query_opt("SELECT id FROM agent_event WHERE type = 'notifications.delivery_unknown' AND handled_at IS NULL LIMIT 1", [])?.is_some()
+        assert has_open_unk
+        assert settle_unknown(db2, "42", now.mins(5))?.is_empty()
+        db2.close()
+
+        provide { MockTelegram(.None) } {
+            // Second attempt reports UNKNOWN without sending.
+            let r2 = deliver(path, id, now)?
+            assert gymclaw.json_util.get_str(r2, "status") == .Some("UNKNOWN")
+            assert MockOutboxCtrl.sent_messages().is_empty()
+
+            // Explicit not-sent resolution closes the question, requeues, and sends once.
+            let db3 = gymclaw.db.open(path)?
+            let _ = resolve_delivery(db3, id, false, now)?
+            let still_open = db3.query_opt("SELECT id FROM agent_event WHERE type = 'notifications.delivery_unknown' AND handled_at IS NULL LIMIT 1", [])?.is_some()
+            assert !still_open
+            db3.close()
+
+            let sent = deliver(path, id, now)?
+            assert gymclaw.json_util.get_str(sent, "status") == .Some("SENT")
+            assert gymclaw.json_util.get_str(sent, "external_message_id") == .Some("100")
+            assert MockOutboxCtrl.sent_messages().len() == 1
+        }
+
+        // Expired UNKNOWN delivery closes itself without asking the owner.
+        let db4 = gymclaw.db.open(path)?
+        let (stale_id, _) = queue_briefing(db4, now)?
+        db4.close()
+        provide { MockTelegram(.Some(fail_err)) } {
+            let res: Result<std.json.Value, gymclaw.error.Error> = try {
+                Result<std.json.Value, gymclaw.error.Error>.Ok(deliver(path, stale_id, now)?)
+            } catch {
+                e => Result<std.json.Value, gymclaw.error.Error>.Err(e)
+            }
+            assert res is .Err(e) && e.code() == "TELEGRAM_DELIVERY_UNKNOWN"
+        }
+        let db5 = gymclaw.db.open(path)?
+        let settled = settle_unknown(db5, "42", now.mins(24 * 60 + 1))?
+        assert settled == [stale_id.clone()]
+        let stale_row = get_delivery(db5, stale_id)?
+        assert stale_row is .Some(r) && r.status == gymclaw.db.models.DeliveryStatus.Cancelled
+        let open_after = db5.query_opt("SELECT id FROM agent_event WHERE type = 'notifications.delivery_unknown' AND handled_at IS NULL LIMIT 1", [])?.is_some()
+        assert !open_after
+        db5.close()
+
+    }
+}
+
+test "runtime authority enforces pause, resume, and owner match" {
+    provide { std.sys.Host, gymclaw.db.sqlite.Sqlite3 } {
+        let dir = std.r#test.TempDir.with_prefix("gymclaw-outbox-auth-")?
+        defer { try { std.r#test.TempDir.close(move dir)? } catch { _ => {} } }
+        let (path, db) = open_temp_db(dir)?
+        let now = test_now()?
+        assert runtime_authority(db)?.state() == "not set up"
+        let _ = db.execute("INSERT INTO runtime_settings (id, recipient, enabled, crowd_polling_enabled) VALUES (1, '42', 0, 0)", [])?
+        assert runtime_authority(db)?.state() == "paused"
+        let (id, _) = queue_briefing(db, now)?
+        db.close()
+
+        provide { MockTelegram(.None) } {
+            let r1: Result<std.json.Value, gymclaw.error.Error> = try {
+                Result<std.json.Value, gymclaw.error.Error>.Ok(deliver(path, id, now)?)
+            } catch {
+                e => Result<std.json.Value, gymclaw.error.Error>.Err(e)
+            }
+            assert r1 is .Err(e) && e.code() == "RUNTIME_PAUSED"
+
+            // Wrong recipient still blocked even when enabled.
+            let db2 = gymclaw.db.open(path)?
+            let _ = db2.execute("UPDATE runtime_settings SET enabled = 1, recipient = '99' WHERE id = 1", [])?
+            db2.close()
+            let r2: Result<std.json.Value, gymclaw.error.Error> = try {
+                Result<std.json.Value, gymclaw.error.Error>.Ok(deliver(path, id, now)?)
+            } catch {
+                e => Result<std.json.Value, gymclaw.error.Error>.Err(e)
+            }
+            assert r2 is .Err(e) && e.code() == "RUNTIME_PAUSED"
+            assert MockOutboxCtrl.sent_messages().is_empty()
+
+            // Matching owner delivers once.
+            let db3 = gymclaw.db.open(path)?
+            let _ = db3.execute("UPDATE runtime_settings SET recipient = '42' WHERE id = 1", [])?
+            assert runtime_authority(db3)?.state() == "on"
+            db3.close()
+            let r3 = deliver(path, id, now)?
+            assert gymclaw.json_util.get_str(r3, "status") == .Some("SENT")
+            assert MockOutboxCtrl.sent_messages().len() == 1
+        }
+
+    }
+}
+
+test "failed send HTTP classification and retry backoff" {
+    provide { std.sys.Host, gymclaw.db.sqlite.Sqlite3 } {
+        let dir = std.r#test.TempDir.with_prefix("gymclaw-outbox-http-")?
+        defer { try { std.r#test.TempDir.close(move dir)? } catch { _ => {} } }
+        let (path, db) = open_temp_db(dir)?
+        let now = test_now()?
+        let (id429, _) = queue_briefing(db, now)?
+        let (id401, _) = queue_briefing(db, now)?
+        let (id403, ev403) = queue_briefing(db, now)?
+        let (id400, ev400) = queue_briefing(db, now)?
+        let (id500, _) = queue_briefing(db, now)?
+        db.close()
+
+        // 429 preserves retry_after and requeues PENDING.
+        provide { MockTelegram(.Some(gymclaw.error.telegram("sendMessage", 429u16, "Too Many Requests", .Some(30u64)))) } {
+            let r: Result<std.json.Value, gymclaw.error.Error> = try {
+                Result<std.json.Value, gymclaw.error.Error>.Ok(deliver(path, id429, now)?)
+            } catch {
+                e => Result<std.json.Value, gymclaw.error.Error>.Err(e)
+            }
+            assert r is .Err(e) && e.telegram_status() == .Some(429u16) && e.retry_after() == .Some(30u64)
+        }
+        let db2 = gymclaw.db.open(path)?
+        let r429 = get_delivery(db2, id429)?
+        assert r429 is .Some(d) && d.status == gymclaw.db.models.DeliveryStatus.Pending && d.handled_at.is_none()
+        db2.close()
+
+        // 401 also stays PENDING.
+        provide { MockTelegram(.Some(gymclaw.error.telegram("sendMessage", 401u16, "Unauthorized", .None))) } {
+            let r: Result<std.json.Value, gymclaw.error.Error> = try {
+                Result<std.json.Value, gymclaw.error.Error>.Ok(deliver(path, id401, now)?)
+            } catch {
+                e => Result<std.json.Value, gymclaw.error.Error>.Err(e)
+            }
+            assert r is .Err(e) && e.telegram_status() == .Some(401u16)
+        }
+        let db3 = gymclaw.db.open(path)?
+        let r401 = get_delivery(db3, id401)?
+        assert r401 is .Some(d) && d.status == gymclaw.db.models.DeliveryStatus.Pending
+        db3.close()
+
+        // 403 cancels and acknowledges without an open issue.
+        provide { MockTelegram(.Some(gymclaw.error.telegram("sendMessage", 403u16, "Forbidden", .None))) } {
+            let r: Result<std.json.Value, gymclaw.error.Error> = try {
+                Result<std.json.Value, gymclaw.error.Error>.Ok(deliver(path, id403, now)?)
+            } catch {
+                e => Result<std.json.Value, gymclaw.error.Error>.Err(e)
+            }
+            assert r is .Err(e) && e.telegram_status() == .Some(403u16)
+        }
+        let db4 = gymclaw.db.open(path)?
+        let r403 = get_delivery(db4, id403)?
+        assert r403 is .Some(d) && d.status == gymclaw.db.models.DeliveryStatus.Cancelled
+        let e403 = get_event(db4, ev403)?
+        assert e403 is .Some(ev) && ev.handled_at.is_some()
+        assert gymclaw.domain.events.open_issues(db4, now)?.is_empty()
+        db4.close()
+
+        // 400 cancels without acking and opens delivery_failed.
+        provide { MockTelegram(.Some(gymclaw.error.telegram("sendMessage", 400u16, "Bad Request", .None))) } {
+            let r: Result<std.json.Value, gymclaw.error.Error> = try {
+                Result<std.json.Value, gymclaw.error.Error>.Ok(deliver(path, id400, now)?)
+            } catch {
+                e => Result<std.json.Value, gymclaw.error.Error>.Err(e)
+            }
+            assert r is .Err(e) && e.telegram_status() == .Some(400u16)
+        }
+        let db5 = gymclaw.db.open(path)?
+        let r400 = get_delivery(db5, id400)?
+        assert r400 is .Some(d) && d.status == gymclaw.db.models.DeliveryStatus.Cancelled
+        let e400 = get_event(db5, ev400)?
+        assert e400 is .Some(ev) && ev.handled_at.is_none()
+        let issues = gymclaw.domain.events.open_issues(db5, now)?
+        let has_failed = false
+        for iss in issues {
+            if iss.kind == "notifications.delivery_failed" {
+                has_failed = true
+            }
+        }
+        assert has_failed
+        db5.close()
+
+        // 500 is ambiguous -> TELEGRAM_DELIVERY_UNKNOWN + UNKNOWN + open delivery_unknown event.
+        provide { MockTelegram(.Some(gymclaw.error.telegram("sendMessage", 500u16, "Internal Server Error", .None))) } {
+            let r: Result<std.json.Value, gymclaw.error.Error> = try {
+                Result<std.json.Value, gymclaw.error.Error>.Ok(deliver(path, id500, now)?)
+            } catch {
+                e => Result<std.json.Value, gymclaw.error.Error>.Err(e)
+            }
+            assert r is .Err(e) && e.code() == "TELEGRAM_DELIVERY_UNKNOWN"
+        }
+        let db6 = gymclaw.db.open(path)?
+        let r500 = get_delivery(db6, id500)?
+        assert r500 is .Some(d) && d.status == gymclaw.db.models.DeliveryStatus.Unknown
+        let has_unk = db6.query_opt("SELECT id FROM agent_event WHERE type = 'notifications.delivery_unknown' LIMIT 1", [])?.is_some()
+        assert has_unk
+        db6.close()
+
+    }
+}
+
+test "drain_outbox sends pending deliveries when enabled and skips when paused" {
+    provide { std.sys.Host, gymclaw.db.sqlite.Sqlite3 } {
+        let dir = std.r#test.TempDir.with_prefix("gymclaw-outbox-drain-")?
+        defer { try { std.r#test.TempDir.close(move dir)? } catch { _ => {} } }
+        let (path, db) = open_temp_db(dir)?
+        let now = test_now()?
+        let (id1, _) = queue_briefing(db, now)?
+        let (id2, _) = queue_briefing(db, now.mins(1))?
+        db.close()
+
+        provide { MockTelegram(.None) } {
+            // Authority not set up -> nothing sent.
+            let res0 = drain_outbox(path, "42", now)?
+            assert res0.sent.is_empty()
+            assert MockOutboxCtrl.sent_messages().is_empty()
+
+            // Enable authority -> drains both.
+            let db2 = gymclaw.db.open(path)?
+            let _ = db2.execute("INSERT INTO runtime_settings (id, recipient, enabled, crowd_polling_enabled) VALUES (1, '42', 1, 0)", [])?
+            db2.close()
+            let res1 = drain_outbox(path, "42", now.mins(2))?
+            assert res1.sent == [id1, id2]
+            assert MockOutboxCtrl.sent_messages().len() == 2
+        }
+
+    }
+}

@@ -1,0 +1,495 @@
+/// Session previews: plan lines and the exercise grid image.
+///
+/// Used when the owner asks "what's on today?". One photo with every exercise's illustration, sent
+/// without a caption (the plan lines go to chat history), instead of a stack of messages; rendered
+/// once per plan content under `data/previews/`.
+namespace gymclaw.domain.preview
+
+priv const TILE: u32 = 340
+priv const LABEL: u32 = 70
+priv const GAP: u32 = 24
+priv const COLUMNS: u32 = 3
+priv const GLYPH_SCALE: u32 = 3
+priv const GLYPH_W: u32 = 5
+priv const GLYPH_H: u32 = 7
+priv const GLYPH_ADVANCE: u32 = 18
+
+/// Most recent working set of a template exercise id, for "last time" hints.
+pub fn last_set(
+    db: gymclaw.db.sqlite.Connection,
+    exercise_id: str,
+) -> Option<gymclaw.db.models.SetLog> needs { gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
+    let opt = db.query_opt(
+        "SELECT id, workout_exercise_id, set_number, set_type, weight, reps, logged_at, rest_due_at, seconds, meters FROM set_log WHERE set_type = 'WORKING' AND workout_exercise_id IN (SELECT id FROM workout_exercise WHERE exercise_id = ?1) ORDER BY logged_at DESC LIMIT 1",
+        [gymclaw.db.sqlite.val_text(exercise_id)],
+    )?
+    let .Some(row) = opt else { return .None }
+    .Some(gymclaw.db.models.SetLog {
+        id: row.get_str(0)?,
+        workout_exercise_id: row.get_str(1)?,
+        set_number: row.get_i64(2)?,
+        set_type: gymclaw.db.models.SetType.parse(row.get_str(3)?)?,
+        weight: row.get_f64(4)?,
+        reps: row.get_i64(5)?,
+        logged_at: row.get_ts(6)?,
+        rest_due_at: row.get_opt_ts(7)?,
+        seconds: row.get_opt_i64(8)?,
+        meters: row.get_opt_f64(9)?,
+    })
+}
+
+/// One line per planned exercise ('1. Barbell row · 2 sets of 8–12 · last 10 × 60 kg', '2. Cycling · 25 min'),
+/// from the current template; used in previews and calendar event bodies.
+pub fn plan_lines(
+    db: gymclaw.db.sqlite.Connection,
+    session: gymclaw.db.models.PlannedSession,
+) -> Vec<str> needs { std.sys.Env, std.sys.Clock, std.sys.Random, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
+    let unit = gymclaw.domain.profile.get_profile(db)?.weight_unit
+    let tmpl_id = session.workout_template_id ?? ""
+    let template = gymclaw.domain.templates.get_template(db, tmpl_id)?
+    let sets_obj = session.workout_plan_json.get_view("sets")
+    let lines: Vec<str> = []
+    for index in 0..template.exercises.len() {
+        let spec = template.exercises[index]
+        let reps_str = if spec.rep_min == spec.rep_max {
+            "${spec.rep_min}"
+        } else {
+            "${spec.rep_min}–${spec.rep_max}"
+        }
+        let count = match sets_obj {
+            .Some(s) => gymclaw.json_util.get_i64(s.clone(), spec.id) ?? spec.working_sets
+            .None => spec.working_sets
+        }
+        let last = last_set(db, spec.id)?
+        let num = index + 1
+        if spec.set_seconds() is .Some(seconds) {
+            let time = gymclaw.domain.templates.format_time(seconds)
+            let plan = if count == 1 { time } else { "$count × $time" }
+            let last_txt = match last {
+                .Some(l) => match l.seconds {
+                    .Some(s) => " · last ${gymclaw.domain.templates.format_time(s)}"
+                    .None => ""
+                }
+                .None => ""
+            }
+            lines.push("$num. ${spec.name} · $plan$last_txt")
+            continue
+        }
+        let sk = spec.kind().in_unit(unit)
+        let last_txt = match last {
+            .Some(l) => " · last ${sk.set(l.weight, l.reps, l.seconds, l.meters)}"
+            .None => ""
+        }
+        let reps_fmt = spec.kind().reps(reps_str)
+        let plan = if spec.measure == gymclaw.domain.templates.Measure.Distance {
+            match spec.meters {
+                .Some(meters) => {
+                    if count == 1 {
+                        gymclaw.domain.templates.format_distance(meters)
+                    } else {
+                        "$count × ${gymclaw.domain.templates.format_distance(meters)}"
+                    }
+                }
+                .None => "$count sets of $reps_fmt"
+            }
+        } else {
+            "$count sets of $reps_fmt"
+        }
+        lines.push("$num. ${spec.name} · $plan$last_txt")
+    }
+    lines
+}
+
+priv fn weekday_short(wd: std.time.Weekday) -> str {
+    match wd {
+        .Mon => "Mon"
+        .Tue => "Tue"
+        .Wed => "Wed"
+        .Thu => "Thu"
+        .Fri => "Fri"
+        .Sat => "Sat"
+        .Sun => "Sun"
+    }
+}
+
+priv fn pad2(n: i64) -> str {
+    if n < 10 { "0$n" } else { "$n" }
+}
+
+/// Card for a planned session (default: the next one), using the current template.
+pub fn session_preview(
+    db: gymclaw.db.sqlite.Connection,
+    now: gymclaw.time.Ts,
+    planned_session_id: Option<str>,
+    data_dir: str,
+) -> gymclaw.domain.view.Card needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
+    let cols = gymclaw.domain.calendar.PLANNED_SESSION_COLS
+    let row_opt = match planned_session_id {
+        .Some(id) => db.query_opt("SELECT $cols FROM planned_session WHERE id = ?1", [gymclaw.db.sqlite.val_text(id)])?
+        .None => db.query_opt(
+            "SELECT $cols FROM planned_session WHERE status IN ('TENTATIVE', 'COMMITTED') AND planned_end_at > ?1 ORDER BY planned_start_at LIMIT 1",
+            [gymclaw.db.sqlite.val_ts(now)],
+        )?
+    }
+    let .Some(row) = row_opt else {
+        fail gymclaw.error.domain("NO_PLANNED_SESSION", "No upcoming session with a workout plan")
+    }
+    let session = gymclaw.domain.calendar.planned_session_from_row(row)?
+    let .Some(tmpl_id) = session.workout_template_id else {
+        fail gymclaw.error.domain("NO_PLANNED_SESSION", "No upcoming session with a workout plan")
+    }
+    let template = gymclaw.domain.templates.get_template(db, tmpl_id)?
+    let profile = gymclaw.domain.profile.get_profile(db)?
+    let tz = profile.tz()
+    let dt = gymclaw.time.local_datetime(session.planned_start_at, tz)
+    let wd = weekday_short(std.time.weekday(dt.date))
+    let hm = "${pad2(dt.time.hour.to_i64())}:${pad2(dt.time.minute.to_i64())}"
+    let crowd = match session.workout_plan_json.get_view("crowd_forecast") {
+        .Some(cf) => match gymclaw.json_util.get_str(cf.clone(), "feel") {
+            .Some(f) if !f.is_empty() => " · $f"
+            _ => ""
+        }
+        .None => ""
+    }
+    let lines: Vec<str> = ["**${template.name}** · $wd $hm$crowd"]
+    let plines = plan_lines(db, session)?
+    for i in 0..plines.len() {
+        lines.push(plines[i].clone())
+    }
+    let items: Vec<(str, str)> = []
+    for i in 0..template.exercises.len() {
+        let s = template.exercises[i]
+        if gymclaw.domain.illustrations.for_exercise(s.name, s.guide_id)? is .Some(p) {
+            items.push((s.name.clone(), p.telegram_png))
+        }
+    }
+    let photo: Option<str> = if items.is_empty() {
+        .None
+    } else {
+        .Some(render_grid(items.view_of(), std.path.join(data_dir, "previews"))?)
+    }
+    let kind = if photo.is_some() { gymclaw.domain.view.CardKind.Preview } else { gymclaw.domain.view.CardKind.Other }
+    let card = gymclaw.domain.view.Card.default()
+    card.text = std.text.join(lines, "\n")
+    card.photo = photo
+    card.kind = kind
+    card
+}
+
+priv fn push_hex4(mut out: std.bytes.Bytes, unit: u32) {
+    out.push_str("\\u")
+    out.push_hex(unit.to_u64(), 4, std.enc.Case.Lower)
+}
+
+/// Escapes non-ASCII as `\uXXXX`, so stored keys and fingerprints keep their exact text.
+pub fn ensure_ascii(json: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(json.len())
+    for c in json.chars() {
+        if c < 128u32 {
+            out.push_byte(c.to_u8())
+        } else if c <= 0xFFFFu32 {
+            push_hex4(mut out, c)
+        } else {
+            let v = c - 0x10000u32
+            let hi = 0xD800u32 + (v >> 10u32)
+            let lo = 0xDC00u32 + (v & 0x3FFu32)
+            push_hex4(mut out, hi)
+            push_hex4(mut out, lo)
+        }
+    }
+    try { out.to_str()? } catch { _ => json.clone() }
+}
+
+/// 5x7 monochrome bitmap font for printable ASCII (32..=126). Each row is 5 bits (MSB on left).
+priv fn glyph_rows(c: u32) -> [u8; 7] {
+    match c {
+        32u32 => [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00] // ' '
+        33u32 => [0x04, 0x04, 0x04, 0x04, 0x04, 0x00, 0x04] // '!'
+        34u32 => [0x0A, 0x0A, 0x00, 0x00, 0x00, 0x00, 0x00] // '"'
+        35u32 => [0x0A, 0x1F, 0x0A, 0x0A, 0x1F, 0x0A, 0x00] // '#'
+        37u32 => [0x19, 0x1A, 0x04, 0x04, 0x0B, 0x13, 0x00] // '%'
+        38u32 => [0x0C, 0x12, 0x14, 0x08, 0x15, 0x12, 0x0D] // '&'
+        39u32 => [0x04, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00] // '\''
+        40u32 => [0x02, 0x04, 0x08, 0x08, 0x08, 0x04, 0x02] // '('
+        41u32 => [0x08, 0x04, 0x02, 0x02, 0x02, 0x04, 0x08] // ')'
+        43u32 => [0x00, 0x04, 0x04, 0x1F, 0x04, 0x04, 0x00] // '+'
+        44u32 => [0x00, 0x00, 0x00, 0x00, 0x04, 0x04, 0x08] // ','
+        45u32 => [0x00, 0x00, 0x00, 0x1F, 0x00, 0x00, 0x00] // '-'
+        46u32 => [0x00, 0x00, 0x00, 0x00, 0x00, 0x0C, 0x0C] // '.'
+        47u32 => [0x01, 0x02, 0x02, 0x04, 0x08, 0x08, 0x10] // '/'
+        48u32 => [0x0E, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0E] // '0'
+        49u32 => [0x04, 0x0C, 0x04, 0x04, 0x04, 0x04, 0x0E] // '1'
+        50u32 => [0x0E, 0x11, 0x01, 0x02, 0x04, 0x08, 0x1F] // '2'
+        51u32 => [0x1F, 0x02, 0x04, 0x02, 0x01, 0x11, 0x0E] // '3'
+        52u32 => [0x02, 0x06, 0x0A, 0x12, 0x1F, 0x02, 0x02] // '4'
+        53u32 => [0x1F, 0x10, 0x1E, 0x01, 0x01, 0x11, 0x0E] // '5'
+        54u32 => [0x06, 0x08, 0x10, 0x1E, 0x11, 0x11, 0x0E] // '6'
+        55u32 => [0x1F, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08] // '7'
+        56u32 => [0x0E, 0x11, 0x11, 0x0E, 0x11, 0x11, 0x0E] // '8'
+        57u32 => [0x0E, 0x11, 0x11, 0x0F, 0x01, 0x02, 0x0C] // '9'
+        58u32 => [0x00, 0x0C, 0x0C, 0x00, 0x0C, 0x0C, 0x00] // ':'
+        65u32 => [0x0E, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11] // 'A'
+        66u32 => [0x1E, 0x11, 0x11, 0x1E, 0x11, 0x11, 0x1E] // 'B'
+        67u32 => [0x0E, 0x11, 0x10, 0x10, 0x10, 0x11, 0x0E] // 'C'
+        68u32 => [0x1C, 0x12, 0x11, 0x11, 0x11, 0x12, 0x1C] // 'D'
+        69u32 => [0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x1F] // 'E'
+        70u32 => [0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x10] // 'F'
+        71u32 => [0x0E, 0x11, 0x10, 0x17, 0x11, 0x11, 0x0F] // 'G'
+        72u32 => [0x11, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11] // 'H'
+        73u32 => [0x0E, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0E] // 'I'
+        74u32 => [0x07, 0x02, 0x02, 0x02, 0x02, 0x12, 0x0C] // 'J'
+        75u32 => [0x11, 0x12, 0x14, 0x18, 0x14, 0x12, 0x11] // 'K'
+        76u32 => [0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x1F] // 'L'
+        77u32 => [0x11, 0x1B, 0x15, 0x15, 0x11, 0x11, 0x11] // 'M'
+        78u32 => [0x11, 0x19, 0x15, 0x13, 0x11, 0x11, 0x11] // 'N'
+        79u32 => [0x0E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E] // 'O'
+        80u32 => [0x1E, 0x11, 0x11, 0x1E, 0x10, 0x10, 0x10] // 'P'
+        81u32 => [0x0E, 0x11, 0x11, 0x11, 0x15, 0x12, 0x0D] // 'Q'
+        82u32 => [0x1E, 0x11, 0x11, 0x1E, 0x14, 0x12, 0x11] // 'R'
+        83u32 => [0x0F, 0x10, 0x10, 0x0E, 0x01, 0x01, 0x1E] // 'S'
+        84u32 => [0x1F, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04] // 'T'
+        85u32 => [0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E] // 'U'
+        86u32 => [0x11, 0x11, 0x11, 0x11, 0x11, 0x0A, 0x04] // 'V'
+        87u32 => [0x11, 0x11, 0x11, 0x15, 0x15, 0x1B, 0x11] // 'W'
+        88u32 => [0x11, 0x11, 0x0A, 0x04, 0x0A, 0x11, 0x11] // 'X'
+        89u32 => [0x11, 0x11, 0x0A, 0x04, 0x04, 0x04, 0x04] // 'Y'
+        90u32 => [0x1F, 0x01, 0x02, 0x04, 0x08, 0x10, 0x1F] // 'Z'
+        97u32 => [0x00, 0x00, 0x0E, 0x01, 0x0F, 0x11, 0x0F] // 'a'
+        98u32 => [0x10, 0x10, 0x1E, 0x11, 0x11, 0x11, 0x1E] // 'b'
+        99u32 => [0x00, 0x00, 0x0E, 0x10, 0x10, 0x11, 0x0E] // 'c'
+        100u32 => [0x01, 0x01, 0x0F, 0x11, 0x11, 0x11, 0x0F] // 'd'
+        101u32 => [0x00, 0x00, 0x0E, 0x11, 0x1F, 0x10, 0x0E] // 'e'
+        102u32 => [0x06, 0x08, 0x1E, 0x08, 0x08, 0x08, 0x08] // 'f'
+        103u32 => [0x00, 0x00, 0x0F, 0x11, 0x0F, 0x01, 0x0E] // 'g'
+        104u32 => [0x10, 0x10, 0x1E, 0x11, 0x11, 0x11, 0x11] // 'h'
+        105u32 => [0x04, 0x00, 0x0C, 0x04, 0x04, 0x04, 0x0E] // 'i'
+        106u32 => [0x02, 0x00, 0x06, 0x02, 0x02, 0x12, 0x0C] // 'j'
+        107u32 => [0x10, 0x10, 0x12, 0x14, 0x18, 0x14, 0x12] // 'k'
+        108u32 => [0x0C, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0E] // 'l'
+        109u32 => [0x00, 0x00, 0x1A, 0x15, 0x15, 0x11, 0x11] // 'm'
+        110u32 => [0x00, 0x00, 0x1E, 0x11, 0x11, 0x11, 0x11] // 'n'
+        111u32 => [0x00, 0x00, 0x0E, 0x11, 0x11, 0x11, 0x0E] // 'o'
+        112u32 => [0x00, 0x00, 0x1E, 0x11, 0x1E, 0x10, 0x10] // 'p'
+        113u32 => [0x00, 0x00, 0x0F, 0x11, 0x0F, 0x01, 0x01] // 'q'
+        114u32 => [0x00, 0x00, 0x16, 0x19, 0x10, 0x10, 0x10] // 'r'
+        115u32 => [0x00, 0x00, 0x0F, 0x10, 0x0E, 0x01, 0x1E] // 's'
+        116u32 => [0x08, 0x08, 0x1E, 0x08, 0x08, 0x09, 0x06] // 't'
+        117u32 => [0x00, 0x00, 0x11, 0x11, 0x11, 0x11, 0x0F] // 'u'
+        118u32 => [0x00, 0x00, 0x11, 0x11, 0x11, 0x0A, 0x04] // 'v'
+        119u32 => [0x00, 0x00, 0x11, 0x11, 0x15, 0x15, 0x0A] // 'w'
+        120u32 => [0x00, 0x00, 0x11, 0x0A, 0x04, 0x0A, 0x11] // 'x'
+        121u32 => [0x00, 0x00, 0x11, 0x11, 0x0F, 0x01, 0x0E] // 'y'
+        122u32 => [0x00, 0x00, 0x1F, 0x02, 0x04, 0x08, 0x1F] // 'z'
+        0x2026u32 => [0x00, 0x00, 0x00, 0x00, 0x00, 0x15, 0x15] // '…'
+        _ => [0x0E, 0x11, 0x02, 0x04, 0x04, 0x00, 0x04] // '?'
+    }
+}
+
+priv fn draw_text(mut pixels: Vec<u8>, img_w: u32, img_h: u32, text: str, x0: i64, y0: i64) {
+    let pen_x = x0
+    for ch in text.chars() {
+        let rows = glyph_rows(ch)
+        for gy in 0..GLYPH_H {
+            let bits = rows[gy.to_u64()]
+            for gx in 0..GLYPH_W {
+                let mask: u8 = 1u8 << (4u8 - gx.to_u8())
+                if (bits & mask) != 0u8 {
+                    for sy in 0..GLYPH_SCALE {
+                        for sx in 0..GLYPH_SCALE {
+                            let px = pen_x + (gx * GLYPH_SCALE + sx).to_i64()
+                            let py = y0 + (gy * GLYPH_SCALE + sy).to_i64()
+                            if px >= 0 && py >= 0 && px.to_u32() < img_w && py.to_u32() < img_h {
+                                let off = (py.to_u64() * img_w.to_u64() + px.to_u64()) * 4
+                                pixels[off] = 255u8
+                                pixels[off + 1] = 255u8
+                                pixels[off + 2] = 255u8
+                                pixels[off + 3] = 255u8
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        pen_x += GLYPH_ADVANCE.to_i64()
+    }
+}
+
+priv fn crop_rgba(src: image.Image, x0: u32, y0: u32, cw: u32, ch: u32) -> image.Image {
+    let out = Vec.filled<u8>((cw.to_u64() * ch.to_u64()) * 4, 255u8)
+    for y in 0..ch {
+        for x in 0..cw {
+            let s_off = ((y0 + y).to_u64() * src.w.to_u64() + (x0 + x).to_u64()) * 4
+            let d_off = (y.to_u64() * cw.to_u64() + x.to_u64()) * 4
+            out[d_off] = src.pixels[s_off]
+            out[d_off + 1] = src.pixels[s_off + 1]
+            out[d_off + 2] = src.pixels[s_off + 2]
+            out[d_off + 3] = src.pixels[s_off + 3]
+        }
+    }
+    image.Image { w: cw, h: ch, pixels: move out }
+}
+
+priv fn blit_rgba(mut dst: Vec<u8>, dst_w: u32, dst_h: u32, src: image.Image, dx: u32, dy: u32) {
+    for y in 0..src.h {
+        let ty = dy + y
+        if ty >= dst_h { break }
+        for x in 0..src.w {
+            let tx = dx + x
+            if tx >= dst_w { break }
+            let s_off = (y.to_u64() * src.w.to_u64() + x.to_u64()) * 4
+            let d_off = (ty.to_u64() * dst_w.to_u64() + tx.to_u64()) * 4
+            dst[d_off] = src.pixels[s_off]
+            dst[d_off + 1] = src.pixels[s_off + 1]
+            dst[d_off + 2] = src.pixels[s_off + 2]
+            dst[d_off + 3] = 255u8
+        }
+    }
+}
+
+priv fn hex_encode(bytes: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(bytes.len() * 2)
+    for i in 0..bytes.len() {
+        out.push_hex(bytes[i].to_u64(), 2, std.enc.Case.Lower)
+    }
+    try { out.to_str()? } catch { _ => "" }
+}
+
+/// items: (label, png path). Returns a cached PNG path under `root`; same content renders once.
+pub fn render_grid(
+    items: [(str, str)],
+    root: str,
+) -> str needs { std.sys.Fs } fails { gymclaw.error.Error } {
+    let parts: Vec<str> = []
+    for i in 0..items.len() {
+        let (l, p) = items[i]
+        let ls = std.json.encode(l)
+        let ps = std.json.encode(p)
+        parts.push("[$ls, $ps]")
+    }
+    let dumped = std.text.join(parts, ", ")
+    let key_input = ensure_ascii("[$dumped]")
+    let digest = std.crypto.sha256(std.bytes.of_str(key_input).view_of())
+    let hex_key = hex_encode(digest)
+    let dir = std.path.join(root, hex_key[0..16].clone())
+    let path = std.path.join(dir, "preview.png")
+    let exists = try { std.sys.Fs.exists(path)? } catch { _ => false }
+    if exists {
+        return path
+    }
+    let count = items.len().to_u32()
+    let rows = if count == 0u32 { 1u32 } else { (count + COLUMNS - 1u32) / COLUMNS }
+    let width = COLUMNS * TILE + (COLUMNS + 1u32) * GAP
+    let height = rows * (TILE + LABEL) + (rows + 1u32) * GAP
+    let canvas_pixels = Vec.filled<u8>((width.to_u64() * height.to_u64()) * 4, 0u8)
+    // Set opaque alpha channel on black background
+    let total_px = width.to_u64() * height.to_u64()
+    for p in 0..total_px {
+        canvas_pixels[p * 4 + 3] = 255u8
+    }
+    let max_chars = (TILE / GLYPH_ADVANCE).to_u64()
+    for index in 0..items.len() {
+        let (label, png_path) = items[index]
+        let idx_u32 = index.to_u32()
+        let x = GAP + (idx_u32 % COLUMNS) * (TILE + GAP)
+        let y = GAP + (idx_u32 / COLUMNS) * (TILE + LABEL + GAP)
+        let raw = try {
+            std.sys.Fs.read(png_path)?
+        } catch {
+            e => fail gymclaw.error.domain("ASSET_MISSING", "$png_path: $e")
+        }
+        let art = try {
+            image.decode(raw.view_of(), image.Caps.default())?
+        } catch {
+            e => fail gymclaw.error.domain("ASSET_MISSING", "$png_path: $e")
+        }
+        let margin = art.w / 12u32
+        let cw = if art.w > 2u32 * margin { art.w - 2u32 * margin } else { art.w }
+        let ch = if art.h > 2u32 * margin { art.h - 2u32 * margin } else { art.h }
+        let cropped = crop_rgba(art, margin, margin, cw, ch)
+        let resized = try {
+            image.resize(cropped, TILE, TILE)?
+        } catch {
+            e => fail gymclaw.error.domain("IO_ERROR", "resize failed: $e")
+        }
+        blit_rgba(mut canvas_pixels, width, height, resized, x, y)
+        let full_text = "${index + 1}. $label"
+        let char_count = 0u64
+        for _ in full_text.chars() {
+            char_count += 1
+        }
+        let display = if char_count > max_chars && max_chars > 4 {
+            let out_b = std.bytes.Bytes.new()
+            let keep = max_chars - 1
+            let kept = 0u64
+            for ch in full_text.chars() {
+                if kept >= keep { break }
+                if ch < 128u32 {
+                    out_b.push_byte(ch.to_u8())
+                } else {
+                    out_b.push_byte('?')
+                }
+                kept += 1
+            }
+            out_b.push_str("…")
+            try { out_b.to_str()? } catch { _ => full_text.clone() }
+        } else {
+            full_text
+        }
+        let display_chars = 0u64
+        for _ in display.chars() { display_chars += 1 }
+        let text_w = (display_chars * GLYPH_ADVANCE.to_u64()).to_i64()
+        let tx = x.to_i64() + (TILE.to_i64() - text_w) / 2
+        let ty = (y + TILE + 22u32).to_i64()
+        draw_text(mut canvas_pixels, width, height, display, tx, ty)
+    }
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+    } catch {
+        e => fail gymclaw.error.io_err("mkdir $dir: $e")
+    }
+    let canvas = image.Image { w: width, h: height, pixels: move canvas_pixels }
+    let encoded = try {
+        image.png_encode(canvas)?
+    } catch {
+        e => fail gymclaw.error.domain("IO_ERROR", "$path: $e")
+    }
+    try {
+        std.sys.Fs.write_atomic(path, encoded.view_of())?
+    } catch {
+        e => fail gymclaw.error.io_err("$path: $e")
+    }
+    path
+}
+
+test "ensure_ascii escapes non-ascii and surrogate pairs" {
+    assert ensure_ascii("hello") == "hello"
+    assert ensure_ascii("8–12") == "8\\u201312"
+    assert ensure_ascii("🏋") == "\\ud83c\\udfcb"
+}
+
+test "render_grid caches valid png without tmp leftovers" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("gymclaw-preview-")?
+        let root = tmp.path().clone()
+        defer { try { tmp.close()? } catch { _ => {} } }
+        let tile_path = std.path.join(root, "tile.png")
+        let tile_pixels = Vec.filled<u8>(64 * 64 * 4, 120u8)
+        for p in 0..(64 * 64) {
+            tile_pixels[p * 4 + 3] = 255u8
+        }
+        let tile_img = image.Image { w: 64u32, h: 64u32, pixels: move tile_pixels }
+        let tile_png = image.png_encode(tile_img)?
+        std.sys.Fs.write(tile_path, tile_png)?
+
+        let items: Vec<(str, str)> = [("Bench Press", tile_path)]
+        let out = render_grid(items.view_of(), root)?
+        assert std.sys.Fs.exists(out)?
+        let bytes = std.sys.Fs.read(out)?
+        let decoded = image.decode(bytes.view_of(), image.Caps.default())?
+        assert decoded.w == COLUMNS * TILE + (COLUMNS + 1u32) * GAP
+        assert decoded.h == (TILE + LABEL) + 2u32 * GAP
+
+        // Second call hits cache and returns the same path.
+        assert render_grid(items.view_of(), root)? == out
+    }
+}

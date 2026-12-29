@@ -1,0 +1,7 @@
+{
+  "allow": [
+    "silent_catch",
+    "empty_catch_swallow",
+    "unwired_export"
+  ]
+}

@@ -1,0 +1,413 @@
+/// Formal finite-state model checking and shrinking property tests using Blood's `verify` package.
+/// Exhaustively explores all reachable states of gymclaw's two most critical state machines
+/// (Outbox delivery and Workout/Coach lifecycle) and property-tests set parsing & progression.
+namespace gymclaw.verify_models
+
+// ============================================================================
+// 1. Outbox Delivery State Machine — Exhaustive Finite-State Model Check
+// ============================================================================
+
+@derive(Copy, Eq, Hash, Show)
+pub enum OutboxStatus { Pending, Sending, Sent, Unknown, Cancelled }
+
+@derive(Copy, Eq, Hash, Show)
+pub struct OutboxState {
+    pub status: OutboxStatus
+    pub send_attempts: u8
+    pub confirmed_sent: u8
+    pub acked: bool
+    pub needs_owner_resolution: bool
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum OutboxAction {
+    ClaimForSend
+    Telegram200
+    Telegram429Requeue
+    Telegram403Blocked
+    Telegram4xxBadRequest
+    Telegram5xxOrCrash
+    CrashRecoveryTick
+    OwnerResolveAsSent
+    OwnerResolveAsCancel
+}
+
+pub struct OutboxModel {}
+
+impl verify.Model<OutboxState, OutboxAction> for OutboxModel {
+    fn init(m: OutboxModel, mut out: Vec<OutboxState>) {
+        out.push(OutboxState {
+            status: .Pending,
+            send_attempts: 0u8,
+            confirmed_sent: 0u8,
+            acked: false,
+            needs_owner_resolution: false,
+        })
+    }
+
+    fn actions(m: OutboxModel, s: OutboxState, mut out: Vec<OutboxAction>) {
+        match s.status {
+            .Pending => {
+                // Limit 429 retry loops to keep state space finite while still exploring retries.
+                if s.send_attempts < 3u8 {
+                    out.push(.ClaimForSend)
+                }
+            }
+            .Sending => {
+                out.push(.Telegram200)
+                out.push(.Telegram429Requeue)
+                out.push(.Telegram403Blocked)
+                out.push(.Telegram4xxBadRequest)
+                out.push(.Telegram5xxOrCrash)
+                out.push(.CrashRecoveryTick)
+            }
+            .Unknown => {
+                out.push(.CrashRecoveryTick)
+                out.push(.OwnerResolveAsSent)
+                out.push(.OwnerResolveAsCancel)
+            }
+            .Sent | .Cancelled => {}
+        }
+    }
+
+    fn step(m: OutboxModel, s: OutboxState, a: OutboxAction) -> Option<OutboxState> {
+        match (s.status, a) {
+            (.Pending, .ClaimForSend) => .Some(OutboxState {
+                status: .Sending,
+                send_attempts: s.send_attempts + 1u8,
+                confirmed_sent: s.confirmed_sent,
+                acked: s.acked,
+                needs_owner_resolution: false,
+            })
+            (.Sending, .Telegram200) => .Some(OutboxState {
+                status: .Sent,
+                send_attempts: s.send_attempts,
+                confirmed_sent: s.confirmed_sent + 1u8,
+                acked: true,
+                needs_owner_resolution: false,
+            })
+            (.Sending, .Telegram429Requeue) => .Some(OutboxState {
+                status: .Pending,
+                send_attempts: s.send_attempts,
+                confirmed_sent: s.confirmed_sent,
+                acked: false,
+                needs_owner_resolution: false,
+            })
+            (.Sending, .Telegram403Blocked) => .Some(OutboxState {
+                status: .Cancelled,
+                send_attempts: s.send_attempts,
+                confirmed_sent: s.confirmed_sent,
+                acked: true,
+                needs_owner_resolution: false,
+            })
+            (.Sending, .Telegram4xxBadRequest) => .Some(OutboxState {
+                status: .Cancelled,
+                send_attempts: s.send_attempts,
+                confirmed_sent: s.confirmed_sent,
+                acked: false,
+                needs_owner_resolution: false,
+            })
+            (.Sending, .Telegram5xxOrCrash) => .Some(OutboxState {
+                status: .Unknown,
+                send_attempts: s.send_attempts,
+                confirmed_sent: s.confirmed_sent,
+                acked: false,
+                needs_owner_resolution: true,
+            })
+            (.Sending, .CrashRecoveryTick) => .Some(OutboxState {
+                // Crash while SENDING settles to UNKNOWN — NEVER auto-requeued to PENDING.
+                status: .Unknown,
+                send_attempts: s.send_attempts,
+                confirmed_sent: s.confirmed_sent,
+                acked: false,
+                needs_owner_resolution: true,
+            })
+            (.Unknown, .CrashRecoveryTick) => .Some(s)
+            (.Unknown, .OwnerResolveAsSent) => .Some(OutboxState {
+                status: .Sent,
+                send_attempts: s.send_attempts,
+                confirmed_sent: s.confirmed_sent + 1u8,
+                acked: true,
+                needs_owner_resolution: false,
+            })
+            (.Unknown, .OwnerResolveAsCancel) => .Some(OutboxState {
+                status: .Cancelled,
+                send_attempts: s.send_attempts,
+                confirmed_sent: s.confirmed_sent,
+                acked: false,
+                needs_owner_resolution: false,
+            })
+            _ => .None
+        }
+    }
+
+    fn check(m: OutboxModel, s: OutboxState, mut broken: Vec<verify.FailureId>) {
+        // Invariant 1: At-most-once confirmed delivery.
+        if s.confirmed_sent > 1u8 {
+            broken.push(verify.FailureId.invariant("at_most_once_send", verify.FailureKind.Custom("confirmed_sent > 1")))
+        }
+        // Invariant 2: Sent always implies acked == true and confirmed_sent == 1.
+        if s.status == .Sent && (!s.acked || s.confirmed_sent != 1u8) {
+            broken.push(verify.FailureId.invariant("sent_implies_acked", verify.FailureKind.Custom("sent without ack")))
+        }
+        // Invariant 3: Pending or Sending can never be acked.
+        if (s.status == .Pending || s.status == .Sending) && s.acked {
+            broken.push(verify.FailureId.invariant("active_never_acked", verify.FailureKind.Custom("active delivery acked")))
+        }
+        // Invariant 4: Unknown always flags owner resolution and is never acked.
+        if s.status == .Unknown && (!s.needs_owner_resolution || s.acked) {
+            broken.push(verify.FailureId.invariant("unknown_needs_owner", verify.FailureKind.Custom("unknown state inconsistent")))
+        }
+    }
+}
+
+// ============================================================================
+// 2. Workout & Coach Lifecycle State Machine — Exhaustive Finite-State Model Check
+// ============================================================================
+
+@derive(Copy, Eq, Hash, Show)
+pub enum ExState { Pending, Active, Deferred, Completed, Skipped }
+
+@derive(Copy, Eq, Hash, Show)
+pub struct WorkoutModelState {
+    pub status: gymclaw.db.models.WorkoutStatus
+    pub ex0: ExState
+    pub ex1: ExState
+    pub sets0: u8
+    pub sets1: u8
+    pub rest_active: bool
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum WorkoutAction {
+    LogWorkingSet
+    RestOver
+    SkipRest
+    DeferActive
+    SkipActive
+    ResumeDeferred0
+    ResumeDeferred1
+    FinishWorkout
+}
+
+pub struct WorkoutModel {}
+
+priv fn active_idx(s: WorkoutModelState) -> Option<u8> {
+    if s.ex0 == .Active { .Some(0u8) }
+    else if s.ex1 == .Active { .Some(1u8) }
+    else { .None }
+}
+
+priv fn settle_model(mut s: WorkoutModelState) -> WorkoutModelState {
+    // If an exercise is active and still needs sets, stay SetActive (or Resting if rest_active).
+    if active_idx(s) is .Some(_) {
+        s.status = if s.rest_active { .Resting } else { .SetActive }
+        return s
+    }
+    // Otherwise promote the first Pending exercise.
+    if s.ex0 == .Pending {
+        s.ex0 = .Active
+        s.status = .SetActive
+        s.rest_active = false
+        return s
+    }
+    if s.ex1 == .Pending {
+        s.ex1 = .Active
+        s.status = .SetActive
+        s.rest_active = false
+        return s
+    }
+    // If only Deferred exercises remain, status is ExerciseActive.
+    if s.ex0 == .Deferred || s.ex1 == .Deferred {
+        s.status = .ExerciseActive
+        s.rest_active = false
+        return s
+    }
+    // Everything resolved -> WorkoutComplete.
+    s.status = .WorkoutComplete
+    s.rest_active = false
+    s
+}
+
+impl verify.Model<WorkoutModelState, WorkoutAction> for WorkoutModel {
+    fn init(m: WorkoutModel, mut out: Vec<WorkoutModelState>) {
+        out.push(WorkoutModelState {
+            status: .SetActive,
+            ex0: .Active,
+            ex1: .Pending,
+            sets0: 0u8,
+            sets1: 0u8,
+            rest_active: false,
+        })
+    }
+
+    fn actions(m: WorkoutModel, s: WorkoutModelState, mut out: Vec<WorkoutAction>) {
+        match s.status {
+            .SetActive => {
+                out.push(.LogWorkingSet)
+                out.push(.DeferActive)
+                out.push(.SkipActive)
+            }
+            .Resting => {
+                out.push(.RestOver)
+                out.push(.SkipRest)
+                out.push(.LogWorkingSet)
+            }
+            .ExerciseActive => {
+                if s.ex0 == .Deferred { out.push(.ResumeDeferred0) }
+                if s.ex1 == .Deferred { out.push(.ResumeDeferred1) }
+            }
+            .WorkoutComplete => {
+                out.push(.FinishWorkout)
+            }
+            .PlanUpdated => {}
+        }
+    }
+
+    fn step(m: WorkoutModel, s: WorkoutModelState, a: WorkoutAction) -> Option<WorkoutModelState> {
+        let next = s
+        match a {
+            .LogWorkingSet => {
+                let Some(idx) = active_idx(next) else { return .None }
+                if idx == 0u8 {
+                    next.sets0 += 1u8
+                    if next.sets0 >= 2u8 {
+                        next.ex0 = .Completed
+                        next.rest_active = false
+                    } else {
+                        next.rest_active = true
+                    }
+                } else {
+                    next.sets1 += 1u8
+                    if next.sets1 >= 2u8 {
+                        next.ex1 = .Completed
+                        next.rest_active = false
+                    } else {
+                        next.rest_active = true
+                    }
+                }
+                .Some(settle_model(mut next))
+            }
+            .RestOver | .SkipRest => {
+                if !next.rest_active { return .None }
+                next.rest_active = false
+                .Some(settle_model(mut next))
+            }
+            .DeferActive => {
+                let Some(idx) = active_idx(next) else { return .None }
+                if idx == 0u8 { next.ex0 = .Deferred } else { next.ex1 = .Deferred }
+                next.rest_active = false
+                .Some(settle_model(mut next))
+            }
+            .SkipActive => {
+                let Some(idx) = active_idx(next) else { return .None }
+                if idx == 0u8 { next.ex0 = .Skipped } else { next.ex1 = .Skipped }
+                next.rest_active = false
+                .Some(settle_model(mut next))
+            }
+            .ResumeDeferred0 => {
+                if next.ex0 != .Deferred || active_idx(next).is_some() { return .None }
+                next.ex0 = .Active
+                next.status = .SetActive
+                .Some(next)
+            }
+            .ResumeDeferred1 => {
+                if next.ex1 != .Deferred || active_idx(next).is_some() { return .None }
+                next.ex1 = .Active
+                next.status = .SetActive
+                .Some(next)
+            }
+            .FinishWorkout => {
+                if next.status != .WorkoutComplete { return .None }
+                next.status = .PlanUpdated
+                .Some(next)
+            }
+        }
+    }
+
+    fn check(m: WorkoutModel, s: WorkoutModelState, mut broken: Vec<verify.FailureId>) {
+        // Invariant 1: At most one exercise is Active at any time.
+        if s.ex0 == .Active && s.ex1 == .Active {
+            broken.push(verify.FailureId.invariant("single_active_exercise", verify.FailureKind.Custom("two exercises active")))
+        }
+        // Invariant 2: SetActive or Resting requires an Active exercise.
+        if (s.status == .SetActive || s.status == .Resting) && active_idx(s).is_none() {
+            broken.push(verify.FailureId.invariant("active_status_has_exercise", verify.FailureKind.Custom("no active exercise")))
+        }
+        // Invariant 3: Resting requires rest_active == true and at least 1 set logged.
+        if s.status == .Resting && (!s.rest_active || (s.sets0 == 0u8 && s.sets1 == 0u8)) {
+            broken.push(verify.FailureId.invariant("resting_requires_set", verify.FailureKind.Custom("resting without set")))
+        }
+        // Invariant 4: WorkoutComplete or PlanUpdated has zero unresolved exercises and no rest timer.
+        if s.status == .WorkoutComplete || s.status == .PlanUpdated {
+            let ex0_done = s.ex0 == .Completed || s.ex0 == .Skipped
+            let ex1_done = s.ex1 == .Completed || s.ex1 == .Skipped
+            if !ex0_done || !ex1_done || s.rest_active {
+                broken.push(verify.FailureId.invariant("complete_all_resolved", verify.FailureKind.Custom("unresolved exercise on complete")))
+            }
+        }
+    }
+}
+
+test "model check outbox delivery state machine exhaustively" {
+    let sp = verify.spec<OutboxModel, OutboxState, OutboxAction>(OutboxModel {})
+    let space = sp.explore(verify.ExploreOptions { name: "outbox", max_states: .Some(10_000u64) })
+    assert space.is_exhausted()
+    assert space.states_len() > 5u64
+    let _ = dbg("outbox states=${space.states_len()} edges=${space.generated_edges()}")
+}
+
+test "model check workout coach lifecycle state machine exhaustively" {
+    let sp = verify.spec<WorkoutModel, WorkoutModelState, WorkoutAction>(WorkoutModel {})
+    let space = sp.explore(verify.ExploreOptions { name: "workout_lifecycle", max_states: .Some(10_000u64) })
+    assert space.is_exhausted()
+    assert space.states_len() > 10u64
+    let _ = dbg("workout states=${space.states_len()} edges=${space.generated_edges()}")
+}
+
+// ============================================================================
+// 3. Property-Based Shrinking Tests (set_parser & double_progression)
+// ============================================================================
+
+test "property: set_parser round-trips reps x weight in kg and lb" {
+    verify.property(verify.TrialOptions { seed: 42u64, trials: 400u64 }) { mut t =>
+        let reps = (t.pick(25u64) + 1u64).to_i64()
+        let half_kg = t.pick(400u64).to_f64() * 0.5
+        let text = "${reps}x${half_kg}"
+        let parsed_opt = try {
+            Option<gymclaw.domain.set_parser.SetInput>.Some(
+                gymclaw.domain.set_parser.parse_set(text, .Some(half_kg), false, gymclaw.db.models.WeightUnit.Kg)?
+            )
+        } catch {
+            _ => Option<gymclaw.domain.set_parser.SetInput>.None
+        }
+        match parsed_opt {
+            .Some(parsed) => {
+                let valid = try {
+                    parsed.validate()?
+                    true
+                } catch {
+                    _ => false
+                }
+                valid && parsed.reps == reps && std.f64.abs(parsed.weight - half_kg) < 0.01
+            }
+            .None => false
+        }
+    }
+}
+
+test "property: double_progression is monotone when all sets hit rep_max" {
+    verify.property(verify.TrialOptions { seed: 1337u64, trials: 400u64 }) { mut t =>
+        let target = (t.pick(200u64) + 5u64).to_f64() * 1.0
+        let rep_min = (t.pick(6u64) + 5u64).to_i64()
+        let rep_max = rep_min + (t.pick(5u64) + 1u64).to_i64()
+        let inc = if t.pick(2u64) == 0u64 { 2.5 } else { 5.0 }
+        let sets: Vec<gymclaw.domain.progression.PerformanceSet> = [
+            gymclaw.domain.progression.PerformanceSet { weight: target, reps: rep_max },
+            gymclaw.domain.progression.PerformanceSet { weight: target, reps: rep_max },
+        ]
+        let dec = gymclaw.domain.progression.double_progression("bench", target, rep_min, rep_max, 2u64, inc, sets.view_of())
+        // Hitting rep_max on all planned sets must never decrease weight and must increase by inc.
+        dec.next_weight >= target && std.f64.abs(dec.next_weight - (target + inc)) < 0.001
+    }
+}

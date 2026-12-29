@@ -1,0 +1,174 @@
+/// Double progression: complete the prescribed volume at the target weight, or hold.
+/// The heaviest weight the owner managed across a complete outing (reps within `REP_SLACK`
+/// of the range's bottom) becomes the new baseline, whether heavier (ramp-up) or lighter
+/// (deload / switch to bodyweight).
+namespace gymclaw.domain.progression
+
+@derive(Copy, Eq, Show)
+pub struct PerformanceSet {
+    pub weight: f64
+    pub reps: i64
+}
+
+@derive(Eq, Show)
+pub struct ProgressionDecision {
+    pub exercise_id: str
+    pub previous_weight: f64
+    pub next_weight: f64
+    pub progressed: bool
+    pub reason: str
+}
+
+/// Reps a set may fall short of `rep_min` and still count as managed: 6 x 55 on an 8-12 range
+/// keeps 55 to build reps on; 4 x 55 is too heavy.
+pub const REP_SLACK: i64 = 2
+
+/// Weights compared and added in tenths of grams, so 82.5 + 2.5 is exactly 85.
+priv fn milli(weight: f64) -> i64 {
+    std.f64.round(weight * 10_000.0).to_i64()
+}
+
+pub fn ProgressionDecision.to_json(d: ProgressionDecision) -> std.json.Value {
+    gymclaw.json_util.obj_val([
+        ("exercise_id", gymclaw.json_util.str_val(d.exercise_id)),
+        ("previous_weight", gymclaw.json_util.f64_val(d.previous_weight)),
+        ("next_weight", gymclaw.json_util.f64_val(d.next_weight)),
+        ("progressed", gymclaw.json_util.bool_val(d.progressed)),
+        ("reason", gymclaw.json_util.str_val(d.reason)),
+    ])
+}
+
+pub fn double_progression(
+    exercise_id: str,
+    target_weight: f64,
+    rep_min: i64,
+    rep_max: i64,
+    required_sets: u64,
+    increment: f64,
+    performance: [PerformanceSet],
+) -> ProgressionDecision {
+    // An extra set is still the prescribed volume done.
+    let complete = performance.len() >= required_sets
+    let target = milli(target_weight)
+    let managed: Option<i64> = .None
+    for i in 0..performance.len() {
+        let s = performance[i]
+        if s.reps >= rep_min - REP_SLACK {
+            let w = milli(s.weight)
+            match managed {
+                .Some(cur) => {
+                    if w > cur {
+                        managed = .Some(w)
+                    }
+                }
+                .None => {
+                    managed = .Some(w)
+                }
+            }
+        }
+    }
+    let base = if complete {
+        match managed {
+            .Some(w) => w
+            .None => target
+        }
+    } else {
+        target
+    }
+    let stepped_down = complete && base < target
+    let all_met = true
+    for i in 0..performance.len() {
+        let s = performance[i]
+        if milli(s.weight) < base || s.reps < rep_max {
+            all_met = false
+            break
+        }
+    }
+    // Stepping down (deload or switching to bodyweight) holds at the new weight instead of bumping right back up.
+    let achieved = complete && !stepped_down && all_met
+    let next_milli = if achieved { base + milli(increment) } else { base }
+    let next_weight = next_milli.to_f64() / 10_000.0
+    let reason = if achieved {
+        "threshold_achieved"
+    } else if !complete {
+        "incomplete_volume"
+    } else if base > target {
+        "hold_heavier_than_target"
+    } else if stepped_down {
+        "follow_lighter"
+    } else {
+        "hold_target_not_met"
+    }
+    ProgressionDecision {
+        exercise_id: exercise_id.clone(),
+        previous_weight: target_weight,
+        next_weight,
+        progressed: achieved,
+        reason,
+    }
+}
+
+priv fn run_case(target: f64, rep_max: i64, sets: u64, increment: f64, perf: [(f64, i64)]) -> ProgressionDecision {
+    let items: Vec<PerformanceSet> = []
+    for i in 0..perf.len() {
+        let (w, r) = perf[i]
+        items.push(PerformanceSet { weight: w, reps: r })
+    }
+    double_progression("bench", target, 8, rep_max, sets, increment, items.view_of())
+}
+
+test "double progression needs every set at target and rep_max" {
+    let r1 = run_case(80.0, 10, 3, 2.5, [(80.0, 10), (80.0, 10), (80.0, 10)])
+    assert r1.progressed && r1.next_weight == 82.5 && r1.reason == "threshold_achieved"
+
+    let r2 = run_case(80.0, 10, 3, 2.5, [(80.0, 10), (80.0, 9), (80.0, 10)])
+    assert !r2.progressed && r2.next_weight == 80.0 && r2.reason == "hold_target_not_met"
+
+    let r3 = run_case(80.0, 10, 3, 2.5, [(80.0, 10), (80.0, 10)])
+    assert !r3.progressed && r3.next_weight == 80.0 && r3.reason == "incomplete_volume"
+
+    let r4 = run_case(80.0, 10, 3, 2.5, [(80.0, 10), (75.0, 10), (80.0, 10)])
+    assert !r4.progressed && r4.next_weight == 80.0
+
+    let r5 = run_case(80.0, 10, 3, 2.5, [(80.0, 12), (80.0, 11), (80.0, 10)])
+    assert r5.progressed && r5.next_weight == 82.5
+
+    // Exact tenths-of-gram arithmetic avoids 0.2 + 0.1 = 0.30000000000000004
+    let r6 = run_case(0.2, 10, 1, 0.1, [(0.2, 10)])
+    assert r6.next_weight == 0.3
+}
+
+test "the heaviest managed set becomes the baseline" {
+    assert run_case(50.0, 12, 2, 2.5, [(50.0, 8), (55.0, 8)]).next_weight == 55.0
+    // Two reps short of 8 still counts; four short is too heavy.
+    assert run_case(50.0, 12, 2, 2.5, [(50.0, 10), (55.0, 6)]).next_weight == 55.0
+    assert run_case(50.0, 12, 2, 2.5, [(50.0, 10), (55.0, 4)]).next_weight == 50.0
+    assert run_case(50.0, 12, 2, 2.5, [(50.0, 8), (55.0, 8), (55.0, 8)]).next_weight == 55.0
+    // Progress only once every set is at the new weight and at rep max.
+    let ramp = run_case(50.0, 12, 2, 2.5, [(50.0, 12), (55.0, 12)])
+    assert ramp.next_weight == 55.0 && ramp.reason == "hold_heavier_than_target"
+    assert run_case(55.0, 12, 2, 2.5, [(55.0, 12), (55.0, 12)]).next_weight == 57.5
+}
+
+test "lighter or bodyweight complete session steps target down" {
+    let lighter = run_case(40.0, 12, 2, 2.5, [(10.0, 10), (10.0, 10)])
+    assert lighter.next_weight == 10.0
+    assert lighter.reason == "follow_lighter"
+    assert !lighter.progressed
+
+    // One backed-off set does not drop the target.
+    let mixed = run_case(40.0, 12, 2, 2.5, [(40.0, 10), (30.0, 10)])
+    assert mixed.next_weight == 40.0
+    assert mixed.reason == "hold_target_not_met"
+
+    // Switching from weighted to bodyweight at rep_max holds at 0 kg.
+    let bw = run_case(40.0, 12, 2, 2.5, [(0.0, 12), (0.0, 12)])
+    assert bw.next_weight == 0.0
+    assert bw.reason == "follow_lighter"
+    assert !bw.progressed
+
+    // Incomplete volume still holds.
+    let partial = run_case(40.0, 12, 2, 2.5, [(10.0, 10)])
+    assert partial.next_weight == 40.0
+    assert partial.reason == "incomplete_volume"
+}

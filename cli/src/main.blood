@@ -1,0 +1,609 @@
+/// CLI entry point for gymclaw (all 13 subcommands: drop-in replacement for the Rust binary).
+namespace gymclaw_cli
+
+/// Prints each model step to stderr (used by `gymclaw replay`).
+pub layer TapChatModel(move inner: gymclaw.agent.openrouter.OpenRouter): gymclaw.agent.ChatModel needs {
+    http.Client,
+    std.sys.Clock,
+    std.sys.Stdio,
+} {
+    fn complete(
+        model: str,
+        messages: [std.json.Value],
+        tools: [std.json.Value],
+        force_text: bool,
+    ) -> gymclaw.agent.openrouter.ModelReply fails { gymclaw.error.Error } {
+        let reply = try {
+            inner.complete(model, messages, tools, force_text)?
+        } catch {
+            e => {
+                std.sys.Stdio.eprintln("model error: ${e.message()}")
+                fail e
+            }
+        }
+        let u = reply.usage
+        std.sys.Stdio.eprintln("--- step (${reply.ms} ms; tokens in ${u.input}, out ${u.output})")
+        for key in ["reasoning", "content"] {
+            match gymclaw.json_util.get_str(reply.message, key) {
+                .Some(t) => {
+                    if !t.trim().is_empty() {
+                        std.sys.Stdio.eprintln("$key: $t")
+                    }
+                }
+                .None => {}
+            }
+        }
+        reply
+    }
+}
+
+priv fn write_stdout(s: str) needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out(std.bytes.of_str(s).view_of())?
+    } catch {
+        _ => {}
+    }
+}
+
+priv fn print_json(v: std.json.Value) needs { std.sys.Stdio } {
+    write_stdout("${v.encode()}\n")
+}
+
+priv fn read_stdin_str() -> str needs { std.sys.Stdio } fails { gymclaw.error.Error } {
+    let b = try {
+        std.sys.Stdio.read_all_bytes(std.u64.MAX)?
+    } catch {
+        e => fail gymclaw.error.io_err("stdin read failed: $e")
+    }
+    try {
+        b.to_str()?
+    } catch {
+        _ => fail gymclaw.error.domain("INVALID_UTF8", "stdin was not valid UTF-8")
+    }
+}
+
+priv fn usage_text() -> str {
+    """
+gymclaw - Private Telegram gym coach (Blood runtime)
+
+Usage: gymclaw <COMMAND> [ARGS]
+
+Commands:
+  serve                              Run the bot (Telegram, agent, scheduler, outbox)
+  migrate                            Create or upgrade the database schema
+  call <TOOL> [ARGS] [--now TS] [--request-id ID]
+  tools                              List tools with their argument schemas
+  backup [DEST]                      Consistent copy of the database
+  replay --at TS [--db PATH] [--key KEY] [--model M] [--provider P]
+  rewind <RUN> [--db PATH] [--turns DIR]
+  eval [--key KEY] [--model M] [--provider P] [--filter SUB]
+  export [PATH]                      Export logged sets as Strong/Hevy CSV
+  illustrations missing              List exercises missing illustrations
+  dashboard [--addr A] [--allowed-host H]
+  doctor                             Verify environment, DB, Telegram and OpenRouter
+  crowd-test                         Test configured gym crowd source once
+  crowd-reset                        Clear bound gym crowd source
+"""
+}
+
+priv fn opt_flag(args: [str], name: str) -> Option<str> {
+    let i: u64 = 0
+    let prefix = "$name="
+    while i < args.len() {
+        let a = args[i]
+        if a == name && i + 1 < args.len() {
+            return .Some(args[i + 1].clone())
+        }
+        if a.starts_with(prefix) {
+            return .Some(a[prefix.len()..a.len()].clone())
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn positional_args(args: [str], value_flags: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        let is_val_flag = false
+        for f in value_flags {
+            if a == f {
+                is_val_flag = true
+                break
+            }
+        }
+        if is_val_flag {
+            i += 2
+        } else if a.starts_with("--") {
+            i += 1
+        } else {
+            out.push(a.clone())
+            i += 1
+        }
+    }
+    out
+}
+
+priv fn cmd_call(sub_args: [str]) -> std.json.Value needs {
+    std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio,
+    gymclaw.db.sqlite.Sqlite3,
+} fails { gymclaw.error.Error } {
+    let pos = positional_args(sub_args, ["--now", "--request-id"])
+    if pos.is_empty() {
+        fail gymclaw.error.domain("USAGE", "usage: gymclaw call <tool> [args] [--now TS] [--request-id ID]")
+    }
+    let tool = pos[0]
+    let raw_args: Option<str> = if pos.len() >= 2 { .Some(pos[1].clone()) } else { .None }
+    let now_flag = opt_flag(sub_args, "--now")
+    let req_flag = opt_flag(sub_args, "--request-id")
+
+    let (data_dir, db_path) = gymclaw.config.paths()
+    let conn = gymclaw.db.open(db_path)?
+    defer conn.close()
+    let args_val = match raw_args {
+        .Some(text) => {
+            let s = if text == "-" { read_stdin_str()? } else { text }
+            gymclaw.json_util.parse(s)?
+        }
+        .None => gymclaw.json_util.empty_obj()
+    }
+    let res = gymclaw.db.in_tx(conn) {
+        let now = match now_flag {
+            .Some(text) => {
+                let p = gymclaw.domain.profile.get_profile(conn)?
+                gymclaw.time.Ts.parse(text, .Some(p.tz()))?
+            }
+            .None => gymclaw.time.Ts.now()
+        }
+        let req_id = match req_flag {
+            .Some(r) => r
+            .None => "cli:${gymclaw.db.new_id()}"
+        }
+        let recipient: Option<str> = try {
+            let oid = gymclaw.config.owner_id()?
+            Option<str>.Some("$oid")
+        } catch {
+            _ => Option<str>.None
+        }
+        let cx = gymclaw.tools.Ctx.new(conn, now, req_id, data_dir, recipient)
+        gymclaw.tools.call(mut cx, tool, args_val)?
+    }?
+    let has_data = match res {
+        .Object { .. } => res.get_view("data").is_some()
+        _ => false
+    }
+    if has_data {
+        gymclaw.json_util.merge_objects(
+            gymclaw.json_util.obj_val([("ok", gymclaw.json_util.bool_val(true))]),
+            res,
+        )
+    } else {
+        gymclaw.json_util.obj_val([
+            ("ok", gymclaw.json_util.bool_val(true)),
+            ("data", res),
+        ])
+    }
+}
+
+priv fn cmd_doctor() -> std.json.Value needs {
+    std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, http.Client,
+    gymclaw.db.sqlite.Sqlite3,
+} {
+    let (_, db_path) = gymclaw.config.paths()
+    let db_exists = std.sys.Fs.exists(db_path) ?? false
+    let db_check = if !db_exists {
+        gymclaw.json_util.obj_val([
+            ("ok", gymclaw.json_util.bool_val(false)),
+            ("path", gymclaw.json_util.str_val(db_path)),
+            ("error", gymclaw.json_util.str_val("database file does not exist (run `gymclaw migrate`)")),
+        ])
+    } else {
+        try {
+            let conn = gymclaw.db.open_readonly(db_path)?
+            defer conn.close()
+            let version = conn.query_i64("PRAGMA user_version;", [])?
+            let expected = gymclaw.db.expected_version()
+            let setup_done = try { gymclaw.domain.onboarding.finished(conn)? } catch { _ => false }
+            let rt_enabled = try {
+                let auth = gymclaw.runtime.outbox.runtime_authority(conn)?
+                auth.enabled
+            } catch {
+                _ => false
+            }
+            let ics_ok = try {
+                let st = gymclaw.domain.personal_calendar.status(conn)?
+                gymclaw.json_util.get_bool(st, "connected") ?? false
+            } catch {
+                _ => false
+            }
+            let pairs: Vec<(str, std.json.Value)> = [
+                ("ok", gymclaw.json_util.bool_val(version == expected)),
+                ("path", gymclaw.json_util.str_val(db_path)),
+                ("schema_version", gymclaw.json_util.i64_val(version)),
+                ("expected_schema_version", gymclaw.json_util.i64_val(expected)),
+                ("setup_done", gymclaw.json_util.bool_val(setup_done)),
+                ("runtime_enabled", gymclaw.json_util.bool_val(rt_enabled)),
+                ("personal_ics", gymclaw.json_util.bool_val(ics_ok)),
+            ]
+            if version < expected {
+                pairs.push(("error", gymclaw.json_util.str_val("database schema is behind ($version < $expected); run `gymclaw migrate`")))
+            } else if version > expected {
+                pairs.push(("error", gymclaw.json_util.str_val("database schema is newer than this binary ($version > $expected)")))
+            }
+            gymclaw.json_util.obj_val(move pairs)
+        } catch {
+            e => gymclaw.json_util.obj_val([
+                ("ok", gymclaw.json_util.bool_val(false)),
+                ("path", gymclaw.json_util.str_val(db_path)),
+                ("error", gymclaw.json_util.str_val(e.message())),
+            ])
+        }
+    }
+    let owner_ok = try {
+        let _ = gymclaw.config.owner_id()?
+        true
+    } catch {
+        _ => false
+    }
+    let tg_check = match gymclaw.config.telegram_token() {
+        .None => gymclaw.json_util.obj_val([
+            ("ok", gymclaw.json_util.bool_val(false)),
+            ("error", gymclaw.json_util.str_val("TELEGRAM_BOT_TOKEN not set")),
+        ])
+        .Some(token) => {
+            try {
+                let bot = gymclaw.telegram.client.Bot.new(token)
+                let me = bot.get_me()?
+                gymclaw.json_util.obj_val([
+                    ("ok", gymclaw.json_util.bool_val(true)),
+                    ("username", gymclaw.json_util.opt_str_val(me.username)),
+                ])
+            } catch {
+                e => gymclaw.json_util.obj_val([
+                    ("ok", gymclaw.json_util.bool_val(false)),
+                    ("error", gymclaw.json_util.str_val(e.message())),
+                ])
+            }
+        }
+    }
+    let or_ok = gymclaw.config.openrouter_key().is_some()
+    let crowd_path = gymclaw.config.crowd_config()
+    let db_ok = gymclaw.json_util.get_bool(db_check, "ok") ?? false
+    let tg_ok = gymclaw.json_util.get_bool(tg_check, "ok") ?? false
+    let all_ok = db_ok && owner_ok && tg_ok && or_ok
+    gymclaw.json_util.obj_val([
+        ("ok", gymclaw.json_util.bool_val(all_ok)),
+        ("owner_id_set", gymclaw.json_util.bool_val(owner_ok)),
+        ("db", db_check),
+        ("telegram", tg_check),
+        ("openrouter", gymclaw.json_util.obj_val([("ok", gymclaw.json_util.bool_val(or_ok))])),
+        ("crowd", gymclaw.json_util.obj_val([
+            ("configured", gymclaw.json_util.bool_val(std.sys.Fs.exists(crowd_path) ?? false)),
+            ("path", gymclaw.json_util.str_val(crowd_path)),
+        ])),
+    ])
+}
+
+priv fn cmd_serve() needs {
+    http.Client, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs,
+    std.sys.Random, std.sys.Stdio, gymclaw.db.sqlite.Sqlite3, gymclaw.agent.turnlog.SqliteSession, gymclaw.providers.photo.LibHeif,
+} fails { gymclaw.error.Error } {
+    gymclaw.runtime.serve_from_env()?
+}
+
+priv fn dispatch(args: [str]) -> u8 needs {
+    http.Client, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs,
+    std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio,
+    gymclaw.db.sqlite.Sqlite3, gymclaw.agent.turnlog.SqliteSession, gymclaw.providers.photo.LibHeif,
+} {
+    if args.is_empty() || args[0] == "-h" || args[0] == "--help" || args[0] == "help" {
+        write_stdout(usage_text())
+        return 0u8
+    }
+    let cmd = args[0]
+    let rest: Vec<str> = []
+    let i: u64 = 1
+    while i < args.len() {
+        rest.push(args[i].clone())
+        i += 1
+    }
+
+    if cmd == "doctor" {
+        let report = cmd_doctor()
+        print_json(report)
+        let ok = gymclaw.json_util.get_bool(report, "ok") ?? false
+        return if ok { 0u8 } else { 1u8 }
+    }
+
+    let outcome: Option<std.json.Value> = try {
+        match cmd {
+            "serve" => {
+                cmd_serve()?
+                Option<std.json.Value>.None
+            }
+            "migrate" => {
+                let (_, path) = gymclaw.config.paths()
+                let conn = gymclaw.db.open(path)?
+                defer conn.close()
+                gymclaw.db.migrate(conn)?
+                .Some(gymclaw.json_util.obj_val([("ok", gymclaw.json_util.bool_val(true))]))
+            }
+            "call" => .Some(cmd_call(rest.view_of())?)
+            "tools" => {
+                let listed = gymclaw.tools.all()
+                let arr: Vec<std.json.Value> = []
+                for t in listed {
+                    arr.push(gymclaw.json_util.obj_val([
+                        ("name", gymclaw.json_util.str_val(t.name)),
+                        ("description", gymclaw.json_util.str_val(t.description)),
+                        ("parameters", t.schema.clone()),
+                    ]))
+                }
+                .Some(gymclaw.json_util.list_val(move arr))
+            }
+            "backup" => {
+                let (data_dir, path) = gymclaw.config.paths()
+                let pos = positional_args(rest.view_of(), [])
+                let dest = if !pos.is_empty() {
+                    pos[0].clone()
+                } else {
+                    let secs = gymclaw.time.Ts.now().unix_secs()
+                    std.path.join(std.path.join(data_dir, "backups"), "manual-$secs.db")
+                }
+                let conn = gymclaw.db.open(path)?
+                defer conn.close()
+                gymclaw.db.snapshot(conn, dest)?
+                .Some(gymclaw.json_util.obj_val([
+                    ("ok", gymclaw.json_util.bool_val(true)),
+                    ("path", gymclaw.json_util.str_val(dest)),
+                ]))
+            }
+            "replay" => {
+                let db_path = opt_flag(rest.view_of(), "--db") ?? gymclaw.config.paths().1
+                let key = match opt_flag(rest.view_of(), "--key") {
+                    .Some(k) => k
+                    .None => match gymclaw.config.openrouter_key() {
+                        .Some(k) => k
+                        .None => fail gymclaw.error.domain("CONFIG", "OPENROUTER_API_KEY or --key is required")
+                    }
+                }
+                let at = match opt_flag(rest.view_of(), "--at") {
+                    .Some(a) => a
+                    .None => fail gymclaw.error.domain("USAGE", "--at <ISO8601> is required")
+                }
+                let model = opt_flag(rest.view_of(), "--model") ?? gymclaw.config.model()
+                let provider: Option<str> = match opt_flag(rest.view_of(), "--provider") {
+                    .Some(p) => .Some(p)
+                    .None => gymclaw.config.provider()
+                }
+                let conn = gymclaw.db.open(db_path)?
+                let tz = gymclaw.domain.profile.get_profile(conn)?.tz()
+                conn.close()
+                let now = gymclaw.time.Ts.parse(at, .Some(tz))?
+                let data_dir = try {
+                    std.path.join(std.path.parent(db_path)?, "replay")
+                } catch {
+                    _ => "replay"
+                }
+                let recipient: Option<str> = try {
+                    let oid = gymclaw.config.owner_id()?
+                    Option<str>.Some("$oid")
+                } catch {
+                    _ => Option<str>.None
+                }
+                let or_client = gymclaw.agent.openrouter.OpenRouter.new(key, provider)
+                let agent = gymclaw.agent.Agent {
+                    db_path: db_path.clone(),
+                    data_dir: data_dir.clone(),
+                    recipient,
+                    chat_model: model.clone(),
+                    vision_model: model.clone(),
+                    audio_model: model.clone(),
+                    curator_model: .None,
+                    log: gymclaw.agent.turnlog.TurnLog.disabled(),
+                    fixed_now: .Some(now),
+                    deadline_ms: 90_000,
+                }
+                let out = provide { TapChatModel(move or_client) } {
+                    agent.turn(gymclaw.agent.TurnInput.new("replay-${gymclaw.db.new_id()}", [], false))
+                }
+                let reply_txt: Option<str> = match out.reply.message {
+                    .Some(m) => .Some(m.text)
+                    .None => .None
+                }
+                let saved: Vec<std.json.Value> = []
+                for a in out.actions {
+                    saved.push(gymclaw.json_util.str_val(a))
+                }
+                .Some(gymclaw.json_util.obj_val([
+                    ("failed", gymclaw.json_util.bool_val(out.failed)),
+                    ("reply", gymclaw.json_util.opt_str_val(reply_txt)),
+                    ("react", gymclaw.json_util.opt_str_val(out.reply.react)),
+                    ("saved", gymclaw.json_util.list_val(move saved)),
+                ]))
+            }
+            "rewind" => {
+                let pos = positional_args(rest.view_of(), ["--db", "--turns"])
+                if pos.is_empty() {
+                    fail gymclaw.error.domain("USAGE", "usage: gymclaw rewind <run> [--db PATH] [--turns DIR]")
+                }
+                let run_id = pos[0]
+                let db_path = opt_flag(rest.view_of(), "--db") ?? gymclaw.config.paths().1
+                let turns_dir = match opt_flag(rest.view_of(), "--turns") {
+                    .Some(d) => d
+                    .None => std.sys.Env.var("GYMCLAW_TURN_LOG_DIR") ?? "data/turns"
+                }
+                let events = gymclaw.agent.turnlog.read(turns_dir)?
+                let conn = gymclaw.db.open(db_path)?
+                defer conn.close()
+                let undone = gymclaw.agent.turnlog.rewind(conn, events, run_id)?
+                .Some(gymclaw.json_util.obj_val([
+                    ("ok", gymclaw.json_util.bool_val(true)),
+                    ("run", gymclaw.json_util.str_val(run_id)),
+                    ("tool_calls_undone", gymclaw.json_util.i64_val(undone.to_i64())),
+                ]))
+            }
+            "eval" => {
+                let key = match opt_flag(rest.view_of(), "--key") {
+                    .Some(k) => k
+                    .None => match gymclaw.config.openrouter_key() {
+                        .Some(k) => k
+                        .None => fail gymclaw.error.domain("CONFIG", "OPENROUTER_API_KEY or --key is required")
+                    }
+                }
+                let model = opt_flag(rest.view_of(), "--model") ?? gymclaw.config.model()
+                let provider: Option<str> = match opt_flag(rest.view_of(), "--provider") {
+                    .Some(p) => .Some(p)
+                    .None => gymclaw.config.provider()
+                }
+                let filter = opt_flag(rest.view_of(), "--filter")
+                let or_client = gymclaw.agent.openrouter.OpenRouter.new(key, provider)
+                let results = provide { gymclaw.agent.openrouter.OpenRouterChat(or_client) } {
+                    gymclaw.agent.eval.run_suite(model, filter)?
+                }
+                let passed: u64 = 0
+                let cost: f64 = 0.0
+                let res_json: Vec<std.json.Value> = []
+                for r in results {
+                    if r.passed { passed += 1 }
+                    cost += r.cost_usd
+                    res_json.push(r.to_json())
+                }
+                let total = res_json.len()
+                let ok = passed == total
+                let report = gymclaw.json_util.obj_val([
+                    ("ok", gymclaw.json_util.bool_val(ok)),
+                    ("passed", gymclaw.json_util.i64_val(passed.to_i64())),
+                    ("total", gymclaw.json_util.i64_val(total.to_i64())),
+                    ("cost_usd", gymclaw.json_util.f64_val(cost)),
+                    ("results", gymclaw.json_util.list_val(move res_json)),
+                ])
+                print_json(report)
+                return if ok { 0u8 } else { 1u8 }
+            }
+            "export" => {
+                let (_, db_path) = gymclaw.config.paths()
+                let conn = gymclaw.db.open(db_path)?
+                defer conn.close()
+                let csv = gymclaw.domain.import.export_csv(conn)?
+                let pos = positional_args(rest.view_of(), [])
+                if !pos.is_empty() {
+                    let dest = pos[0]
+                    try {
+                        std.sys.write_text(dest, csv)?
+                    } catch {
+                        e => fail gymclaw.error.io_err("write $dest failed: $e")
+                    }
+                    .Some(gymclaw.json_util.obj_val([
+                        ("ok", gymclaw.json_util.bool_val(true)),
+                        ("path", gymclaw.json_util.str_val(dest)),
+                    ]))
+                } else {
+                    write_stdout(csv)
+                    .None
+                }
+            }
+            "illustrations" => {
+                if rest.is_empty() || rest[0] != "missing" {
+                    fail gymclaw.error.domain("USAGE", "usage: gymclaw illustrations missing")
+                }
+                let (_, db_path) = gymclaw.config.paths()
+                let conn = gymclaw.db.open(db_path)?
+                defer conn.close()
+                let miss = gymclaw.domain.illustrations.missing(conn)?
+                let arr: Vec<std.json.Value> = []
+                for m in miss {
+                    arr.push(gymclaw.json_util.obj_val([
+                        ("exercise_id", gymclaw.json_util.str_val(m.exercise_id)),
+                        ("name", gymclaw.json_util.str_val(m.name)),
+                        ("in_plan", gymclaw.json_util.bool_val(m.in_plan)),
+                        ("logged_sets", gymclaw.json_util.i64_val(m.logged_sets)),
+                        ("stand_in", gymclaw.json_util.opt_str_val(m.stand_in)),
+                    ]))
+                }
+                .Some(gymclaw.json_util.list_val(move arr))
+            }
+            "dashboard" => {
+                let addr = opt_flag(rest.view_of(), "--addr") ?? "127.0.0.1:8766"
+                let allowed = opt_flag(rest.view_of(), "--allowed-host") ?? "gymclaw.localhost"
+                let auth: Option<gymclaw.web.WebAuth> = match gymclaw.config.telegram_token() {
+                    .Some(bot_token) => {
+                        let owner_id = gymclaw.config.owner_id()?
+                        .Some(gymclaw.web.WebAuth { bot_token, owner_id })
+                    }
+                    .None => .None
+                }
+                let (data_dir, db_path) = gymclaw.config.paths()
+                gymclaw.web.serve(addr, allowed, db_path, data_dir, auth)?
+                .None
+            }
+            "crowd-test" => {
+                let prov = gymclaw.providers.crowd.from_environment()?
+                let reading = prov.get_reading()?
+                let fresh: Option<i64> = match reading.freshness_seconds {
+                    .Some(s) => .Some(s.to_i64())
+                    .None => .None
+                }
+                .Some(gymclaw.json_util.obj_val([
+                    ("ok", gymclaw.json_util.bool_val(true)),
+                    ("provider_id", gymclaw.json_util.str_val(prov.provider_id())),
+                    ("count", gymclaw.json_util.f64_val(reading.raw_value.to_f64())),
+                    ("freshness_seconds", gymclaw.json_util.opt_i64_val(fresh)),
+                ]))
+            }
+            "crowd-reset" => {
+                let (_, path) = gymclaw.config.paths()
+                let conn = gymclaw.db.open(path)?
+                defer conn.close()
+                let cleared = gymclaw.db.in_tx(conn) {
+                    gymclaw.domain.crowd.reset_source(conn)?
+                }?
+                .Some(gymclaw.json_util.obj_val([
+                    ("ok", gymclaw.json_util.bool_val(true)),
+                    ("cleared", gymclaw.json_util.bool_val(cleared)),
+                ]))
+            }
+            _ => fail gymclaw.error.domain("USAGE", "Unknown command: $cmd")
+        }
+    } catch {
+        e => {
+            write_stdout("${e.to_json_str()}\n")
+            return 1u8
+        }
+    }
+
+    if outcome is .Some(v) {
+        print_json(v)
+    }
+    0u8
+}
+
+pub fn main() -> u8 {
+    provide {
+        std.sys.Host,
+        http.DnsLookup,
+        http.tls.Live,
+        http.ClientFetch(http.ClientFetchConfig.default()),
+        gymclaw.db.sqlite.Sqlite3,
+        gymclaw.agent.turnlog.SqliteSession,
+        gymclaw.providers.photo.LibHeif,
+    } {
+        let proxy_env = gymclaw.providers.proxy.ProxyEnv.from_env()
+        provide { gymclaw.providers.proxy.EnvProxy(proxy_env) } {
+            let args = std.os.args()
+            dispatch(args.view_of())
+        }
+    }
+}
+
+test "cli arg parsing and tools subcommand" {
+    let args: Vec<str> = ["--now", "2026-10-16T12:00", "get_week", "{\"week\":\"2026-10-12\"}", "--request-id=req1"]
+    assert opt_flag(args.view_of(), "--now") == .Some("2026-10-16T12:00")
+    assert opt_flag(args.view_of(), "--request-id") == .Some("req1")
+    let pos = positional_args(args.view_of(), ["--now", "--request-id"])
+    assert pos.len() == 2
+    assert pos[0] == "get_week"
+    assert pos[1] == "{\"week\":\"2026-10-12\"}"
+}

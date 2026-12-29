@@ -1,0 +1,693 @@
+/// Effort and lift trends inferred from what the owner already logs: reps and weight, never rest time
+/// (owners miss the timer, log the last set at the next machine, or skip rest on purpose).
+///
+/// Effort sizes the default weight jump after a workout (`audit.decide`). Trends reach the agent only in
+/// the Sunday wake (`weekly`) and on demand through the `lift_history` view; never in the standing prompt.
+namespace gymclaw.domain.trends
+
+/// Sessions a lift's best is compared over: "recent best", and how long it must stay flat to stall.
+priv const RECENT: u64 = 3
+/// Weeks of hard sets the Sunday wake averages per muscle.
+priv const VOLUME_WEEKS: i64 = 4
+
+/// How hard an exercise's working sets were.
+@derive(Copy, Eq, Hash, Show)
+pub enum Effort {
+    /// Reps left in the tank: above the range, or at its top while heavier or stronger than lately.
+    Easy
+    Normal
+    /// Reps falling off by 4+ across the sets at one weight, or below the range.
+    Grind
+}
+
+@derive(Copy, Eq, Show)
+pub struct PerformanceSet {
+    pub weight: f64
+    pub reps: i64
+}
+
+@derive(Eq, Show)
+pub struct ProgressionDecision {
+    pub exercise_id: str
+    pub previous_weight: f64
+    pub next_weight: f64
+    pub progressed: bool
+    pub reason: str
+}
+
+/// Estimated 1-rep max (Epley). Mirrors the `lift_history` view in migration 008.
+pub fn e1rm(weight: f64, reps: i64) -> f64 {
+    if reps <= 1 { weight } else { weight * (1.0 + reps.to_f64() / 30.0) }
+}
+
+/// Strength of a session: the best set's estimated 1-rep max, or the most reps when no weight is
+/// logged (bodyweight lifts).
+priv fn score(sets: [PerformanceSet]) -> f64 {
+    let all_bw = true
+    for i in 0..sets.len() {
+        if sets[i].weight != 0.0 {
+            all_bw = false
+            break
+        }
+    }
+    if all_bw {
+        let best_reps: i64 = 0
+        for i in 0..sets.len() {
+            if sets[i].reps > best_reps {
+                best_reps = sets[i].reps
+            }
+        }
+        return best_reps.to_f64()
+    }
+    let best: f64 = 0.0
+    for i in 0..sets.len() {
+        let e = e1rm(sets[i].weight, sets[i].reps)
+        if e > best {
+            best = e
+        }
+    }
+    best
+}
+
+/// Effort of one exercise's working sets (in logged order) against its rep range and target weight, read
+/// at the heaviest weight used. `recent_best`: the best `score` of its last sessions before this one.
+pub fn effort(
+    sets: [PerformanceSet],
+    rep_min: i64,
+    rep_max: i64,
+    target_weight: f64,
+    recent_best: Option<f64>,
+) -> Option<Effort> {
+    if sets.is_empty() { return .None }
+    let top = sets[0].weight
+    for i in 1..sets.len() {
+        if sets[i].weight > top {
+            top = sets[i].weight
+        }
+    }
+    let reps: Vec<i64> = []
+    for i in 0..sets.len() {
+        if sets[i].weight == top {
+            reps.push(sets[i].reps)
+        }
+    }
+    if reps.is_empty() { return .None }
+    let drop = reps[0] - reps[reps.len() - 1]
+    let lowest = reps[0]
+    for i in 1..reps.len() {
+        if reps[i] < lowest {
+            lowest = reps[i]
+        }
+    }
+    let stronger = match recent_best {
+        .Some(b) => score(sets) > b
+        .None => false
+    }
+    if drop >= 4 || lowest < rep_min {
+        .Some(Effort.Grind)
+    } else if drop <= 1
+        && top >= target_weight
+        && (lowest > rep_max || (lowest == rep_max && (top > target_weight || stronger)))
+    {
+        .Some(Effort.Easy)
+    } else {
+        .Some(Effort.Normal)
+    }
+}
+
+priv fn round4(kg: f64) -> f64 {
+    std.f64.round(kg * 10_000.0) / 10_000.0
+}
+
+/// Sizes double progression's jump by effort: an easy session jumps two increments, a grind holds even
+/// though the rep target was hit. A default; the agent can set any target.
+pub fn sized(decision: ProgressionDecision, eff: Option<Effort>, increment: f64) -> ProgressionDecision {
+    if !decision.progressed {
+        return decision.clone()
+    }
+    match eff {
+        .Some(.Easy) => ProgressionDecision {
+            exercise_id: decision.exercise_id.clone(),
+            previous_weight: decision.previous_weight,
+            next_weight: round4(decision.next_weight + increment),
+            progressed: true,
+            reason: "threshold_achieved_easy",
+        }
+        .Some(.Grind) => ProgressionDecision {
+            exercise_id: decision.exercise_id.clone(),
+            previous_weight: decision.previous_weight,
+            next_weight: round4(decision.next_weight - increment),
+            progressed: false,
+            reason: "hold_grinding",
+        }
+        _ => decision.clone()
+    }
+}
+
+/// One exercise in one finished workout: its reps sets in logged order and the targets it was done against.
+priv struct Outing {
+    priv workout_id: str
+    priv at: gymclaw.time.Ts
+    priv exercise_id: str
+    priv name: str
+    priv muscle: str
+    priv rep_min: i64
+    priv rep_max: i64
+    priv target_weight: f64
+    priv sets: Vec<PerformanceSet>
+}
+
+priv fn outing_effort(o: Outing, rb: Option<f64>) -> Option<Effort> {
+    effort(o.sets.view_of(), o.rep_min, o.rep_max, o.target_weight, rb)
+}
+
+priv fn resolve_muscle(
+    cat_opt: Option<gymclaw.domain.illustrations.Catalog>,
+    exercise_id: str,
+    ex_name: str,
+    cfg: std.json.Value,
+) -> str {
+    let guide_id = gymclaw.json_util.get_str(cfg, "guide_id")
+    if cat_opt is .Some(cat) {
+        if cat.primary_muscle(guide_id) is .Some(m) {
+            return m
+        }
+    }
+    if gymclaw.json_util.get_str(cfg, "muscle") is .Some(m) {
+        return m
+    }
+    if cat_opt is .Some(cat) {
+        if cat.primary_muscle(.Some(exercise_id.clone())) is .Some(m) {
+            return m
+        }
+        if cat.for_exercise(ex_name, .None) is .Some(e) {
+            return e.primary_muscle
+        }
+    }
+    "Other"
+}
+
+/// Every finished outing with reps sets of weight lifted (of `exercise_id`, or all), oldest first. An
+/// assisted machine's counterweight isn't load, so its sets would read as a grind getting easier.
+priv fn outings(
+    conn: gymclaw.db.sqlite.Connection,
+    exercise_id: Option<str>,
+    cat_opt: Option<gymclaw.domain.illustrations.Catalog>,
+) -> Vec<Outing> needs { gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
+    let started: Map<str, gymclaw.time.Ts> = Map.new()
+    let w_rows = conn.query(
+        "SELECT id, started_at FROM workout_session WHERE status = 'PLAN_UPDATED' AND started_at IS NOT NULL",
+        [],
+    )?
+    for i in 0..w_rows.len() {
+        let wid = w_rows[i].get_str(0)?
+        if w_rows[i].get_opt_ts(1)? is .Some(at) {
+            started.insert(move wid, at)
+        }
+    }
+
+    let ex_rows = conn.query(
+        "SELECT id, workout_session_id, exercise_id, rep_min, rep_max, target_weight, config_json FROM workout_exercise WHERE ?1 IS NULL OR exercise_id = ?1 ORDER BY position",
+        [gymclaw.db.sqlite.val_opt_text(exercise_id)],
+    )?
+    let out: Vec<Outing> = []
+    for i in 0..ex_rows.len() {
+        let ex_row_id = ex_rows[i].get_str(0)?
+        let wid = ex_rows[i].get_str(1)?
+        let .Some(at) = started.lookup(wid) else { continue }
+        let eid = ex_rows[i].get_str(2)?
+        let rep_min = ex_rows[i].get_i64(3)?
+        let rep_max = ex_rows[i].get_i64(4)?
+        let target_weight = ex_rows[i].get_f64(5)?
+        let cfg = ex_rows[i].get_json(6)?
+        if (gymclaw.json_util.get_str(cfg, "load") ?? "external") == "assisted" {
+            continue
+        }
+        let s_rows = conn.query(
+            "SELECT weight, reps FROM set_log WHERE workout_exercise_id = ?1 AND set_type = 'WORKING' AND seconds IS NULL AND meters IS NULL ORDER BY logged_at, set_number",
+            [gymclaw.db.sqlite.val_text(ex_row_id)],
+        )?
+        if s_rows.is_empty() {
+            continue
+        }
+        let sets: Vec<PerformanceSet> = []
+        for j in 0..s_rows.len() {
+            sets.push(PerformanceSet {
+                weight: s_rows[j].get_f64(0)?,
+                reps: s_rows[j].get_i64(1)?,
+            })
+        }
+        let ex_name = gymclaw.json_util.get_str(cfg, "name") ?? eid.clone()
+        let muscle = resolve_muscle(cat_opt, eid, ex_name, cfg)
+        out.push(Outing {
+            workout_id: wid,
+            at,
+            exercise_id: eid,
+            name: ex_name,
+            muscle,
+            rep_min,
+            rep_max,
+            target_weight,
+            sets,
+        })
+    }
+    out.sort_by { a, b =>
+        if a.at.ns < b.at.ns { Ordering.Less }
+        else if a.at.ns > b.at.ns { Ordering.Greater }
+        else { Ordering.Equal }
+    }
+    out
+}
+
+/// Best `score` of the last `RECENT` outings.
+priv fn recent_best(items: [Outing], end_excl: u64) -> Option<f64> {
+    if end_excl == 0 { return .None }
+    let start = if end_excl > RECENT { end_excl - RECENT } else { 0u64 }
+    let best = score(items[start].sets.view_of())
+    let i = start + 1
+    while i < end_excl {
+        let s = score(items[i].sets.view_of())
+        if s > best {
+            best = s
+        }
+        i += 1
+    }
+    .Some(best)
+}
+
+/// Effort of an exercise in its workout, against its recent best before that workout started.
+pub fn effort_of(
+    conn: gymclaw.db.sqlite.Connection,
+    exercise: gymclaw.db.models.WorkoutExercise,
+    sets: [PerformanceSet],
+) -> Option<Effort> needs { gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
+    let start: Option<gymclaw.time.Ts> = match conn.query_opt(
+        "SELECT started_at FROM workout_session WHERE id = ?1",
+        [gymclaw.db.sqlite.val_text(exercise.workout_session_id)],
+    )? {
+        .Some(row) => row.get_opt_ts(0)?
+        .None => .None
+    }
+    let history = outings(conn, .Some(exercise.exercise_id.clone()), .None)?
+    let earlier: Vec<Outing> = []
+    for i in 0..history.len() {
+        let o = history[i]
+        let before_start = match start {
+            .Some(s) => o.at < s
+            .None => true
+        }
+        if o.workout_id != exercise.workout_session_id && before_start {
+            earlier.push(o.clone())
+        }
+    }
+    let rb = recent_best(earlier.view_of(), earlier.len())
+    effort(sets, exercise.rep_min, exercise.rep_max, exercise.target_weight, rb)
+}
+
+priv fn is_stalled(scores: [f64]) -> bool {
+    let n = scores.len()
+    if n <= RECENT { return false }
+    let cur_max = scores[n - RECENT]
+    let i = n - RECENT + 1
+    while i < n {
+        if scores[i] > cur_max { cur_max = scores[i] }
+        i += 1
+    }
+    let prev_start = if n > 2 * RECENT { n - 2 * RECENT } else { 0u64 }
+    let prev_max = scores[prev_start]
+    let j = prev_start + 1
+    while j < n - RECENT {
+        if scores[j] > prev_max { prev_max = scores[j] }
+        j += 1
+    }
+    cur_max <= prev_max
+}
+
+/// What the Sunday wake says about one lift trained in the reviewed week, when anything stands out:
+/// "Bench: est. 1-rep max 92->92->92->91, stalled; last 80 kg x 10/8/7 on 8-10, grinding".
+priv fn lift_line(history: [Outing]) -> Option<str> {
+    let n = history.len()
+    if n == 0 { return .None }
+    let latest = history[n - 1]
+    let scores: Vec<f64> = []
+    let efforts: Vec<Option<Effort>> = []
+    for i in 0..n {
+        scores.push(score(history[i].sets.view_of()))
+        efforts.push(outing_effort(history[i], recent_best(history, i)))
+    }
+    let stalled = is_stalled(scores.view_of())
+    let easy: u64 = 0
+    let k = n
+    while k > 0 {
+        k -= 1
+        if efforts[k] == .Some(Effort.Easy) {
+            easy += 1
+        } else {
+            break
+        }
+    }
+    let grinding = efforts[n - 1] == .Some(Effort.Grind)
+    if !stalled && easy < 2 && !grinding {
+        return .None
+    }
+    let bodyweight = true
+    for i in 0..latest.sets.len() {
+        if latest.sets[i].weight != 0.0 {
+            bodyweight = false
+            break
+        }
+    }
+    let parts: Vec<str> = []
+    if stalled {
+        let series: Vec<str> = []
+        let idx = n - RECENT - 1
+        while idx < n {
+            let rounded = std.f64.round(scores[idx] * 10.0) / 10.0
+            series.push(gymclaw.domain.body.fmt_num(rounded))
+            idx += 1
+        }
+        let what = if bodyweight { "best reps" } else { "est. 1-rep max" }
+        let arrow = std.text.join(series, "→")
+        parts.push("$what $arrow, stalled")
+    }
+    if easy >= 2 {
+        parts.push("$easy easy sessions in a row")
+    }
+    let top: f64 = 0.0
+    for i in 0..latest.sets.len() {
+        if latest.sets[i].weight > top {
+            top = latest.sets[i].weight
+        }
+    }
+    let reps_strs: Vec<str> = []
+    for i in 0..latest.sets.len() {
+        if latest.sets[i].weight == top {
+            reps_strs.push("${latest.sets[i].reps}")
+        }
+    }
+    let weight_prefix = if bodyweight { "" } else { "${gymclaw.domain.body.fmt_num(top)} kg × " }
+    let reps_joined = std.text.join(reps_strs, "/")
+    let last = "last $weight_prefix$reps_joined on ${latest.rep_min}–${latest.rep_max}"
+    if grinding {
+        last.push(", grinding")
+    }
+    parts.push(move last)
+    let joined = std.text.join(parts, "; ")
+    .Some("${latest.name}: $joined")
+}
+
+/// One-line coaching whisper shown on an exercise's first card when history reveals a real signal
+/// (stall, grinding stall, back-to-back easy sessions, or a >=12-day layoff). Returns `None` when
+/// training is progressing normally so cards stay clutter-free.
+pub fn cue(
+    conn: gymclaw.db.sqlite.Connection,
+    exercise_id: str,
+    now: gymclaw.time.Ts,
+) -> Option<str> needs { gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
+    let history = outings(conn, .Some(exercise_id.clone()), .None)?
+    let before: Vec<Outing> = []
+    for i in 0..history.len() {
+        if history[i].at < now {
+            before.push(history[i].clone())
+        }
+    }
+    let n = before.len()
+    if n == 0 { return .None }
+    let latest = before[n - 1]
+    let days_since = (now.diff_secs(latest.at) / 3600) / 24
+    if days_since >= 12 {
+        return .Some("💡 $days_since days since last time — ease into set 1")
+    }
+    let scores: Vec<f64> = []
+    let efforts: Vec<Option<Effort>> = []
+    for i in 0..n {
+        scores.push(score(before[i].sets.view_of()))
+        efforts.push(outing_effort(before[i], recent_best(before.view_of(), i)))
+    }
+    let stalled = is_stalled(scores.view_of())
+    let grinding = efforts[n - 1] == .Some(Effort.Grind)
+    if stalled {
+        if grinding {
+            return .Some("💡 Stalled $RECENT sessions & grinding — try a 10% deload today")
+        } else {
+            return .Some("💡 Stalled $RECENT sessions — push for +1 rep or a small bump")
+        }
+    }
+    let easy: u64 = 0
+    let k = n
+    while k > 0 {
+        k -= 1
+        if efforts[k] == .Some(Effort.Easy) {
+            easy += 1
+        } else {
+            break
+        }
+    }
+    if easy >= 2 {
+        return .Some("💡 Last $easy sessions felt easy — push top of rep range")
+    }
+    .None
+}
+
+/// Week-level trends for the Sunday wake: one line per lift trained in `week` that stalled, came easy
+/// twice in a row or ground out its sets, then hard sets per primary muscle against the 4 weeks before.
+/// A hard set is a working set of reps; warm-ups and timed work don't count.
+pub fn weekly(
+    conn: gymclaw.db.sqlite.Connection,
+    week: std.time.Date,
+    tz: time.TimeZone,
+) -> Vec<str> needs { std.sys.Env, std.sys.Fs, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
+    let cat_opt = try {
+        Option<gymclaw.domain.illustrations.Catalog>.Some(gymclaw.domain.illustrations.Catalog.load()?)
+    } catch {
+        _ => Option<gymclaw.domain.illustrations.Catalog>.None
+    }
+    let all = outings(conn, .None, cat_opt)?
+    let end = std.time.add_days(week, 7)
+
+    let lift_ids: Vec<str> = []
+    let by_lift: Map<str, Vec<Outing>> = Map.new()
+    for i in 0..all.len() {
+        let o = all[i]
+        if gymclaw.domain.highlights.week_of(o.at, tz) < end {
+            let eid = o.exercise_id.clone()
+            match by_lift.lookup(eid) {
+                .Some(list) => {
+                    list.push(o.clone())
+                    by_lift.insert(eid, move list)
+                }
+                .None => {
+                    lift_ids.push(eid.clone())
+                    by_lift.insert(eid, [o.clone()])
+                }
+            }
+        }
+    }
+    lift_ids.sort()
+
+    let trained: Vec<(i64, Vec<Outing>)> = []
+    for i in 0..lift_ids.len() {
+        if by_lift.lookup(lift_ids[i]) is .Some(h) {
+            if !h.is_empty() {
+                let last_o = h[h.len() - 1]
+                if gymclaw.domain.highlights.week_of(last_o.at, tz) == week {
+                    trained.push((last_o.at.ns, move h))
+                }
+            }
+        }
+    }
+    trained.sort_by { a, b =>
+        if a.0 < b.0 { Ordering.Less }
+        else if a.0 > b.0 { Ordering.Greater }
+        else { Ordering.Equal }
+    }
+
+    let lines: Vec<str> = []
+    for i in 0..trained.len() {
+        if lift_line(trained[i].1.view_of()) is .Some(line) {
+            lines.push(move line)
+        }
+    }
+
+    let start = std.time.add_days(week, 0 - 7 * VOLUME_WEEKS)
+    let muscle_names: Vec<str> = []
+    let now_sets: Map<str, u64> = Map.new()
+    let prev_sets: Map<str, u64> = Map.new()
+    for i in 0..all.len() {
+        let o = all[i]
+        let w = gymclaw.domain.highlights.week_of(o.at, tz)
+        if w >= start && w < end {
+            let m = o.muscle.clone()
+            if !now_sets.contains(m) {
+                muscle_names.push(m.clone())
+                now_sets.insert(m.clone(), 0u64)
+                prev_sets.insert(m.clone(), 0u64)
+            }
+            if w == week {
+                let c = now_sets.lookup(m) ?? 0u64
+                now_sets.insert(m, c + o.sets.len())
+            } else {
+                let c = prev_sets.lookup(m) ?? 0u64
+                prev_sets.insert(m, c + o.sets.len())
+            }
+        }
+    }
+    muscle_names.sort()
+    if !muscle_names.is_empty() {
+        let parts: Vec<str> = []
+        for i in 0..muscle_names.len() {
+            let m = muscle_names[i].clone()
+            let cur = now_sets.lookup(m) ?? 0u64
+            let before = prev_sets.lookup(m) ?? 0u64
+            let avg = std.f64.round(before.to_f64() / VOLUME_WEEKS.to_f64() * 10.0) / 10.0
+            parts.push("$m $cur (avg ${gymclaw.domain.body.fmt_num(avg)})")
+        }
+        let joined = std.text.join(parts, ", ")
+        lines.push("Hard sets this week by muscle (avg of the $VOLUME_WEEKS weeks before): $joined")
+    }
+    lines
+}
+
+priv fn mk_sets(weight: f64, reps: [i64]) -> Vec<PerformanceSet> {
+    let out: Vec<PerformanceSet> = []
+    for i in 0..reps.len() {
+        out.push(PerformanceSet { weight, reps: reps[i] })
+    }
+    out
+}
+
+priv fn mk_outing(day: i64, weight: f64, reps: [i64]) -> Outing fails { gymclaw.error.Error } {
+    let base = gymclaw.time.Ts.parse("2026-10-01T18:00:00Z", .None)?
+    Outing {
+        workout_id: "w$day",
+        at: base.mins(day * 24 * 60),
+        exercise_id: "bench",
+        name: "Bench",
+        muscle: "Chest",
+        rep_min: 8,
+        rep_max: 10,
+        target_weight: weight,
+        sets: mk_sets(weight, reps),
+    }
+}
+
+test "effort reads range, drop-off, and weight" {
+    assert effort(mk_sets(80.0, [12, 12, 11]).view_of(), 8, 10, 80.0, .None) == .Some(Effort.Easy)
+    assert effort(mk_sets(80.0, [10, 10, 10]).view_of(), 8, 10, 80.0, .Some(e1rm(80.0, 10))) == .Some(Effort.Normal)
+    assert effort(mk_sets(80.0, [10, 10, 10]).view_of(), 8, 10, 80.0, .Some(100.0)) == .Some(Effort.Easy)
+    assert effort(mk_sets(85.0, [10, 10, 10]).view_of(), 8, 10, 80.0, .None) == .Some(Effort.Easy)
+    assert effort(mk_sets(70.0, [12, 12, 12]).view_of(), 8, 10, 80.0, .None) == .Some(Effort.Normal)
+    assert effort(mk_sets(80.0, [14, 12, 10]).view_of(), 8, 10, 80.0, .None) == .Some(Effort.Grind)
+    assert effort(mk_sets(80.0, [9, 8, 7]).view_of(), 8, 10, 80.0, .None) == .Some(Effort.Grind)
+    assert effort(mk_sets(80.0, [10, 9, 8]).view_of(), 8, 10, 80.0, .None) == .Some(Effort.Normal)
+    let backoff = mk_sets(80.0, [11, 11])
+    backoff.push(PerformanceSet { weight: 60.0, reps: 6 })
+    assert effort(backoff.view_of(), 8, 10, 80.0, .None) == .Some(Effort.Easy)
+}
+
+test "effort sizes the jump" {
+    let prog = ProgressionDecision {
+        exercise_id: "bench",
+        previous_weight: 80.0,
+        next_weight: 82.5,
+        progressed: true,
+        reason: "threshold_achieved",
+    }
+    let held_in = ProgressionDecision {
+        exercise_id: "bench",
+        previous_weight: 80.0,
+        next_weight: 80.0,
+        progressed: false,
+        reason: "threshold_achieved",
+    }
+    assert sized(prog.clone(), .Some(Effort.Easy), 2.5).next_weight == 85.0
+    let held = sized(prog.clone(), .Some(Effort.Grind), 2.5)
+    assert held.next_weight == 80.0
+    assert !held.progressed
+    assert sized(prog.clone(), .Some(Effort.Normal), 2.5) == prog
+    assert sized(held_in.clone(), .Some(Effort.Easy), 2.5) == held_in
+    assert sized(prog, .Some(Effort.Easy), 0.1).next_weight == 82.6
+}
+
+test "lift lines flag stalls, easy streaks, and grinds" {
+    let normal: Vec<Outing> = [mk_outing(0, 80.0, [10, 9, 8])?, mk_outing(3, 82.5, [10, 9, 8])?]
+    assert lift_line(normal.view_of()) is .None
+
+    let stalled: Vec<Outing> = [
+        mk_outing(0, 80.0, [10, 9, 9])?,
+        mk_outing(3, 80.0, [10, 9, 8])?,
+        mk_outing(7, 80.0, [10, 9, 8])?,
+        mk_outing(10, 80.0, [10, 8, 6])?,
+    ]
+    assert lift_line(stalled.view_of()) == .Some("Bench: est. 1-rep max 106.7→106.7→106.7→106.7, stalled; last 80 kg × 10/8/6 on 8–10, grinding")
+
+    // Climbing back after a break isn't a stall, even below an old peak.
+    let back: Vec<Outing> = [
+        mk_outing(0, 100.0, [10, 9, 8])?,
+        mk_outing(30, 70.0, [10, 9, 8])?,
+        mk_outing(33, 72.5, [10, 9, 8])?,
+        mk_outing(36, 75.0, [10, 9, 8])?,
+        mk_outing(39, 77.5, [10, 9, 8])?,
+        mk_outing(42, 80.0, [10, 9, 8])?,
+        mk_outing(45, 82.5, [10, 9, 8])?,
+    ]
+    assert lift_line(back.view_of()) is .None
+
+    let easy: Vec<Outing> = [mk_outing(0, 60.0, [12, 12, 12])?, mk_outing(3, 60.0, [12, 12, 11])?]
+    assert lift_line(easy.view_of()) == .Some("Bench: 2 easy sessions in a row; last 60 kg × 12/12/11 on 8–10")
+}
+
+priv fn insert_test_session(
+    conn: gymclaw.db.sqlite.Connection,
+    base: gymclaw.time.Ts,
+    day: i64,
+    weight: f64,
+    r1: i64,
+    r2: i64,
+) needs { gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
+    let at = base.hours(day * 24)
+    let wid = "w-$day"
+    let eid = "e-$day"
+    let _ = conn.execute(
+        "INSERT INTO workout_session (id, template_snapshot, started_at, completed_at, status, waited_for_equipment_count) VALUES (?1, '{\"name\":\"Short\"}', ?2, ?3, 'PLAN_UPDATED', 0)",
+        [gymclaw.db.sqlite.val_text(wid), gymclaw.db.sqlite.val_ts(at), gymclaw.db.sqlite.val_ts(at.mins(30))],
+    )?
+    let _ = conn.execute(
+        "INSERT INTO workout_exercise (id, workout_session_id, exercise_id, position, status, planned_working_sets, rep_min, rep_max, target_weight, rest_seconds, config_json) VALUES (?1, ?2, 'bench', 0, 'COMPLETED', 2, 8, 10, 80, 90, '{\"name\":\"Bench\"}')",
+        [gymclaw.db.sqlite.val_text(eid), gymclaw.db.sqlite.val_text(wid)],
+    )?
+    let _ = conn.execute(
+        "INSERT INTO set_log (id, workout_exercise_id, set_number, set_type, weight, reps, logged_at) VALUES (?1, ?2, 1, 'WORKING', ?3, ?4, ?5)",
+        [gymclaw.db.sqlite.val_text("s-$day-1"), gymclaw.db.sqlite.val_text(eid), gymclaw.db.sqlite.val_real(weight), gymclaw.db.sqlite.val_int(r1), gymclaw.db.sqlite.val_ts(at.mins(1))],
+    )?
+    let _ = conn.execute(
+        "INSERT INTO set_log (id, workout_exercise_id, set_number, set_type, weight, reps, logged_at) VALUES (?1, ?2, 2, 'WORKING', ?3, ?4, ?5)",
+        [gymclaw.db.sqlite.val_text("s-$day-2"), gymclaw.db.sqlite.val_text(eid), gymclaw.db.sqlite.val_real(weight), gymclaw.db.sqlite.val_int(r2), gymclaw.db.sqlite.val_ts(at.mins(2))],
+    )?
+}
+
+test "cue surfaces layoff and stall whispers" {
+    provide { std.sys.Host, gymclaw.db.sqlite.Sqlite3 } {
+        let conn = gymclaw.db.test_db()?
+        defer conn.close()
+        let base = gymclaw.time.Ts.parse("2026-10-01T10:00:00Z", .None)?
+
+        // Normal progression: no whisper.
+        insert_test_session(conn, base, 0, 80.0, 10, 9)?
+        let day3 = gymclaw.time.Ts.parse("2026-10-04T10:00:00Z", .None)?
+        assert cue(conn, "bench", day3)? is .None
+
+        // 15-day layoff: layoff whisper.
+        let day15 = gymclaw.time.Ts.parse("2026-10-16T10:00:00Z", .None)?
+        let .Some(layoff) = cue(conn, "bench", day15)? else { assert false; return }
+        assert layoff.contains("15 days since last time")
+
+        // 4 flat sessions at 80 kg -> stall whisper.
+        insert_test_session(conn, base, 3, 80.0, 10, 8)?
+        insert_test_session(conn, base, 6, 80.0, 10, 8)?
+        insert_test_session(conn, base, 9, 80.0, 10, 8)?
+        let day11 = gymclaw.time.Ts.parse("2026-10-12T10:00:00Z", .None)?
+        let .Some(stall) = cue(conn, "bench", day11)? else { assert false; return }
+        assert stall.contains("Stalled 3 sessions")
+    }
+}

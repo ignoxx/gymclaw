@@ -13,7 +13,7 @@ services:
       GYMCLAW_TELEGRAM_USER_ID: ${GYMCLAW_TELEGRAM_USER_ID:?}
       TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:?}
       OPENROUTER_API_KEY: ${OPENROUTER_API_KEY:?}
-      # Empty means unset: defaults live in src/config.rs (list: docs/self-hosting.md).
+      # Empty means unset: defaults live in src/config.blood (list: docs/self-hosting.md).
       GYMCLAW_MODEL: ${GYMCLAW_MODEL:-}
       GYMCLAW_PROVIDER: ${GYMCLAW_PROVIDER:-}
       GYMCLAW_MODEL_VISION: ${GYMCLAW_MODEL_VISION:-}

@@ -1,0 +1,945 @@
+/// HTTP/HTTPS forward proxy & `CONNECT` tunnelling honouring `HTTPS_PROXY`, `HTTP_PROXY`, and `NO_PROXY`.
+/// Enables `docker-compose.yaml`'s `internal: true` network + Squid egress allowlist (`HTTPS_PROXY=http://egress:3128`).
+namespace gymclaw.providers.proxy
+
+@derive(Eq, Show)
+pub struct ParsedUrl {
+    pub is_https: bool
+    pub host: str
+    pub port: u16
+    pub path_and_query: str
+}
+
+@derive(Eq, Show)
+pub struct ProxyConfig {
+    pub host: str
+    pub port: u16
+    pub auth_basic: Option<str>
+}
+
+/// Parse an `http://` or `https://` URL into scheme, host, port, and path+query.
+pub fn parse_url(url: str) -> ParsedUrl fails { gymclaw.error.Error } {
+    let (is_https, rest) = if url.starts_with("https://") {
+        (true, url[8..url.len()].clone())
+    } else if url.starts_with("http://") {
+        (false, url[7..url.len()].clone())
+    } else {
+        fail gymclaw.error.http_err("unsupported URL scheme")
+    }
+    let slash_idx = try { rest.find("/")? } catch { _ => rest.len() }
+    let authority = rest[0..slash_idx].clone()
+    let path_and_query = if slash_idx < rest.len() { rest[slash_idx..rest.len()].clone() } else { "/" }
+
+    // Strip optional userinfo@
+    let hostport = match try { Option<u64>.Some(authority.find("@")?) } catch { _ => Option<u64>.None } {
+        .Some(at) => authority[at + 1..authority.len()].clone()
+        .None => authority.clone()
+    }
+    let default_port: u16 = if is_https { 443u16 } else { 80u16 }
+    let (host, port) = split_host_port(hostport, default_port)?
+    if host.is_empty() {
+        fail gymclaw.error.http_err("empty host in URL")
+    }
+    ParsedUrl { is_https, host, port, path_and_query }
+}
+
+priv fn split_host_port(hp: str, default_port: u16) -> (str, u16) fails { gymclaw.error.Error } {
+    if hp.starts_with("[") {
+        let end_b = try { hp.find("]")? } catch { _ => fail gymclaw.error.http_err("malformed IPv6 host") }
+        let host = hp[1..end_b].clone()
+        let after = hp[end_b + 1..hp.len()]
+        if after.starts_with(":") {
+            let p = try { std.num.parse_u64(after[1..after.len()])? } catch { _ => fail gymclaw.error.http_err("bad port") }
+            if p == 0 || p > 65535 { fail gymclaw.error.http_err("port out of range") }
+            return (host, p.to_u16())
+        }
+        return (host, default_port)
+    }
+    match try { Option<u64>.Some(hp.find(":")?) } catch { _ => Option<u64>.None } {
+        .Some(colon) => {
+            let host = hp[0..colon].clone()
+            let p_str = hp[colon + 1..hp.len()]
+            let p = try { std.num.parse_u64(p_str)? } catch { _ => fail gymclaw.error.http_err("bad port") }
+            if p == 0 || p > 65535 { fail gymclaw.error.http_err("port out of range") }
+            (host, p.to_u16())
+        }
+        .None => (hp.clone(), default_port)
+    }
+}
+
+/// Parse a proxy URL (`http://egress:3128` or `http://user:pass@egress:3128`).
+pub fn parse_proxy(raw: str) -> Option<ProxyConfig> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() { return .None }
+    let rest = if trimmed.starts_with("http://") {
+        trimmed[7..trimmed.len()].clone()
+    } else if trimmed.starts_with("https://") {
+        trimmed[8..trimmed.len()].clone()
+    } else {
+        trimmed.clone()
+    }
+    let slash_idx = try { rest.find("/")? } catch { _ => rest.len() }
+    let authority = rest[0..slash_idx].clone()
+    let (auth_basic, hostport): (Option<str>, str) = match try { Option<u64>.Some(authority.find("@")?) } catch { _ => Option<u64>.None } {
+        .Some(at) => {
+            let creds = authority[0..at].clone()
+            let b64 = std.enc.base64_str(std.bytes.of_str(creds).view_of(), std.enc.Base64.Standard)
+            (.Some(b64), authority[at + 1..authority.len()].clone())
+        }
+        .None => (.None, authority.clone())
+    }
+    let hp_res = try {
+        Option<(str, u16)>.Some(split_host_port(hostport, 3128u16)?)
+    } catch {
+        _ => Option<(str, u16)>.None
+    }
+    match hp_res {
+        .Some((host, port)) => {
+            if host.is_empty() { .None } else { .Some(ProxyConfig { host, port, auth_basic }) }
+        }
+        .None => .None
+    }
+}
+
+/// Returns true if `host` matches any comma-separated entry in `NO_PROXY` / `no_proxy`.
+pub fn matches_no_proxy(host: str, no_proxy: str) -> bool {
+    let h = std.text.ascii_lower_str(host.trim())
+    if h.is_empty() { return false }
+    let parts = no_proxy.split(",")
+    for i in 0..parts.len() {
+        let entry = std.text.ascii_lower_str(parts[i].trim())
+        if entry.is_empty() { continue }
+        if entry == "*" { return true }
+        // Strip optional :port from entry
+        let clean = match try { Option<u64>.Some(entry.find(":")?) } catch { _ => Option<u64>.None } {
+            .Some(c) => if entry.contains("::") { entry.clone() } else { entry[0..c].clone() }
+            .None => entry.clone()
+        }
+        if h == clean { return true }
+        if clean.starts_with(".") && h.ends_with(clean) { return true }
+        let dot_suffix = ".$clean"
+        if h.ends_with(dot_suffix) { return true }
+    }
+    false
+}
+
+/// Resolve the active proxy for `url` from explicit env values.
+pub fn resolve_proxy(
+    url: str,
+    https_proxy: Option<str>,
+    http_proxy: Option<str>,
+    no_proxy: Option<str>,
+) -> Option<ProxyConfig> {
+    let parsed = try { Option<ParsedUrl>.Some(parse_url(url)?) } catch { _ => Option<ParsedUrl>.None }
+    let .Some(u) = parsed else { return .None }
+    if no_proxy is .Some(np) {
+        if matches_no_proxy(u.host, np) {
+            return .None
+        }
+    }
+    let raw = if u.is_https { https_proxy } else { http_proxy }
+    match raw {
+        .Some(p) => parse_proxy(p)
+        .None => .None
+    }
+}
+
+priv fn env_nonempty(name: str) -> Option<str> needs { std.sys.Env } {
+    match std.sys.Env.var(name) {
+        .Some(v) => if v.trim().is_empty() { .None } else { .Some(v) }
+        .None => .None
+    }
+}
+
+priv fn first_env(a: str, b: str) -> Option<str> needs { std.sys.Env } {
+    match env_nonempty(a) {
+        .Some(v) => .Some(v)
+        .None => env_nonempty(b)
+    }
+}
+
+@derive(Eq, Show)
+pub struct ProxyEnv {
+    pub https_proxy: Option<str>
+    pub http_proxy: Option<str>
+    pub no_proxy: Option<str>
+}
+
+pub fn ProxyEnv.from_env() -> ProxyEnv needs { std.sys.Env } {
+    ProxyEnv {
+        https_proxy: first_env("HTTPS_PROXY", "https_proxy"),
+        http_proxy: first_env("HTTP_PROXY", "http_proxy"),
+        no_proxy: first_env("NO_PROXY", "no_proxy"),
+    }
+}
+
+pub fn ProxyEnv.for_url(env: ProxyEnv, url: str) -> Option<ProxyConfig> {
+    resolve_proxy(url, env.https_proxy.clone(), env.http_proxy.clone(), env.no_proxy.clone())
+}
+
+/// Resolve the active proxy for `url` from `HTTPS_PROXY`/`https_proxy`, `HTTP_PROXY`/`http_proxy`, `NO_PROXY`/`no_proxy`.
+pub fn env_proxy_for(url: str) -> Option<ProxyConfig> needs { std.sys.Env } {
+    ProxyEnv.from_env().for_url(url)
+}
+
+priv fn connect_tcp(host: str, port: u16, timeout_ms: u64) -> std.os.Fd needs { std.sys.Net, std.sys.Dns } fails { gymclaw.error.Error } {
+    let addrs: Vec<std.sys.SocketAddr> = try {
+        [std.sys.SocketAddr.parse_ip(host, port)?]
+    } catch {
+        _ => {
+            let ips = try {
+                std.sys.Dns.resolve(host)?
+            } catch {
+                _ => fail gymclaw.error.http_err("proxy DNS resolution failed")
+            }
+            try {
+                std.sys.SocketAddr.from_dns(ips, port)?
+            } catch {
+                _ => fail gymclaw.error.http_err("proxy DNS returned invalid address")
+            }
+        }
+    }
+    if addrs.is_empty() {
+        fail gymclaw.error.http_err("proxy DNS returned no addresses")
+    }
+    let secs = (timeout_ms / 1000).to_i64()
+    let nanos = ((timeout_ms % 1000) * 1_000_000).to_i64()
+    let ts = std.os.Timespec { sec: secs, nsec: nanos }
+    for i in 0..addrs.len() {
+        let res = try {
+            Option<std.os.Fd>.Some(std.sys.Net.connect(addrs[i], .Some(ts))?)
+        } catch {
+            _ => Option<std.os.Fd>.None
+        }
+        match res {
+            .Some(fd) => return fd
+            .None => {}
+        }
+    }
+    fail gymclaw.error.http_err("failed to connect to proxy")
+}
+
+priv fn method_str(m: http.Method) -> str {
+    match m {
+        .Get => "GET"
+        .Post => "POST"
+        .Put => "PUT"
+        .Patch => "PATCH"
+        .Delete => "DELETE"
+        .Head => "HEAD"
+        .Options => "OPTIONS"
+        _ => "GET"
+    }
+}
+
+priv fn parse_status_line(line: str) -> u16 fails { gymclaw.error.Error } {
+    let parts = line.trim().split(" ")
+    if parts.len() < 2 {
+        fail gymclaw.error.http_err("malformed HTTP status line")
+    }
+    let code = try { std.num.parse_u64(parts[1])? } catch { _ => fail gymclaw.error.http_err("invalid HTTP status code") }
+    if code < 100 || code > 599 {
+        fail gymclaw.error.http_err("HTTP status code out of range")
+    }
+    code.to_u16()
+}
+
+priv fn read_http_response(
+    mut sock: http.Socket,
+    method: http.Method,
+    url: str,
+    max_bytes: u64,
+    deadline: u64,
+) -> http.ClientResponse needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { gymclaw.error.Error } {
+    let status_line_opt = try {
+        sock.read_line_str(8192, deadline)?
+    } catch {
+        _ => fail gymclaw.error.http_err("failed reading proxied HTTP status line")
+    }
+    let .Some(status_line) = status_line_opt else {
+        fail gymclaw.error.http_err("unexpected EOF reading proxied HTTP status")
+    }
+    let status = parse_status_line(status_line)?
+
+    let headers = http.ClientHeaders.new()
+    let content_length: Option<u64> = .None
+    let is_chunked = false
+    loop {
+        let line_opt = try {
+            sock.read_line_str(16384, deadline)?
+        } catch {
+            _ => fail gymclaw.error.http_err("failed reading proxied HTTP headers")
+        }
+        let .Some(raw_line) = line_opt else { break }
+        let trimmed = raw_line.trim()
+        if trimmed.is_empty() { break }
+        match try { Option<u64>.Some(trimmed.find(":")?) } catch { _ => Option<u64>.None } {
+            .Some(colon) => {
+                let k = trimmed[0..colon].trim()
+                let v = trimmed[colon + 1..trimmed.len()].trim()
+                let low_k = std.text.ascii_lower_str(k)
+                if low_k == "content-length" {
+                    let parsed_cl = try { Option<u64>.Some(std.num.parse_u64(v)?) } catch { _ => Option<u64>.None }
+                    content_length = parsed_cl
+                } else if low_k == "transfer-encoding" && std.text.ascii_lower_str(v).contains("chunked") {
+                    is_chunked = true
+                }
+                try { headers.append(k, v)? } catch { _ => {} }
+            }
+            .None => {}
+        }
+    }
+
+    let body: Vec<u8> = []
+    if method == http.Method.Head || status == 204u16 || status == 304u16 {
+        return http.ClientResponse { status, headers, body, method, url: url.clone() }
+    }
+
+    if is_chunked {
+        let out = std.bytes.Bytes.new()
+        loop {
+            let sz_line_opt = try { sock.read_line_str(4096, deadline)? } catch { _ => fail gymclaw.error.http_err("chunk header read failed") }
+            let .Some(sz_line) = sz_line_opt else { break }
+            let sz_clean = match try { Option<u64>.Some(sz_line.find(";")?) } catch { _ => Option<u64>.None } {
+                .Some(semi) => sz_line[0..semi].trim()
+                .None => sz_line.trim()
+            }
+            let chunk_len = parse_hex_u64(sz_clean)?
+            if chunk_len == 0 {
+                // Consume trailing CRLF
+                let _ = try { sock.read_line_str(4096, deadline)? } catch { _ => Option<str>.None }
+                break
+            }
+            if out.len() + chunk_len > max_bytes {
+                fail gymclaw.error.domain("RESPONSE_TOO_LARGE", "response body exceeds $max_bytes byte limit")
+            }
+            let rem = chunk_len
+            while rem > 0 {
+                let got = try { sock.read(mut out, rem, deadline)? } catch { _ => fail gymclaw.error.http_err("chunk read failed") }
+                if got == 0 { fail gymclaw.error.http_err("unexpected EOF in chunked body") }
+                rem -= got
+            }
+            let _ = try { sock.read_line_str(4096, deadline)? } catch { _ => Option<str>.None }
+        }
+        body = std.bytes.Bytes.into_vec(move out)
+    } else if content_length is .Some(cl) {
+        if cl > max_bytes {
+            fail gymclaw.error.domain("RESPONSE_TOO_LARGE", "response body exceeds $max_bytes byte limit")
+        }
+        let out = std.bytes.Bytes.with_capacity(cl)
+        let rem = cl
+        while rem > 0 {
+            let got = try { sock.read(mut out, rem, deadline)? } catch { _ => fail gymclaw.error.http_err("body read failed") }
+            if got == 0 {
+                fail gymclaw.error.http_err("unexpected EOF reading proxied response body")
+            }
+            rem -= got
+        }
+        body = std.bytes.Bytes.into_vec(move out)
+    } else {
+        let out = std.bytes.Bytes.new()
+        loop {
+            let got = try { sock.read(mut out, 16384, deadline)? } catch { _ => fail gymclaw.error.http_err("body read failed") }
+            if got == 0 { break }
+            if out.len() > max_bytes {
+                fail gymclaw.error.domain("RESPONSE_TOO_LARGE", "response body exceeds $max_bytes byte limit")
+            }
+        }
+        body = std.bytes.Bytes.into_vec(move out)
+    }
+
+    http.ClientResponse { status, headers, body, method, url: url.clone() }
+}
+
+priv fn parse_hex_u64(s: str) -> u64 fails { gymclaw.error.Error } {
+    if s.is_empty() { fail gymclaw.error.http_err("empty chunk size") }
+    let acc: u64 = 0
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let d: u64 = if b >= '0' && b <= '9' {
+            (b - '0').to_u64()
+        } else if b >= 'a' && b <= 'f' {
+            (b - 'a' + 10u8).to_u64()
+        } else if b >= 'A' && b <= 'F' {
+            (b - 'A' + 10u8).to_u64()
+        } else {
+            fail gymclaw.error.http_err("invalid hex chunk size")
+        }
+        acc = acc * 16 + d
+    }
+    acc
+}
+
+priv fn format_host_port(host: str, port: u16) -> str {
+    if host.contains(":") && !host.starts_with("[") {
+        "[$host]:$port"
+    } else {
+        "$host:$port"
+    }
+}
+
+priv fn format_host_header(host: str, port: u16, is_https: bool) -> str {
+    let bracketed = if host.contains(":") && !host.starts_with("[") {
+        "[$host]"
+    } else {
+        host.clone()
+    }
+    if (is_https && port == 443u16) || (!is_https && port == 80u16) {
+        bracketed
+    } else {
+        "$bracketed:$port"
+    }
+}
+
+/// Send an `http.ClientRequest` through a forward HTTP proxy (`CONNECT` tunnel + TLS for `https://`).
+pub fn execute_via_proxy(
+    req: http.ClientRequest,
+    proxy: ProxyConfig,
+) -> http.ClientResponse needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { gymclaw.error.Error } {
+    let u = parse_url(req.url)?
+    let timeout_ms = if req.timeout.total_ms > 0 { req.timeout.total_ms } else { 30_000 }
+    let connect_ms = if req.timeout.connect_ms > 0 { req.timeout.connect_ms } else { 10_000 }
+    let now_ns = std.sys.Clock.now()
+    let now_ms = now_ns / 1_000_000u64
+    let deadline = now_ns + timeout_ms * 1_000_000u64
+
+    let fd = connect_tcp(proxy.host, proxy.port, connect_ms)?
+
+    let sock: http.Socket = if u.is_https {
+        // 1. Establish HTTP CONNECT tunnel directly over `fd` (reading 1 byte at a time until \r\n\r\n
+        //    so zero post-CONNECT TLS ServerHello bytes are consumed out of the kernel buffer).
+        let connect_wire = std.bytes.Bytes.new()
+        let authority = format_host_port(u.host, u.port)
+        connect_wire.push_str("CONNECT $authority HTTP/1.1\r\nHost: $authority\r\nProxy-Connection: Keep-Alive\r\n")
+        if proxy.auth_basic is .Some(b64) {
+            connect_wire.push_str("Proxy-Authorization: Basic $b64\r\n")
+        }
+        connect_wire.push_str("\r\n")
+
+        let sent_all = try {
+            std.sys.Net.send(fd, connect_wire.view_of())?
+            true
+        } catch {
+            _ => false
+        }
+        if !sent_all {
+            try { std.sys.Net.close(move fd)? } catch { _ => {} }
+            fail gymclaw.error.http_err("proxy CONNECT write failed")
+        }
+        let poller = try {
+            std.sys.Poll.open()?
+        } catch {
+            _ => {
+                try { std.sys.Net.close(move fd)? } catch { _ => {} }
+                fail gymclaw.error.http_err("proxy CONNECT poll open failed")
+            }
+        }
+        let registered = try {
+            std.sys.Poll.register_fd(mut poller, std.os.Fd.borrow(fd), std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable))?
+            true
+        } catch {
+            _ => false
+        }
+        if !registered {
+            try { std.sys.Poll.close(mut poller)? } catch { _ => {} }
+            try { std.sys.Net.close(move fd)? } catch { _ => {} }
+            fail gymclaw.error.http_err("proxy CONNECT poll register failed")
+        }
+        let poll_events: Vec<std.sys.PollEvent> = []
+        let resp_buf = std.bytes.Bytes.new()
+        let found_end = false
+        let timed_out = false
+        while resp_buf.len() < 16384 {
+            let wait_res = try {
+                http.poll.wait_until(mut poller, mut poll_events, .Some(deadline))?
+            } catch {
+                _ => {
+                    try { std.sys.Poll.close(mut poller)? } catch { _ => {} }
+                    try { std.sys.Net.close(move fd)? } catch { _ => {} }
+                    fail gymclaw.error.http_err("proxy CONNECT response poll failed")
+                }
+            }
+            match wait_res {
+                .Ready => {}
+                .TimedOut | .Cancelled => {
+                    timed_out = true
+                    break
+                }
+            }
+            let got = try {
+                std.sys.Net.recv_upto(fd, mut resp_buf, 1)?
+            } catch {
+                _ => {
+                    try { std.sys.Poll.close(mut poller)? } catch { _ => {} }
+                    try { std.sys.Net.close(move fd)? } catch { _ => {} }
+                    fail gymclaw.error.http_err("proxy CONNECT response read failed")
+                }
+            }
+            if got == 0 {
+                break
+            }
+            let n = resp_buf.len()
+            if n >= 4 {
+                let v = resp_buf.view_of()
+                if v[n - 4] == 13u8 && v[n - 3] == 10u8 && v[n - 2] == 13u8 && v[n - 1] == 10u8 {
+                    found_end = true
+                    break
+                }
+            }
+        }
+        try { std.sys.Poll.close(mut poller)? } catch { _ => {} }
+        if timed_out {
+            try { std.sys.Net.close(move fd)? } catch { _ => {} }
+            fail gymclaw.error.http_err("proxy CONNECT timed out")
+        }
+        if !found_end {
+            try { std.sys.Net.close(move fd)? } catch { _ => {} }
+            fail gymclaw.error.http_err("proxy closed connection before completing CONNECT")
+        }
+        let head_str = try { resp_buf.to_str()? } catch { _ => "" }
+        let first_line = match try { Option<u64>.Some(head_str.find("\r\n")?) } catch { _ => Option<u64>.None } {
+            .Some(idx) => head_str[0..idx].clone()
+            .None => head_str.clone()
+        }
+        let cstatus = try {
+            parse_status_line(first_line)?
+        } catch {
+            e => {
+                try { std.sys.Net.close(move fd)? } catch { _ => {} }
+                fail e
+            }
+        }
+        if cstatus < 200u16 || cstatus >= 300u16 {
+            try { std.sys.Net.close(move fd)? } catch { _ => {} }
+            fail gymclaw.error.http_err("proxy CONNECT rejected with status $cstatus")
+        }
+
+        // 2. Upgrade the tunnelled TCP socket to TLS 1.3 with system root certificates.
+        let sni = try {
+            tls.ServerName.parse(u.host)?
+        } catch {
+            _ => {
+                try { std.sys.Net.close(move fd)? } catch { _ => {} }
+                fail gymclaw.error.http_err("invalid TLS server name")
+            }
+        }
+        let roots = try {
+            tls.TrustStore.system()?
+        } catch {
+            _ => {
+                try { std.sys.Net.close(move fd)? } catch { _ => {} }
+                fail gymclaw.error.http_err("failed to load system TLS roots")
+            }
+        }
+        let seed_vec = try {
+            std.sys.Random.bytes(32)?
+        } catch {
+            _ => Vec.filled<u8>(32, 0u8)
+        }
+        let seed: [u8; 32] = [0u8; 32]
+        for si in 0..32u64 {
+            if si < seed_vec.len() {
+                seed[si] = seed_vec[si]
+            }
+        }
+        let now_ts = std.time.Timestamp { ns: std.time.wall_ns() }
+        let cfg = tls.ClientConfig { server_name: sni, roots }
+        let hs = tls.io.Handshake.client(move cfg, move fd, seed, now_ts, now_ms, connect_ms)
+        try {
+            http.Socket.handshake(move hs, deadline)?
+        } catch {
+            _ => fail gymclaw.error.http_err("TLS handshake over proxy CONNECT tunnel failed")
+        }
+    } else {
+        try { http.Socket.from_fd(move fd)? } catch { _ => fail gymclaw.error.http_err("socket wrap failed") }
+    }
+    defer sock.close()
+
+    // Build HTTP/1.1 request wire bytes.
+    let target = if u.is_https { u.path_and_query } else { req.url }
+    let body_bytes: Vec<u8> = match req.body {
+        .Empty => []
+        .Bytes { data } => data.clone()
+        .Text { data } => std.bytes.of_str(data)
+        .Json { data } => std.bytes.of_str(data)
+    }
+    let wire = std.bytes.Bytes.new()
+    wire.push_str("${method_str(req.method)} $target HTTP/1.1\r\n")
+    let has_host = req.headers.contains("host")
+    if !has_host {
+        let host_hdr = format_host_header(u.host, u.port, u.is_https)
+        wire.push_str("Host: $host_hdr\r\n")
+    }
+    wire.push_str("Connection: close\r\n")
+    if !u.is_https {
+        if proxy.auth_basic is .Some(b64) {
+            wire.push_str("Proxy-Authorization: Basic $b64\r\n")
+        }
+    }
+    let entries = req.headers.entries()
+    for i in 0..entries.len() {
+        let h = entries[i]
+        let low = std.text.ascii_lower_str(h.name)
+        if low == "connection" || low == "content-length" { continue }
+        wire.push_str("${h.name}: ")
+        wire.push_bytes(h.value.view_of())
+        wire.push_str("\r\n")
+    }
+    if !req.headers.contains("content-type") {
+        if req.body.default_content_type() is .Some(ct) {
+            wire.push_str("Content-Type: $ct\r\n")
+        }
+    }
+    if !body_bytes.is_empty() || req.method == http.Method.Post || req.method == http.Method.Put || req.method == http.Method.Patch {
+        wire.push_str("Content-Length: ${body_bytes.len()}\r\n")
+    }
+    wire.push_str("\r\n")
+    if !body_bytes.is_empty() {
+        wire.push_bytes(body_bytes.view_of())
+    }
+
+    try {
+        sock.write_all(wire.view_of(), deadline)?
+        sock.flush(deadline)?
+    } catch {
+        _ => fail gymclaw.error.http_err("proxied HTTP write failed")
+    }
+    read_http_response(mut sock, req.method, req.url, req.max_response_bytes, deadline)?
+}
+
+priv fn to_client_error(err: gymclaw.error.Error, method: http.Method, url: str) -> http.ClientError {
+    if err.code() == "RESPONSE_TOO_LARGE" {
+        http.ClientError.Response {
+            kind: http.ResponseError.BodyTooLarge { seen: 0, max: 0 },
+            method,
+            status: 200u16,
+            headers: http.ClientHeaders.new(),
+            body: [],
+            url: url.clone(),
+        }
+    } else {
+        http.ClientError.Request {
+            kind: http.RequestError.Transport { detail: err.message() },
+            method,
+            url: url.clone(),
+        }
+    }
+}
+
+priv struct ProxyBodySlot {
+    pub in_use: bool
+    pub gen: u32
+    pub data: Vec<u8>
+    pub pos: u64
+}
+
+priv fn store_proxy_body(
+    store: std.sync.Shared<std.sync.Mutex<Vec<ProxyBodySlot>>>,
+    move data: Vec<u8>,
+) -> (u32, u32) {
+    std.sync.Shared.with_mutex<Vec<ProxyBodySlot>, (u32, u32)>(store, |mut slots: Vec<ProxyBodySlot>| -> (u32, u32) {
+        for i in 0..slots.len() {
+            if !slots[i].in_use {
+                let next_gen = slots[i].gen + 1u32
+                slots[i] = ProxyBodySlot { in_use: true, gen: next_gen, data: move data, pos: 0 }
+                return (i.to_u32(), next_gen)
+            }
+        }
+        let idx = slots.len().to_u32()
+        slots.push(ProxyBodySlot { in_use: true, gen: 1u32, data: move data, pos: 0 })
+        (idx, 1u32)
+    })
+}
+
+priv fn read_proxy_body(
+    store: std.sync.Shared<std.sync.Mutex<Vec<ProxyBodySlot>>>,
+    slot: u32,
+    gen: u32,
+    max_bytes: u64,
+) -> Option<http.ClientBodyChunk> {
+    std.sync.Shared.with_mutex<Vec<ProxyBodySlot>, Option<http.ClientBodyChunk>>(store, |mut slots: Vec<ProxyBodySlot>| -> Option<http.ClientBodyChunk> {
+        let idx = slot.to_u64()
+        if idx >= slots.len() || !slots[idx].in_use || slots[idx].gen != gen {
+            return .None
+        }
+        let total = slots[idx].data.len()
+        let pos = slots[idx].pos
+        if pos >= total {
+            return .Some(http.ClientBodyChunk { data: [], done: true })
+        }
+        let take = if max_bytes == 0 { 0 } else if pos + max_bytes < total { max_bytes } else { total - pos }
+        let chunk: Vec<u8> = []
+        for i in pos..(pos + take) {
+            chunk.push(slots[idx].data[i])
+        }
+        slots[idx].pos = pos + take
+        let done = slots[idx].pos >= total
+        .Some(http.ClientBodyChunk { data: move chunk, done })
+    })
+}
+
+priv fn close_proxy_body(
+    store: std.sync.Shared<std.sync.Mutex<Vec<ProxyBodySlot>>>,
+    slot: u32,
+    gen: u32,
+) {
+    std.sync.Shared.with_mutex<Vec<ProxyBodySlot>, ()>(store, |mut slots: Vec<ProxyBodySlot>| -> () {
+        let idx = slot.to_u64()
+        if idx < slots.len() && slots[idx].in_use && slots[idx].gen == gen {
+            slots[idx].in_use = false
+            slots[idx].data = []
+            slots[idx].pos = 0
+        }
+    })
+}
+
+/// Composable `shareable`-safe `http.Client` layer that transparently routes outbound requests
+/// through `HTTPS_PROXY` / `HTTP_PROXY` (respecting `NO_PROXY`) and delegates direct requests to
+/// the inner `http.Client`. Reads env once via `ProxyEnv.from_env()` so parallel `fork` workers
+/// can share `http.Client` without capturing non-`shareable` `std.sys.Env`.
+pub layer EnvProxy(env: ProxyEnv): http.Client needs {
+    http.Client,
+    std.sys.Net,
+    std.sys.Dns,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.TlsRoots,
+} {
+    let cap: http.BodyMintCap = http.next_client_issuer()
+    let bodies: std.sync.Shared<std.sync.Mutex<Vec<ProxyBodySlot>>> = std.sync.Shared.new<std.sync.Mutex<Vec<ProxyBodySlot>>>(std.sync.Mutex.new<Vec<ProxyBodySlot>>([]))
+
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        match env.for_url(req.url) {
+            .Some(proxy) => {
+                let method = req.method
+                let url_copy = req.url.clone()
+                let resp = try {
+                    execute_via_proxy(req, proxy)?
+                } catch {
+                    e => fail to_client_error(e, method, url_copy)
+                }
+                let (slot, gen) = store_proxy_body(bodies, move resp.body)
+                let handle = http.BodyHandle.mint(cap, slot, gen)
+                http.OpenedResponse.new(resp.status, move resp.headers, move handle)
+            }
+            .None => http.Client.open(req)?
+        }
+    }
+    fn read_body(mut handle: http.BodyHandle, max_bytes: u64) -> http.ClientBodyChunk fails { http.ClientError } {
+        match http.BodyHandle.parts(cap, handle) {
+            .Some((slot, gen)) => {
+                match read_proxy_body(bodies, slot, gen, max_bytes) {
+                    .Some(chunk) => chunk
+                    .None => fail http.invalid_body_handle_error(http.Method.Get, "", "closed or stale proxy body handle")
+                }
+            }
+            .None => http.Client.read_body(mut handle, max_bytes)?
+        }
+    }
+    fn close_body(move handle: http.BodyHandle) fails { http.ClientError } {
+        if http.BodyHandle.parts(cap, handle) is .Some(_) {
+            if http.BodyHandle.unpack(cap, move handle) is .Some((slot, gen)) {
+                close_proxy_body(bodies, slot, gen)
+            }
+        } else {
+            http.Client.close_body(move handle)?
+        }
+    }
+    fn execute_all(reqs: [http.ClientRequest], max_in_flight: u64) -> Vec<Result<http.ClientResponse, http.ClientError>> {
+        let _ = max_in_flight
+        let out: Vec<Result<http.ClientResponse, http.ClientError>> = []
+        for req in reqs {
+            let r: Result<http.ClientResponse, http.ClientError> = try {
+                match env.for_url(req.url) {
+                    .Some(proxy) => {
+                        let method = req.method
+                        let url_copy = req.url.clone()
+                        try {
+                            execute_via_proxy(req, proxy)?
+                        } catch {
+                            e => fail to_client_error(e, method, url_copy)
+                        }
+                    }
+                    .None => http.Client.execute(req)?
+                }
+            }
+            out.push(r)
+        }
+        out
+    }
+}
+
+test "proxy url parsing and no_proxy matching" {
+    let u = parse_url("https://api.telegram.org/bot123/getMe")?
+    assert u.is_https && u.host == "api.telegram.org" && u.port == 443u16 && u.path_and_query == "/bot123/getMe"
+
+    assert matches_no_proxy("localhost", "localhost,127.0.0.1,::1")
+    assert matches_no_proxy("127.0.0.1", "localhost,127.0.0.1,::1")
+    assert matches_no_proxy("sub.internal.local", ".internal.local")
+    assert !matches_no_proxy("api.telegram.org", "localhost,127.0.0.1,::1")
+
+    let p = resolve_proxy(
+        "https://api.telegram.org/bot123/getMe",
+        .Some("http://egress:3128"),
+        .None,
+        .Some("localhost,127.0.0.1,::1"),
+    )
+    assert p is .Some(_)
+    if p is .Some(pc) {
+        assert pc.host == "egress" && pc.port == 3128u16 && pc.auth_basic is .None
+    }
+    let bypassed = resolve_proxy(
+        "http://127.0.0.1:8766/api/state",
+        .Some("http://egress:3128"),
+        .Some("http://egress:3128"),
+        .Some("localhost,127.0.0.1,::1"),
+    )
+    assert bypassed is .None
+}
+
+priv fn bind_test_proxy() -> (std.os.Fd, u16) needs { std.sys.Net } fails { gymclaw.error.Error } {
+    for cand in 39100u16..39200u16 {
+        let bind_addr = try {
+            std.sys.SocketAddr.parse_ip("127.0.0.1", cand)?
+        } catch {
+            _ => continue
+        }
+        let lres = try {
+            Option<std.os.Fd>.Some(std.sys.Net.listen(bind_addr, std.sys.ListenOptions {})?)
+        } catch {
+            _ => Option<std.os.Fd>.None
+        }
+        match lres {
+            .Some(lfd) => return (move lfd, cand)
+            .None => {}
+        }
+    }
+    fail gymclaw.error.io_err("no free loopback port for proxy test")
+}
+
+test "EnvProxy layer forwards HTTP, sends CONNECT for HTTPS, and honours NO_PROXY" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (listener, proxy_port) = bind_test_proxy()?
+        defer { std.sys.Net.close(move listener) ?? () }
+        let proxy_url = "http://127.0.0.1:$proxy_port"
+
+        // 1. Plain HTTP via proxy + HTTPS CONNECT via proxy (proxy replies 403)
+        let seen_requests = scope {
+            let server_h = fork {
+                let seen: Vec<str> = []
+                for _i in 0..2 {
+                    let conn = std.sys.Net.accept(listener)?
+                    defer { std.sys.Net.close(move conn) ?? () }
+                    let req_buf = std.bytes.Bytes.new()
+                    while req_buf.len() < 4096 {
+                        let got = std.sys.Net.recv_upto(conn, mut req_buf, 1)?
+                        if got == 0 { break }
+                        let n = req_buf.len()
+                        if n >= 4 {
+                            let v = req_buf.view_of()
+                            if v[n - 4] == 13u8 && v[n - 3] == 10u8 && v[n - 2] == 13u8 && v[n - 1] == 10u8 {
+                                break
+                            }
+                        }
+                    }
+                    let head = try { req_buf.to_str()? } catch { _ => "" }
+                    seen.push(head.clone())
+                    if head.starts_with("CONNECT ") {
+                        let deny = std.bytes.of_str("HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
+                        std.sys.Net.send(conn, deny.view_of())?
+                    } else {
+                        let ok = std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\npong")
+                        std.sys.Net.send(conn, ok.view_of())?
+                    }
+                }
+                seen
+            }
+
+            let penv = ProxyEnv {
+                https_proxy: .Some(proxy_url.clone()),
+                http_proxy: .Some(proxy_url.clone()),
+                no_proxy: .Some("localhost,127.0.0.1"),
+            }
+            let stub_cfg = http.ClientStubConfig.empty()
+
+            let client_ok = try {
+                provide { http.Client.Stub(move stub_cfg) } {
+                    http.ClientStubCtrl.on_get("/direct", 200u16, "direct-ok")
+                    provide { EnvProxy(penv) } {
+                        // Proxied plain HTTP
+                        let r1 = http.Client.execute(http.ClientRequest.get("http://example.test/ping"))?
+                        assert r1.status == 200u16
+                        assert r1.text()? == "pong"
+
+                        // Proxied HTTPS triggers CONNECT and surfaces 403 rejection
+                        let got_err = try {
+                            let _ = http.Client.execute(http.ClientRequest.get("https://api.telegram.org/botX/getMe"))?
+                            false
+                        } catch {
+                            _ => true
+                        }
+                        assert got_err
+
+                        // NO_PROXY bypass hits inner stub directly
+                        let r3 = http.Client.execute(http.ClientRequest.get("http://127.0.0.1:9/direct"))?
+                        assert r3.status == 200u16
+                        assert r3.text()? == "direct-ok"
+                    }
+                }
+                true
+            } catch {
+                _ => false
+            }
+            let seen_res = server_h.join()?
+            assert client_ok
+            seen_res
+        }
+        assert seen_requests.len() == 2
+        assert seen_requests[0].starts_with("GET http://example.test/ping HTTP/1.1\r\n")
+        assert seen_requests[1].starts_with("CONNECT api.telegram.org:443 HTTP/1.1\r\n")
+    }
+}
+
+test "ipv6 bracketing and shareable fork with http.tls.Live, EnvProxy, and std.sys.Random" {
+    assert format_host_port("::1", 443u16) == "[::1]:443"
+    assert format_host_port("api.telegram.org", 443u16) == "api.telegram.org:443"
+    assert format_host_header("::1", 443u16, true) == "[::1]"
+    assert format_host_header("::1", 8443u16, true) == "[::1]:8443"
+
+    // Prove Blood v0.0.26 shareable concurrency: fork workers can simultaneously call
+    // std.sys.Random and http.Client wired over http.tls.Live + ClientFetch + EnvProxy.
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        http.DnsLookup,
+        http.tls.Live,
+        http.ClientFetch(http.ClientFetchConfig.default()),
+    } {
+        let penv = ProxyEnv { https_proxy: .None, http_proxy: .None, no_proxy: .None }
+        provide { EnvProxy(penv) } {
+            let (rand_len, err_ok) = scope {
+                let h_rand = fork {
+                    let b = std.sys.Random.bytes(16)?
+                    b.len()
+                }
+                let h_http = fork {
+                    // Connect to loopback port 1 (fast refusal, exercises shareable Client + TLS stack).
+                    let req = http.ClientRequest.get("https://127.0.0.1:1/health")
+                        .with_timeout(http.ClientTimeout { connect_ms: 500, headers_ms: 500, total_ms: 500, idle_ms: 500 })
+                    try {
+                        let _ = http.Client.execute(req)?
+                        false
+                    } catch {
+                        _ => true
+                    }
+                }
+                let r1 = h_rand.join()
+                let r2 = h_http.join()
+                (r1?, r2?)
+            }
+            assert rand_len == 16u64
+            assert err_ok
+        }
+    }
+}

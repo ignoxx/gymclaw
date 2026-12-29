@@ -1,0 +1,677 @@
+/// In-process clocks.
+///
+/// - Ticks: `watch` every 60 s, `weekly` Sunday >= 23:00 profile-local (once per week), `poll_crowd`
+///   every 15 min when enabled, and the agent's own triggers (`extensions.fire_due_with_outbox`).
+///   Then the outbox sends whatever the ticks queued.
+/// - Jobs: one loop sleeps until the next `notification_job` is due (or a wake-up after a write)
+///   and fires it (`Scheduler.fire`). REST jobs fire 30 s late: the coach countdown normally closes
+///   them.
+///
+/// Nothing runs or sends while `runtime_settings.enabled` is off.
+namespace gymclaw.runtime.scheduler
+
+pub const WATCH_EVERY_SECS: i64 = 60
+pub const CROWD_EVERY_SECS: i64 = 15 * 60
+/// Longest sleep of the job loop, so a missed wake-up costs at most this.
+pub const JOB_IDLE_SECS: i64 = 300
+/// A job whose firing failed is retried after this (no busy loop on a broken job).
+pub const JOB_BACKOFF_SECS: i64 = 60
+pub const REST_GRACE_SECS: i64 = 30
+
+/// What `/status` reports.
+@derive(Eq, Show)
+pub struct Health {
+    pub started_at: gymclaw.time.Ts
+    pub last_tick: Option<(gymclaw.time.Ts, str)>
+}
+
+pub fn Health.new(started_at: gymclaw.time.Ts) -> Health {
+    Health { started_at, last_tick: .None }
+}
+
+pub fn uptime(secs: i64) -> str {
+    let clamped = if secs < 0 { 0 } else { secs }
+    let mins = clamped / 60
+    if mins < 60 {
+        "${mins}m"
+    } else if mins < 48 * 60 {
+        "${mins / 60}h ${mins % 60}m"
+    } else {
+        "${mins / 1440}d"
+    }
+}
+
+pub struct Scheduler {
+    pub db_path: str
+    pub data_dir: str
+    pub recipient: str
+    pub crowd_config: Option<str>
+    pub health: Health
+    pub last_crowd: Option<gymclaw.time.Ts>
+    pub failed_jobs: Map<str, gymclaw.time.Ts>
+    pub rate_limited_until: Option<gymclaw.time.Ts>
+}
+
+pub fn Scheduler.new(
+    db_path: str,
+    data_dir: str,
+    recipient: str,
+    crowd_config: Option<str>,
+    started_at: gymclaw.time.Ts,
+) -> Scheduler {
+    Scheduler {
+        db_path: db_path.clone(),
+        data_dir: data_dir.clone(),
+        recipient: recipient.clone(),
+        crowd_config: crowd_config.clone(),
+        health: Health.new(started_at),
+        last_crowd: .None,
+        failed_jobs: Map.new(),
+        rate_limited_until: .None,
+    }
+}
+
+pub fn Scheduler.rate_limit_remaining_secs(mut s: Scheduler, now: gymclaw.time.Ts) -> Option<i64> {
+    let Some(until) = s.rate_limited_until else { return .None }
+    if until.ns > now.ns {
+        let diff = (until.ns - now.ns + gymclaw.time.NS_PER_SEC - 1) / gymclaw.time.NS_PER_SEC
+        .Some(if diff < 1 { 1 } else { diff })
+    } else {
+        s.rate_limited_until = .None
+        .None
+    }
+}
+
+pub fn Scheduler.note_rate_limit(mut s: Scheduler, err: gymclaw.error.Error, now: gymclaw.time.Ts) {
+    if err.telegram_status() == .Some(429u16) {
+        let raw_secs = match err.retry_after() {
+            .Some(v) => v.to_i64()
+            .None => JOB_BACKOFF_SECS
+        }
+        let secs = if raw_secs < 1 { 1 } else { raw_secs }
+        let until = now.secs(secs)
+        let replace = match s.rate_limited_until {
+            .Some(prev) => until.ns > prev.ns
+            .None => true
+        }
+        if replace {
+            s.rate_limited_until = .Some(until)
+        }
+    }
+}
+
+/// Send every PENDING delivery (when the runtime is enabled), after closing UNKNOWN ones that no
+/// longer apply.
+pub fn Scheduler.pump(
+    mut s: Scheduler,
+    now: gymclaw.time.Ts,
+) needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, gymclaw.telegram.Telegram } {
+    if s.rate_limit_remaining_secs(now).is_some() {
+        return
+    }
+    let res: Result<gymclaw.runtime.outbox.DrainResult, gymclaw.error.Error> = try {
+        Result<gymclaw.runtime.outbox.DrainResult, gymclaw.error.Error>.Ok(
+            gymclaw.runtime.outbox.drain_outbox(s.db_path, s.recipient, now)?,
+        )
+    } catch {
+        e => Result<gymclaw.runtime.outbox.DrainResult, gymclaw.error.Error>.Err(e)
+    }
+    if res is .Ok(drain) {
+        if drain.stopped_on_error is .Some(err) {
+            s.note_rate_limit(err, now)
+        }
+    }
+}
+
+/// Run one tick pass, record its health summary, and drain the outbox.
+pub fn Scheduler.tick_once(
+    mut s: Scheduler,
+    now: gymclaw.time.Ts,
+) needs { http.Client, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, gymclaw.telegram.Telegram } fails { gymclaw.error.Error } {
+    let res: Result<(), gymclaw.error.Error> = try {
+        s.tick(now)?
+        Result<(), gymclaw.error.Error>.Ok(())
+    } catch {
+        e => Result<(), gymclaw.error.Error>.Err(e)
+    }
+    let summary = match res {
+        .Ok(_) => "ok"
+        .Err(e) => "error ${e.code()}"
+    }
+    s.health.last_tick = .Some((now, summary))
+    s.pump(now)
+    match res {
+        .Ok(_) => ()
+        .Err(e) => fail e
+    }
+}
+
+priv fn note_error(mut first_error: Option<gymclaw.error.Error>, err: gymclaw.error.Error) {
+    if first_error.is_none() {
+        first_error = .Some(err.clone())
+    }
+}
+
+/// Execute all periodic domain ticks (when runtime authority is enabled).
+pub fn Scheduler.tick(
+    mut s: Scheduler,
+    now: gymclaw.time.Ts,
+) needs { http.Client, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
+    let authority = {
+        let conn = gymclaw.db.open(s.db_path)?
+        defer conn.close()
+        gymclaw.runtime.outbox.runtime_authority(conn)?
+    }
+    if !authority.enabled {
+        return
+    }
+    let first_error: Option<gymclaw.error.Error> = .None
+
+    // 1. Watch tick (personal feed refresh, rolling plan, no-show nudges, crowd health alerts).
+    let watch_res: Result<(), gymclaw.error.Error> = try {
+        let conn = gymclaw.db.open(s.db_path)?
+        defer conn.close()
+        gymclaw.db.in_tx(conn) {
+            let _ = gymclaw.domain.ticks.watch(conn, s.recipient, now)?
+        }?
+        Result<(), gymclaw.error.Error>.Ok(())
+    } catch {
+        e => Result<(), gymclaw.error.Error>.Err(e)
+    }
+    if watch_res is .Err(e) {
+        note_error(mut first_error, e)
+    }
+
+    // 2. Agent's own scheduled triggers.
+    let trig_res: Result<(), gymclaw.error.Error> = try {
+        let conn = gymclaw.db.open(s.db_path)?
+        defer conn.close()
+        gymclaw.db.in_tx(conn) {
+            let _ = gymclaw.domain.extensions.fire_due_with_outbox(conn, .Some(s.recipient.clone()), now)?
+        }?
+        Result<(), gymclaw.error.Error>.Ok(())
+    } catch {
+        e => Result<(), gymclaw.error.Error>.Err(e)
+    }
+    if trig_res is .Err(e) {
+        note_error(mut first_error, e)
+    }
+
+    // 3. Weekly tick (Sunday >= 23:00 local, commits per step).
+    let wk_res: Result<(), gymclaw.error.Error> = try {
+        let conn = gymclaw.db.open(s.db_path)?
+        defer conn.close()
+        let _ = weekly_if_due(conn, now)?
+        Result<(), gymclaw.error.Error>.Ok(())
+    } catch {
+        e => Result<(), gymclaw.error.Error>.Err(e)
+    }
+    if wk_res is .Err(e) {
+        note_error(mut first_error, e)
+    }
+
+    // 4. Weekly recap release (fallback when review turn never ran).
+    let recap_res: Result<(), gymclaw.error.Error> = try {
+        let conn = gymclaw.db.open(s.db_path)?
+        defer conn.close()
+        gymclaw.db.in_tx(conn) {
+            let _ = gymclaw.domain.weekly.release_recap(conn, s.recipient, now, false)?
+        }?
+        Result<(), gymclaw.error.Error>.Ok(())
+    } catch {
+        e => Result<(), gymclaw.error.Error>.Err(e)
+    }
+    if recap_res is .Err(e) {
+        note_error(mut first_error, e)
+    }
+
+    // 5. Sunday memory review announcement.
+    let mem_res: Result<(), gymclaw.error.Error> = try {
+        let conn = gymclaw.db.open(s.db_path)?
+        defer conn.close()
+        gymclaw.db.in_tx(conn) {
+            let _ = gymclaw.domain.weekly.announce_memory_review(conn, now)?
+        }?
+        Result<(), gymclaw.error.Error>.Ok(())
+    } catch {
+        e => Result<(), gymclaw.error.Error>.Err(e)
+    }
+    if mem_res is .Err(e) {
+        note_error(mut first_error, e)
+    }
+
+    // 6. Crowd polling every 15 min when enabled.
+    if authority.crowd_polling_enabled {
+        if s.crowd_config is .Some(crowd_path) {
+            let due = match s.last_crowd {
+                .Some(prev) => now.diff_secs(prev) >= CROWD_EVERY_SECS
+                .None => true
+            }
+            if due {
+                s.last_crowd = .Some(now)
+                let poll_res: Result<(), gymclaw.error.Error> = try {
+                    let conn = gymclaw.db.open(s.db_path)?
+                    defer conn.close()
+                    gymclaw.db.in_tx(conn) {
+                        let _ = gymclaw.domain.ticks.poll_crowd(conn, crowd_path, now)?
+                    }?
+                    Result<(), gymclaw.error.Error>.Ok(())
+                } catch {
+                    e => Result<(), gymclaw.error.Error>.Err(e)
+                }
+                if poll_res is .Err(e) {
+                    note_error(mut first_error, e)
+                }
+            }
+        }
+    }
+
+    if first_error is .Some(e) {
+        fail e
+    }
+}
+
+/// When the job loop fires a job (REST jobs wait 30 s so the coach countdown normally closes them).
+pub fn fire_at(job: gymclaw.db.models.NotificationJob) -> gymclaw.time.Ts {
+    if job.kind == gymclaw.db.models.JobKind.Rest {
+        job.due_at.secs(REST_GRACE_SECS)
+    } else {
+        job.due_at
+    }
+}
+
+priv fn load_pending_jobs(
+    db: gymclaw.db.sqlite.Connection,
+) -> Vec<gymclaw.db.models.NotificationJob> needs { gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
+    let rows = db.query(
+        "SELECT id, kind, workout_session_id, planned_session_id, set_log_id, due_at, status, payload_json, handled_at FROM notification_job WHERE status = 'PENDING' ORDER BY due_at, id",
+        [],
+    )?
+    let out: Vec<gymclaw.db.models.NotificationJob> = []
+    for i in 0..rows.len() {
+        let r = rows[i]
+        out.push(gymclaw.db.models.NotificationJob {
+            id: r.get_str(0)?,
+            kind: gymclaw.db.models.JobKind.parse(r.get_str(1)?)?,
+            workout_session_id: r.get_opt_str(2)?,
+            planned_session_id: r.get_opt_str(3)?,
+            set_log_id: r.get_opt_str(4)?,
+            due_at: r.get_ts(5)?,
+            status: gymclaw.db.models.JobStatus.parse(r.get_str(6)?)?,
+            payload_json: r.get_json(7)?,
+            handled_at: r.get_opt_ts(8)?,
+        })
+    }
+    out
+}
+
+/// Advance one job and queue its message (`outbox.prepare_notification`), then send it.
+pub fn Scheduler.fire(
+    s: Scheduler,
+    job_id: str,
+    now: gymclaw.time.Ts,
+) needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, gymclaw.telegram.Telegram } fails { gymclaw.error.Error } {
+    let delivery_opt: Option<str> = {
+        let conn = gymclaw.db.open(s.db_path)?
+        defer conn.close()
+        gymclaw.db.in_tx(conn) {
+            gymclaw.runtime.outbox.prepare_notification(conn, job_id, now, s.recipient)?
+        }?
+    }
+    if delivery_opt is .Some(delivery_id) {
+        let _ = gymclaw.runtime.outbox.deliver(s.db_path, delivery_id, now)?
+    }
+}
+
+/// Fire all currently due notification jobs and return how many seconds to sleep until the next one.
+pub fn Scheduler.fire_due(
+    mut s: Scheduler,
+    now: gymclaw.time.Ts,
+) -> i64 needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, gymclaw.telegram.Telegram } {
+    if s.rate_limit_remaining_secs(now) is .Some(wait) {
+        return if wait < JOB_IDLE_SECS { wait } else { JOB_IDLE_SECS }
+    }
+    let jobs: Vec<gymclaw.db.models.NotificationJob> = try {
+        let conn = gymclaw.db.open(s.db_path)?
+        defer conn.close()
+        if gymclaw.runtime.outbox.runtime_authority(conn)?.enabled {
+            load_pending_jobs(conn)?
+        } else {
+            []
+        }
+    } catch {
+        _ => []
+    }
+
+    // Prune expired backoff entries.
+    let kept: Map<str, gymclaw.time.Ts> = Map.new()
+    let old_keys = s.failed_jobs.keys_view()
+    for i in 0..old_keys.len() {
+        let k = old_keys[i]
+        if s.failed_jobs.lookup(k) is .Some(at) {
+            if now.diff_secs(at) < JOB_BACKOFF_SECS {
+                kept.insert(k.clone(), at)
+            }
+        }
+    }
+    s.failed_jobs = move kept
+
+    let next: Option<gymclaw.time.Ts> = .None
+    let due: Vec<str> = []
+    for job in jobs {
+        if s.failed_jobs.contains(job.id) {
+            continue
+        }
+        let at = fire_at(job.clone())
+        if at.ns > now.ns {
+            next = match next {
+                .Some(n) => if at.ns < n.ns { .Some(at) } else { .Some(n) }
+                .None => .Some(at)
+            }
+            continue
+        }
+        due.push(job.id.clone())
+    }
+
+    for job_id in due {
+        let res: Result<(), gymclaw.error.Error> = try {
+            s.fire(job_id, now)?
+            Result<(), gymclaw.error.Error>.Ok(())
+        } catch {
+            e => Result<(), gymclaw.error.Error>.Err(e)
+        }
+        if res is .Err(e) {
+            s.note_rate_limit(e.clone(), now)
+            match e.telegram_status() {
+                .Some(429u16) | .Some(401u16) | .Some(404u16) => break
+                _ => {
+                    s.failed_jobs.insert(job_id.clone(), now)
+                }
+            }
+        }
+    }
+
+    if s.rate_limit_remaining_secs(now) is .Some(wait) {
+        return if wait < JOB_IDLE_SECS { wait } else { JOB_IDLE_SECS }
+    }
+    let sleep = match next {
+        .Some(n) => {
+            let diff = n.diff_secs(now)
+            if diff < 0 { 0 } else if diff > JOB_IDLE_SECS { JOB_IDLE_SECS } else { diff }
+        }
+        .None => JOB_IDLE_SECS
+    }
+    if s.failed_jobs.len() > 0 && sleep > JOB_BACKOFF_SECS {
+        JOB_BACKOFF_SECS
+    } else {
+        sleep
+    }
+}
+
+/// Run `ticks.weekly` once per week, on Sunday from 23:00 profile-local (late, so a Sunday evening
+/// workout makes the recap; a restart before midnight still catches up), then wake the agent for
+/// its weekly review (`weekly.announce`); the recap follows it (`weekly.release_recap`).
+/// Returns `true` when it ran.
+pub fn weekly_if_due(
+    db: gymclaw.db.sqlite.Connection,
+    now: gymclaw.time.Ts,
+) -> bool needs { http.Client, std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
+    let tz = gymclaw.domain.profile.get_profile(db)?.tz()
+    let local = gymclaw.time.local_datetime(now, tz)
+    if std.time.weekday(local.date) != std.time.Weekday.Sun || local.time.hour < 23u8 {
+        return false
+    }
+    let week = std.time.format_date(std.time.add_days(local.date, 1))
+    let done = db.query_opt(
+        "SELECT id FROM agent_event WHERE type = 'runtime.weekly_ran' AND payload_json ->> 'week_start' = ?1 LIMIT 1",
+        [gymclaw.db.sqlite.val_text(week)],
+    )?
+    if done.is_some() {
+        return false
+    }
+    // Drafting and the agent event are idempotent per week, including across crashes.
+    gymclaw.db.in_tx(db) {
+        let _ = gymclaw.domain.ticks.weekly(db, now)?
+    }?
+    gymclaw.db.in_tx(db) {
+        let _ = gymclaw.domain.weekly.announce(db, now)?
+        let _ = gymclaw.domain.core.emit(
+            db,
+            "runtime.weekly_ran",
+            now,
+            gymclaw.json_util.obj_val([("week_start", gymclaw.json_util.str_val(week))]),
+        )?
+    }?
+    true
+}
+
+/// Periodic tick loop: writes `data/heartbeat`, runs `tick_once`, updates shared `Health`, and
+/// sleeps until the next interval or `stop`.
+pub fn run_ticks_loop(
+    mut s: Scheduler,
+    stop: std.sync.Atomic<bool>,
+    shared_health: std.sync.Mutex<Health>,
+) needs { std.tasks.Tasks, http.Client, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, gymclaw.telegram.Telegram } {
+    while !stop.load(std.sync.Ordering.Acquire) {
+        let now = gymclaw.time.Ts.now()
+        let hb_path = std.path.join(s.data_dir, "heartbeat")
+        try {
+            std.sys.write_text(hb_path, now.iso())?
+        } catch {
+            _ => {}
+        }
+        try {
+            s.tick_once(now)?
+        } catch {
+            _ => {}
+        }
+        let tick_copy = s.health.last_tick.clone()
+        shared_health.with { mut h =>
+            h.last_tick = tick_copy.clone()
+        }
+        let slept: i64 = 0
+        while slept < WATCH_EVERY_SECS && !stop.load(std.sync.Ordering.Acquire) {
+            try { std.tasks.sleep(std.time.Duration { ns: 1_000_000_000i64 })? } catch { _ => break }
+            slept += 1
+        }
+    }
+}
+
+/// Periodic job loop: fires due notification jobs and sleeps until the next due job or `stop`.
+pub fn run_jobs_loop(
+    mut s: Scheduler,
+    stop: std.sync.Atomic<bool>,
+) needs { std.tasks.Tasks, std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, gymclaw.telegram.Telegram } {
+    while !stop.load(std.sync.Ordering.Acquire) {
+        let now = gymclaw.time.Ts.now()
+        let sleep_secs = s.fire_due(now)
+        let slept: i64 = 0
+        while slept < sleep_secs && !stop.load(std.sync.Ordering.Acquire) {
+            try { std.tasks.sleep(std.time.Duration { ns: 1_000_000_000i64 })? } catch { _ => break }
+            slept += 1
+        }
+    }
+}
+
+// ---- Tests ----
+
+priv struct SchedMockState {
+    sent: Vec<str>
+    fail_send: bool
+}
+
+priv shareable service SchedMockCtrl {
+    fn sent_count() -> u64
+}
+
+priv fn sched_mock_state_new(fail_send: bool) -> std.sync.Shared<std.sync.Mutex<SchedMockState>> {
+    std.sync.Shared.new(
+        std.sync.Mutex.new(SchedMockState { sent: [], fail_send }),
+    )
+}
+
+priv layer SchedMockTelegram(fail_send: bool): gymclaw.telegram.Telegram, SchedMockCtrl {
+    let state: std.sync.Shared<std.sync.Mutex<SchedMockState>> = sched_mock_state_new(fail_send)
+
+    fn send(
+        chat: i64,
+        text: str,
+        photo: Option<str>,
+        buttons: Vec<Vec<gymclaw.domain.view.Button>>,
+        effect: Option<str>,
+    ) -> i64 fails { gymclaw.error.Error } {
+        let _ = chat
+        let _ = photo
+        let _ = buttons
+        let _ = effect
+        let should_fail = std.sync.Shared.with_mutex<SchedMockState, bool>(state, |mut st: SchedMockState| -> bool {
+            st.fail_send
+        })
+        if should_fail {
+            fail gymclaw.error.domain("TELEGRAM_ERROR", "sendMessage: timeout")
+        }
+        std.sync.Shared.with_mutex<SchedMockState, i64>(state, |mut st: SchedMockState| -> i64 {
+            st.sent.push(text.clone())
+            99 + st.sent.len().to_i64()
+        })
+    }
+    fn edit(chat: i64, message: i64, text: str, buttons: Vec<Vec<gymclaw.domain.view.Button>>, caption: bool) fails { gymclaw.error.Error } {
+        let _ = chat
+        let _ = message
+        let _ = text
+        let _ = buttons
+        let _ = caption
+    }
+    fn edit_buttons(chat: i64, message: i64, buttons: Vec<Vec<gymclaw.domain.view.Button>>) fails { gymclaw.error.Error } {
+        let _ = chat
+        let _ = message
+        let _ = buttons
+    }
+    fn remove(chat: i64, message: i64) fails { gymclaw.error.Error } {
+        let _ = chat
+        let _ = message
+    }
+    fn pin(chat: i64, message: i64, pinned: bool) fails { gymclaw.error.Error } {
+        let _ = chat
+        let _ = message
+        let _ = pinned
+    }
+    fn react(chat: i64, message: i64, emoji: Option<str>) fails { gymclaw.error.Error } {
+        let _ = chat
+        let _ = message
+        let _ = emoji
+    }
+    fn typing(chat: i64) fails { gymclaw.error.Error } {
+        let _ = chat
+    }
+    fn answer_callback(callback_id: str, text: Option<str>) fails { gymclaw.error.Error } {
+        let _ = callback_id
+        let _ = text
+    }
+    fn updates(offset: i64, timeout_secs: u64) -> Vec<gymclaw.telegram.Update> fails { gymclaw.error.Error } {
+        let _ = offset
+        let _ = timeout_secs
+        []
+    }
+    fn download(file_id: str) -> Vec<u8> fails { gymclaw.error.Error } {
+        let _ = file_id
+        []
+    }
+    fn sent_count() -> u64 {
+        std.sync.Shared.with_mutex<SchedMockState, u64>(state, |mut st: SchedMockState| -> u64 {
+            st.sent.len()
+        })
+    }
+}
+
+test "weekly waits for sunday night" {
+    let config = http.ClientStubConfig.empty()
+    provide { std.sys.Host, gymclaw.db.sqlite.Sqlite3, http.Client.Stub(move config) } {
+        let db = gymclaw.db.test_db()?
+        defer db.close()
+        // Saturday 20:00 and Sunday 22:59 Berlin: not yet.
+        let sat = gymclaw.time.Ts.parse("2026-10-17T18:00:00Z", .None)?
+        let sun_early = gymclaw.time.Ts.parse("2026-10-18T20:59:00Z", .None)?
+        assert !weekly_if_due(db, sat)?
+        assert !weekly_if_due(db, sun_early)?
+
+        // Already ran for the week starting Monday 19 Oct: not again.
+        let now = gymclaw.time.Ts.parse("2026-10-18T21:30:00Z", .None)?
+        let _ = gymclaw.domain.core.emit(
+            db,
+            "runtime.weekly_ran",
+            now,
+            gymclaw.json_util.obj_val([("week_start", gymclaw.json_util.str_val("2026-10-19"))]),
+        )?
+        assert !weekly_if_due(db, now)?
+    }
+}
+
+test "tick_once updates health and pumps outbox" {
+    let config = http.ClientStubConfig.empty()
+    provide { std.sys.Host, gymclaw.db.sqlite.Sqlite3, http.Client.Stub(move config), SchedMockTelegram(false) } {
+        let dir = std.r#test.TempDir.with_prefix("gymclaw-sched-tick-")?
+        defer { try { std.r#test.TempDir.close(move dir)? } catch { _ => {} } }
+        let path = std.path.join(dir.path(), "test.db")
+        let db = gymclaw.db.open(path)?
+        gymclaw.db.migrate(db)?
+        let now = gymclaw.time.Ts.parse("2026-10-12T10:00:00Z", .None)?
+        let _ = db.execute("INSERT INTO runtime_settings (id, recipient, enabled, crowd_polling_enabled) VALUES (1, '42', 1, 0)", [])?
+        let ev = gymclaw.domain.core.emit(db, "test.message", now, gymclaw.json_util.empty_obj())?
+        let _ = gymclaw.runtime.outbox.prepare_event_message(db, ev.id, "Moved Push to 14:30.", now, "42")?
+        db.close()
+
+        let sched = Scheduler.new(path, dir.path(), "42", .None, now)
+        sched.tick_once(now)?
+        assert sched.health.last_tick.is_some()
+        assert SchedMockCtrl.sent_count() == 1
+
+    }
+}
+
+test "fire_due returns next sleep and backs off failed jobs" {
+    provide { std.sys.Host, gymclaw.db.sqlite.Sqlite3 } {
+        let dir = std.r#test.TempDir.with_prefix("gymclaw-sched-jobs-")?
+        defer { try { std.r#test.TempDir.close(move dir)? } catch { _ => {} } }
+        let path = std.path.join(dir.path(), "test.db")
+        let db = gymclaw.db.open(path)?
+        gymclaw.db.migrate(db)?
+        let now = gymclaw.time.Ts.parse("2026-10-12T10:00:00Z", .None)?
+        let _ = db.execute("INSERT INTO runtime_settings (id, recipient, enabled, crowd_polling_enabled) VALUES (1, '42', 1, 0)", [])?
+        let _ = db.execute(
+            "INSERT INTO planned_session (id, week_id, workout_template_id, status, planned_start_at, planned_end_at, prep_start_at, leave_home_at, user_locked, source_revision, created_at, updated_at, workout_plan_json) VALUES ('sess-1', '2026-W42', NULL, 'COMMITTED', ?1, ?2, ?1, ?1, 0, 1, ?3, ?3, '{}')",
+            [
+                gymclaw.db.sqlite.val_ts(now.mins(10)),
+                gymclaw.db.sqlite.val_ts(now.mins(70)),
+                gymclaw.db.sqlite.val_ts(now),
+            ],
+        )?
+        let _ = db.execute(
+            "INSERT INTO notification_job (id, kind, workout_session_id, planned_session_id, set_log_id, due_at, status, payload_json, handled_at) VALUES ('job-future', 'SESSION_START', NULL, 'sess-1', NULL, ?1, 'PENDING', '{}', NULL)",
+            [gymclaw.db.sqlite.val_ts(now.secs(90))],
+        )?
+        db.close()
+
+        provide { SchedMockTelegram(false) } {
+            let sched = Scheduler.new(path, dir.path(), "42", .None, now)
+            let sleep = sched.fire_due(now)
+            assert sleep <= 90 && sleep >= 80
+        }
+
+        // A failing due job records backoff and caps sleep at JOB_BACKOFF_SECS.
+        let db2 = gymclaw.db.open(path)?
+        let _ = db2.execute(
+            "INSERT INTO notification_job (id, kind, workout_session_id, planned_session_id, set_log_id, due_at, status, payload_json, handled_at) VALUES ('job-due', 'SESSION_START', NULL, 'sess-1', NULL, ?1, 'PENDING', '{\"revision\":1,\"instruction\":\"Time to lift\"}', NULL)",
+            [gymclaw.db.sqlite.val_ts(now.secs(-5))],
+        )?
+        db2.close()
+
+        provide { SchedMockTelegram(true) } {
+            let sched_fail = Scheduler.new(path, dir.path(), "42", .None, now)
+            let sleep = sched_fail.fire_due(now)
+            assert sleep <= JOB_BACKOFF_SECS
+            assert sched_fail.failed_jobs.contains("job-due")
+        }
+
+    }
+}

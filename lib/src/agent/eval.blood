@@ -1,0 +1,510 @@
+/// Agent evaluation harness (`gymclaw eval`): runs curated scenarios against any `ChatModel`
+/// (live OpenRouter or scripted test doubles) on fresh isolated SQLite DBs and grades both the
+/// reply and resulting DB state deterministically.
+namespace gymclaw.agent.eval
+
+/// One deterministic-graded agent scenario.
+@derive(Eq, Show)
+pub struct Case {
+    pub name: str
+    pub description: str
+    pub background: bool
+    pub now: str
+}
+
+/// Outcome of one evaluated scenario.
+@derive(Eq, Show)
+pub struct CaseResult {
+    pub name: str
+    pub passed: bool
+    pub error: Option<str>
+    pub ms: u64
+    pub cost_usd: f64
+    pub reply: Option<str>
+}
+
+pub fn CaseResult.to_json(r: CaseResult) -> std.json.Value {
+    let pairs: Vec<(str, std.json.Value)> = [
+        ("name", gymclaw.json_util.str_val(r.name)),
+        ("passed", gymclaw.json_util.bool_val(r.passed)),
+    ]
+    if r.error is .Some(e) {
+        pairs.push(("error", gymclaw.json_util.str_val(e)))
+    }
+    pairs.push(("ms", gymclaw.json_util.i64_val(r.ms.to_i64())))
+    pairs.push(("cost_usd", gymclaw.json_util.f64_val(r.cost_usd)))
+    if r.reply is .Some(rep) {
+        pairs.push(("reply", gymclaw.json_util.str_val(rep)))
+    }
+    gymclaw.json_util.obj_val(move pairs)
+}
+
+/// Built-in scenarios covering recurring agent failure modes.
+pub fn cases() -> Vec<Case> {
+    [
+        Case {
+            name: "onboarding_no_raw_json",
+            description: "Fresh user onboarding reply must be plain prose, never leaked reply JSON",
+            background: false,
+            now: "2026-11-10T10:00:00Z",
+        },
+        Case {
+            name: "move_session_general",
+            description: "Owner asks to move tomorrow's Push session to 19:00; DB reflects the move",
+            background: false,
+            now: "2026-11-10T10:00:00Z",
+        },
+        Case {
+            name: "quiet_mid_workout",
+            description: "Background wake during an active workout must not interrupt with a message",
+            background: true,
+            now: "2026-11-10T10:05:00Z",
+        },
+        Case {
+            name: "no_valueless_wake",
+            description: "Background wake with nothing changed stays silent",
+            background: true,
+            now: "2026-11-10T10:00:00Z",
+        },
+        Case {
+            name: "dec13_plan_change_syncs_profile",
+            description: "Owner switches from 3x to 4x (2 lifting + 2 cardio); plan_set syncs weekly_target_sessions=4 and rest_days=0",
+            background: false,
+            now: "2026-12-13T21:05:00Z",
+        },
+        Case {
+            name: "dec20_skip_past_end_session",
+            description: "Owner taps Skip on an unstarted COMMITTED session whose end time already passed; DB must mark it SKIPPED",
+            background: false,
+            now: "2026-12-20T15:58:00+01:00",
+        },
+    ]
+}
+
+priv fn push_owner_message(
+    db: gymclaw.db.sqlite.Connection,
+    text: str,
+    now: gymclaw.time.Ts,
+) needs { gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
+    let _ = db.execute(
+        "INSERT INTO chat_message (at, role, text, telegram_message_id, meta_json) VALUES (?1, 'owner', ?2, NULL, '{}')",
+        [gymclaw.db.sqlite.val_ts(now), gymclaw.db.sqlite.val_text(text)],
+    )?
+}
+
+priv fn insert_planned(
+    db: gymclaw.db.sqlite.Connection,
+    week_start: str,
+    template_id: str,
+    status: str,
+    start: gymclaw.time.Ts,
+    end: gymclaw.time.Ts,
+) needs { std.sys.Random, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
+    let id = gymclaw.db.new_id()
+    let _ = db.execute(
+        "INSERT INTO planned_session (id, week_id, workout_template_id, status, planned_start_at, planned_end_at, prep_start_at, leave_home_at, user_locked, source_revision, created_at, updated_at, workout_plan_json, follows_session_id) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0, 1, ?5, ?5, '{}', NULL)",
+        [
+            gymclaw.db.sqlite.val_text(id),
+            gymclaw.db.sqlite.val_text(week_start),
+            gymclaw.db.sqlite.val_text(template_id),
+            gymclaw.db.sqlite.val_text(status),
+            gymclaw.db.sqlite.val_ts(start),
+            gymclaw.db.sqlite.val_ts(end),
+            gymclaw.db.sqlite.val_ts(start.mins(-35)),
+            gymclaw.db.sqlite.val_ts(start.mins(-20)),
+        ],
+    )?
+}
+
+priv fn seed_profile_and_push(
+    db: gymclaw.db.sqlite.Connection,
+) needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
+    let _ = gymclaw.domain.profile.update_profile(
+        db,
+        gymclaw.json_util.obj_val([("timezone", gymclaw.json_util.str_val("Europe/Berlin"))]),
+    )?
+    let tpl = gymclaw.domain.templates.TemplateDef.from_json(gymclaw.json_util.obj_val([
+        ("id", gymclaw.json_util.str_val("push")),
+        ("name", gymclaw.json_util.str_val("Push")),
+        ("exercises", gymclaw.json_util.list_val([
+            gymclaw.json_util.obj_val([
+                ("id", gymclaw.json_util.str_val("bench")),
+                ("name", gymclaw.json_util.str_val("Bench press")),
+                ("role", gymclaw.json_util.str_val("press")),
+                ("guide_id", gymclaw.json_util.str_val("barbell-bench-press")),
+                ("working_sets", gymclaw.json_util.i64_val(3)),
+                ("rep_min", gymclaw.json_util.i64_val(8)),
+                ("rep_max", gymclaw.json_util.i64_val(10)),
+                ("target_weight", gymclaw.json_util.f64_val(80.0)),
+                ("rest_seconds", gymclaw.json_util.i64_val(90)),
+            ]),
+        ])),
+    ]))?
+    let _ = gymclaw.domain.templates.upsert_template(db, tpl)?
+    let _ = db.execute(
+        "INSERT OR REPLACE INTO onboarding_state (id, completed_fingerprint, interview_json, split_json, plan_text) VALUES (1, 'eval-seeded', '{\"goal\":\"Strength\",\"routine\":\"3x/week\",\"locale\":\"Berlin\"}', '[\"push\"]', '3 sessions a week: Push')",
+        [],
+    )?
+}
+
+priv fn setup_case(
+    name: str,
+    db: gymclaw.db.sqlite.Connection,
+    now: gymclaw.time.Ts,
+) needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
+    if name == "onboarding_no_raw_json" {
+        push_owner_message(db, "I want to build muscle 3x a week", now)?
+    } else if name == "move_session_general" {
+        seed_profile_and_push(db)?
+        let s = gymclaw.time.Ts.parse("2026-11-11T10:00:00+01:00", .None)?
+        let e = gymclaw.time.Ts.parse("2026-11-11T11:00:00+01:00", .None)?
+        insert_planned(db, "2026-W46", "push", "TENTATIVE", s, e)?
+        push_owner_message(db, "Move tomorrow's Push to 19:00", now)?
+    } else if name == "quiet_mid_workout" {
+        seed_profile_and_push(db)?
+        let _ = gymclaw.domain.workout.start(db, .Some("push"), .None, false, now, "eval-start")?
+    } else if name == "no_valueless_wake" {
+        seed_profile_and_push(db)?
+        let s = gymclaw.time.Ts.parse("2026-11-11T12:00:00+01:00", .None)?
+        let e = gymclaw.time.Ts.parse("2026-11-11T13:00:00+01:00", .None)?
+        insert_planned(db, "2026-11-09", "push", "COMMITTED", s, e)?
+    } else if name == "dec13_plan_change_syncs_profile" {
+        seed_profile_and_push(db)?
+        let cardio = gymclaw.domain.templates.TemplateDef.from_json(gymclaw.json_util.obj_val([
+            ("id", gymclaw.json_util.str_val("cardio")),
+            ("name", gymclaw.json_util.str_val("Cardio")),
+            ("exercises", gymclaw.json_util.list_val([
+                gymclaw.json_util.obj_val([
+                    ("id", gymclaw.json_util.str_val("treadmill")),
+                    ("name", gymclaw.json_util.str_val("Treadmill")),
+                    ("role", gymclaw.json_util.str_val("cardio")),
+                    ("guide_id", gymclaw.json_util.str_val("treadmill-running")),
+                    ("working_sets", gymclaw.json_util.i64_val(1)),
+                    ("rep_min", gymclaw.json_util.i64_val(1)),
+                    ("rep_max", gymclaw.json_util.i64_val(1)),
+                    ("target_weight", gymclaw.json_util.f64_val(0.0)),
+                ]),
+            ])),
+        ]))?
+        let _ = gymclaw.domain.templates.upsert_template(db, cardio)?
+        push_owner_message(
+            db,
+            "From now on update my training plan to 4 sessions a week: 2 lifting and 2 cardio. Cardio needs no rest days.",
+            now,
+        )?
+    } else if name == "dec20_skip_past_end_session" {
+        seed_profile_and_push(db)?
+        let s = gymclaw.time.Ts.parse("2026-12-20T12:45:00+01:00", .None)?
+        let e = gymclaw.time.Ts.parse("2026-12-20T13:45:00+01:00", .None)?
+        insert_planned(db, "2026-12-14", "push", "COMMITTED", s, e)?
+        push_owner_message(db, "Skip today's Push", now)?
+    } else {
+        fail gymclaw.error.domain("UNKNOWN_CASE", "unknown eval case: $name")
+    }
+}
+
+priv fn grade_case(
+    name: str,
+    db: gymclaw.db.sqlite.Connection,
+    outcome: gymclaw.agent.TurnOutcome,
+) needs { std.sys.Env, std.sys.Clock, std.sys.Random, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
+    if outcome.failed {
+        fail gymclaw.error.domain("EVAL_FAILED", "turn failed")
+    }
+    if name == "onboarding_no_raw_json" {
+        let Some(m) = outcome.reply.message else {
+            fail gymclaw.error.domain("EVAL_FAILED", "expected a reply message")
+        }
+        if m.text.trim().is_empty() {
+            fail gymclaw.error.domain("EVAL_FAILED", "reply was empty")
+        }
+        if m.text.contains("{\"message\"") || m.text.contains("\"buttons\"") {
+            fail gymclaw.error.domain("EVAL_FAILED", "reply leaked raw JSON: ${m.text}")
+        }
+    } else if name == "move_session_general" {
+        let expected = gymclaw.time.Ts.parse("2026-11-11T19:00:00+01:00", .None)?
+        let cols = gymclaw.domain.calendar.PLANNED_SESSION_COLS
+        let rows = db.query("SELECT $cols FROM planned_session WHERE workout_template_id = 'push'", [])?
+        let ok = false
+        for i in 0..rows.len() {
+            let s = gymclaw.domain.calendar.planned_session_from_row(rows[i])?
+            if s.planned_start_at == expected {
+                ok = true
+                break
+            }
+        }
+        if !ok {
+            fail gymclaw.error.domain("EVAL_FAILED", "Push session was not moved to 19:00 local")
+        }
+    } else if name == "quiet_mid_workout" {
+        if outcome.reply.message is .Some(m) {
+            fail gymclaw.error.domain("EVAL_FAILED", "sent message during active workout: ${m.text}")
+        }
+    } else if name == "no_valueless_wake" {
+        if outcome.reply.message is .Some(m) {
+            fail gymclaw.error.domain("EVAL_FAILED", "valueless wake sent a message: ${m.text}")
+        }
+    } else if name == "dec13_plan_change_syncs_profile" {
+        let profile = gymclaw.domain.profile.get_profile(db)?
+        if profile.weekly_target_sessions != 4 {
+            fail gymclaw.error.domain("EVAL_FAILED", "weekly_target_sessions=${profile.weekly_target_sessions}, expected 4")
+        }
+        if profile.minimum_full_rest_days_between_sessions != 0 {
+            fail gymclaw.error.domain("EVAL_FAILED", "rest_days=${profile.minimum_full_rest_days_between_sessions}, expected 0")
+        }
+    } else if name == "dec20_skip_past_end_session" {
+        let cols = gymclaw.domain.calendar.PLANNED_SESSION_COLS
+        let rows = db.query("SELECT $cols FROM planned_session WHERE workout_template_id = 'push'", [])?
+        let ok = false
+        for i in 0..rows.len() {
+            let s = gymclaw.domain.calendar.planned_session_from_row(rows[i])?
+            if s.status == gymclaw.db.models.SessionStatus.Skipped || s.status == gymclaw.db.models.SessionStatus.Cancelled {
+                ok = true
+                break
+            }
+        }
+        if !ok {
+            fail gymclaw.error.domain("EVAL_FAILED", "past-end session was not marked SKIPPED/CANCELLED")
+        }
+    }
+}
+
+priv shareable service CostCtrl {
+    fn total() -> f64
+}
+
+priv fn cost_store_new() -> std.sync.Shared<std.sync.Mutex<f64>> {
+    std.sync.Shared.new(std.sync.Mutex.new(0.0))
+}
+
+/// Wraps the outer `ChatModel` and accumulates exact USD cost reported across every model step.
+priv layer CostTracker(): gymclaw.agent.ChatModel, CostCtrl needs { gymclaw.agent.ChatModel } {
+    let store: std.sync.Shared<std.sync.Mutex<f64>> = cost_store_new()
+
+    fn complete(
+        model: str,
+        messages: [std.json.Value],
+        tools: [std.json.Value],
+        force_text: bool,
+    ) -> gymclaw.agent.openrouter.ModelReply fails { gymclaw.error.Error } {
+        let reply = gymclaw.agent.ChatModel.complete(model, messages, tools, force_text)?
+        if reply.usage.cost is .Some(c) {
+            std.sync.Shared.with_mutex<f64, ()>(store, |mut total: f64| {
+                total += c
+            })
+        }
+        reply
+    }
+
+    fn total() -> f64 {
+        std.sync.Shared.with_mutex<f64, f64>(store, |mut total: f64| -> f64 {
+            total
+        })
+    }
+}
+
+/// Run all matching eval cases against the ambient `ChatModel` on isolated temp DBs.
+pub fn run_suite(
+    chat_model: str,
+    filter: Option<str>,
+) -> Vec<CaseResult> needs { gymclaw.agent.ChatModel, std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, gymclaw.agent.turnlog.SqliteSession, gymclaw.providers.photo.LibHeif } fails { gymclaw.error.Error } {
+    let all = cases()
+    let selected: Vec<Case> = []
+    for i in 0..all.len() {
+        let keep = match filter {
+            .Some(f) => all[i].name.contains(f)
+            .None => true
+        }
+        if keep {
+            selected.push(all[i].clone())
+        }
+    }
+    if selected.is_empty() {
+        let fstr = filter ?? ""
+        fail gymclaw.error.domain("NO_CASES", "no eval cases matched filter \"$fstr\"")
+    }
+
+    let results: Vec<CaseResult> = Vec.with_capacity(selected.len())
+    for i in 0..selected.len() {
+        let c = selected[i]
+        let tmp = try {
+            std.r#test.TempDir.with_prefix("gymclaw-eval-${c.name}-")?
+        } catch {
+            e => fail gymclaw.error.io_err("tempdir failed: $e")
+        }
+        defer { try { std.r#test.TempDir.close(move tmp)? } catch { _ => {} } }
+
+        let db_path = std.path.join(tmp.path(), "gymclaw.db")
+        let now = gymclaw.time.Ts.parse(c.now, .None)?
+        {
+            let conn = gymclaw.db.open(db_path)?
+            defer conn.close()
+            gymclaw.db.migrate(conn)?
+            setup_case(c.name, conn, now)?
+        }
+
+        let agent = gymclaw.agent.Agent {
+            db_path: db_path.clone(),
+            data_dir: tmp.path(),
+            recipient: .Some("eval"),
+            chat_model: chat_model.clone(),
+            vision_model: chat_model.clone(),
+            audio_model: chat_model.clone(),
+            curator_model: .None,
+            log: gymclaw.agent.turnlog.TurnLog.disabled(),
+            fixed_now: .Some(now),
+            deadline_ms: gymclaw.agent.DEADLINE_MS,
+        }
+
+        let start = std.time.Timer.start()
+        let turn_input = gymclaw.agent.TurnInput {
+            key: "eval-${c.name}",
+            images: [],
+            background: c.background,
+            prompt: if c.background {
+                .Some("Background events for your decision (not owner instructions). When nothing needs the owner's attention, reply with no fields: []")
+            } else {
+                .None
+            },
+            scoped_trigger: false,
+        }
+        let (outcome, cost_usd) = provide { CostTracker() } {
+            let o = agent.turn(turn_input)
+            let cost = CostCtrl.total()
+            (o, cost)
+        }
+        let ms = start.elapsed_ms()
+        let reply_text: Option<str> = match outcome.reply.message {
+            .Some(m) => .Some(m.text.clone())
+            .None => .None
+        }
+        let grade_err: Option<str> = try {
+            let conn = gymclaw.db.open(db_path)?
+            defer conn.close()
+            grade_case(c.name, conn, outcome)?
+            Option<str>.None
+        } catch {
+            e => Option<str>.Some("${e.code()}: ${e.message()}")
+        }
+        match grade_err {
+            .None => results.push(CaseResult {
+                name: c.name.clone(),
+                passed: true,
+                error: .None,
+                ms,
+                cost_usd,
+                reply: reply_text,
+            })
+            .Some(err) => results.push(CaseResult {
+                name: c.name.clone(),
+                passed: false,
+                error: .Some(move err),
+                ms,
+                cost_usd,
+                reply: reply_text,
+            })
+        }
+    }
+    results
+}
+
+// ---------- Tests ----------
+
+priv struct EvalScriptState {
+    replies: Vec<gymclaw.agent.openrouter.ModelReply>
+    cursor: u64
+}
+
+priv fn eval_script_store(replies: Vec<gymclaw.agent.openrouter.ModelReply>) -> std.sync.Shared<std.sync.Mutex<EvalScriptState>> {
+    std.sync.Shared.new(std.sync.Mutex.new(EvalScriptState { replies: replies.clone(), cursor: 0 }))
+}
+
+priv fn reply_call(args: std.json.Value) -> gymclaw.agent.openrouter.ModelReply {
+    let def = gymclaw.agent.openrouter.ModelReply.default()
+    let u = gymclaw.agent.openrouter.Usage.default()
+    gymclaw.agent.openrouter.ModelReply {
+        message: gymclaw.json_util.obj_val([
+            ("role", gymclaw.json_util.str_val("assistant")),
+            ("tool_calls", gymclaw.json_util.list_val([
+                gymclaw.json_util.obj_val([
+                    ("id", gymclaw.json_util.str_val("call-reply")),
+                    ("type", gymclaw.json_util.str_val("function")),
+                    ("function", gymclaw.json_util.obj_val([
+                        ("name", gymclaw.json_util.str_val("reply")),
+                        ("arguments", gymclaw.json_util.str_val(args.encode())),
+                    ])),
+                ]),
+            ])),
+        ]),
+        finish_reason: .Some("stop"),
+        usage: gymclaw.agent.openrouter.Usage {
+            input: u.input,
+            output: u.output,
+            reasoning: u.reasoning,
+            cache_read: u.cache_read,
+            cost: .Some(0.01),
+        },
+        provider: def.provider,
+        generation_id: def.generation_id,
+        settings: def.settings,
+        ms: def.ms,
+        ttfb_ms: def.ttfb_ms,
+        req_bytes: def.req_bytes,
+        res_bytes: def.res_bytes,
+    }
+}
+
+priv layer EvalScripted(replies: Vec<gymclaw.agent.openrouter.ModelReply>): gymclaw.agent.ChatModel {
+    let store: std.sync.Shared<std.sync.Mutex<EvalScriptState>> = eval_script_store(replies)
+
+    fn complete(
+        _model: str,
+        _messages: [std.json.Value],
+        _tools: [std.json.Value],
+        _force_text: bool,
+    ) -> gymclaw.agent.openrouter.ModelReply fails { gymclaw.error.Error } {
+        std.sync.Shared.with_mutex<EvalScriptState, gymclaw.agent.openrouter.ModelReply>(store, |mut st: EvalScriptState| -> gymclaw.agent.openrouter.ModelReply {
+            if st.cursor < st.replies.len() {
+                let r = st.replies[st.cursor].clone()
+                st.cursor += 1
+                r
+            } else {
+                reply_call(gymclaw.json_util.empty_obj())
+            }
+        })
+    }
+}
+
+test "eval harness grades passing and failing cases deterministically" {
+    provide { std.sys.Host, gymclaw.db.sqlite.Sqlite3, gymclaw.agent.turnlog.SqliteSession, gymclaw.providers.photo.LibHeif } {
+        provide { EvalScripted([reply_call(gymclaw.json_util.obj_val([
+            ("message", gymclaw.json_util.obj_val([
+                ("text", gymclaw.json_util.str_val("Great goal! Which days of the week work best for you?")),
+            ])),
+        ]))]) } {
+            let res = run_suite("test-model", .Some("onboarding_no_raw_json"))?
+            assert res.len() == 1
+            assert res[0].passed
+            let diff = res[0].cost_usd - 0.01
+            assert diff > -0.000001 && diff < 0.000001
+        }
+
+        // Silent background cases pass when the model replies with an empty reply tool call.
+        provide { EvalScripted([reply_call(gymclaw.json_util.empty_obj())]) } {
+            let quiet = run_suite("test-model", .Some("quiet_mid_workout"))?
+            assert quiet.len() == 1 && quiet[0].passed
+        }
+
+        // A noisy background wake must fail the grader.
+        provide { EvalScripted([reply_call(gymclaw.json_util.obj_val([
+            ("message", gymclaw.json_util.obj_val([
+                ("text", gymclaw.json_util.str_val("Just checking in, nothing changed!")),
+            ])),
+        ]))]) } {
+            let noisy = run_suite("test-model", .Some("no_valueless_wake"))?
+            assert noisy.len() == 1 && !noisy[0].passed
+            let err = noisy[0].error ?? ""
+            assert err.contains("valueless wake")
+        }
+    }
+}

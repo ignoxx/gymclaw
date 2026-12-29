@@ -1,0 +1,185 @@
+/// Events and idempotent mutations, shared by every domain service.
+namespace gymclaw.domain.core
+
+/// Blood refinement types for core domain bounds (validated via `T.check(x)` -> `Option<T>`).
+pub type RestSeconds = i64 where self >= 0 && self <= 3600
+pub type PositiveReps = i64 where self >= 1 && self <= 1000
+pub type WorkingSets = i64 where self >= 1 && self <= 50
+pub type BodyWeightKg = f64 where self >= 20.0 && self <= 400.0
+
+/// Order-independent JSON value equality (matching `serde_json::Value`'s `PartialEq`).
+priv fn json_eq(a: std.json.Value, b: std.json.Value) -> bool {
+    match (a, b) {
+        (.Null, .Null) => true
+        (.Bool { value: x }, .Bool { value: y }) => x == y
+        (.Number { value: x }, .Number { value: y }) => {
+            if x == y { return true }
+            match (a.as_f64(), b.as_f64()) {
+                (.Some(fx), .Some(fy)) => fx == fy
+                _ => false
+            }
+        }
+        (.Str { value: x }, .Str { value: y }) => x == y
+        (.List { items: xs }, .List { items: ys }) => {
+            if xs.len() != ys.len() { return false }
+            for i in 0..xs.len() {
+                if !json_eq(xs[i], ys[i]) { return false }
+            }
+            true
+        }
+        (.Object { keys: xk, values: xv }, .Object { keys: yk, values: yv }) => {
+            if xk.len() != yk.len() { return false }
+            for i in 0..xk.len() {
+                let k = xk[i]
+                let found = false
+                for j in 0..yk.len() {
+                    if yk[j] == k {
+                        if !json_eq(xv[i], yv[j]) { return false }
+                        found = true
+                        break
+                    }
+                }
+                if !found { return false }
+            }
+            true
+        }
+        _ => false
+    }
+}
+
+/// Append an audit/agent event.
+pub fn emit(
+    db: gymclaw.db.sqlite.Connection,
+    kind: str,
+    now: gymclaw.time.Ts,
+    payload: std.json.Value,
+) -> gymclaw.db.models.AgentEvent needs { std.sys.Random, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
+    let event = gymclaw.db.models.AgentEvent {
+        id: gymclaw.db.new_id(),
+        kind: kind.clone(),
+        created_at: now,
+        payload_json: payload.clone(),
+        handled_at: .None,
+        correlation_id: .None,
+    }
+    let _ = db.execute(
+        "INSERT INTO agent_event (id, type, created_at, payload_json, handled_at, correlation_id) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        [
+            gymclaw.db.sqlite.val_text(event.id),
+            gymclaw.db.sqlite.val_text(event.kind),
+            gymclaw.db.sqlite.val_ts(event.created_at),
+            gymclaw.db.sqlite.val_text(event.payload_json.encode()),
+            gymclaw.db.sqlite.val_opt_ts(event.handled_at),
+            gymclaw.db.sqlite.val_opt_text(event.correlation_id),
+        ],
+    )?
+    event
+}
+
+/// Run `action` once per `request_id`, recorded as an `operation` event. A retry with the same intent
+/// returns the saved result; a different intent under the same ID fails. Result: `{data}`.
+pub fn mutate(
+    db: gymclaw.db.sqlite.Connection,
+    operation: str,
+    request_id: str,
+    intent: std.json.Value,
+    now: gymclaw.time.Ts,
+    action: () -> std.json.Value from { action } fails E,
+) -> std.json.Value needs { std.sys.Random, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error, E } {
+    if request_id.is_empty() || request_id.len() > 200 {
+        fail gymclaw.error.domain("REQUEST_ID_REQUIRED", "Mutation requires request ID (1–200 characters)")
+    }
+    let request = gymclaw.json_util.obj_val([
+        ("operation", gymclaw.json_util.str_val(operation)),
+        ("intent", intent.clone()),
+    ])
+    let prev = db.query_opt(
+        "SELECT payload_json FROM agent_event WHERE correlation_id = ?1 LIMIT 1",
+        [gymclaw.db.sqlite.val_text(request_id)],
+    )?
+    if prev is .Some(row) {
+        let payload = row.get_json(0)?
+        let prev_req = payload.get_view("request")
+        let same = match prev_req {
+            .Some(r) => json_eq(r.clone(), request)
+            .None => false
+        }
+        if !same {
+            fail gymclaw.error.domain("IDEMPOTENCY_CONFLICT", "Request ID already used with different intent")
+        }
+        if payload.get_view("result") is .Some(res) {
+            return res.to_owned()
+        }
+        return gymclaw.json_util.null_val()
+    }
+    let data = action()?
+    let result = gymclaw.json_util.obj_val([("data", move data)])
+    let full_payload = gymclaw.json_util.obj_val([
+        ("request", move request),
+        ("result", result.clone()),
+    ])
+    let id = gymclaw.db.new_id()
+    let _ = db.execute(
+        "INSERT INTO agent_event (id, type, created_at, payload_json, handled_at, correlation_id) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        [
+            gymclaw.db.sqlite.val_text(id),
+            gymclaw.db.sqlite.val_text(operation),
+            gymclaw.db.sqlite.val_ts(now),
+            gymclaw.db.sqlite.val_text(full_payload.encode()),
+            gymclaw.db.sqlite.val_null(),
+            gymclaw.db.sqlite.val_text(request_id),
+        ],
+    )?
+    result
+}
+
+test "emit and mutate idempotency" {
+    provide { std.sys.Host, gymclaw.db.sqlite.Sqlite3 } {
+        let db = gymclaw.db.test_db()?
+        defer db.close()
+        let now = gymclaw.time.Ts.from_secs(1_760_000_000)
+
+        let ev = emit(db, "test.event", now, gymclaw.json_util.obj_val([("k", gymclaw.json_util.i64_val(1))]))?
+        assert ev.kind == "test.event"
+        assert db.query_i64("SELECT count(*) FROM agent_event WHERE type = 'test.event'", [])? == 1
+
+        // Empty request_id fails
+        let empty_err = try {
+            let _ = mutate(db, "op", "", gymclaw.json_util.empty_obj(), now) { gymclaw.json_util.i64_val(1) }?
+            ""
+        } catch {
+            e => e.code()
+        }
+        assert empty_err == "REQUEST_ID_REQUIRED"
+
+        // First call executes action
+        let calls: i64 = 0
+        let intent = gymclaw.json_util.obj_val([("x", gymclaw.json_util.i64_val(42))])
+        let r1 = mutate(db, "test.op", "req-1", intent, now) {
+            calls += 1
+            gymclaw.json_util.obj_val([("answer", gymclaw.json_util.i64_val(99))])
+        }?
+        assert calls == 1
+        let .Some(d1) = r1.get_view("data") else { assert false; return }
+        assert gymclaw.json_util.get_i64(d1.clone(), "answer") == .Some(99)
+
+        // Retry with same intent returns cached result without calling action
+        let r2 = mutate(db, "test.op", "req-1", intent, now.secs(5)) {
+            calls += 1
+            gymclaw.json_util.obj_val([("answer", gymclaw.json_util.i64_val(100))])
+        }?
+        assert calls == 1
+        assert json_eq(r1, r2)
+
+        // Retry with different intent fails with IDEMPOTENCY_CONFLICT
+        let conflict = try {
+            let _ = mutate(db, "test.op", "req-1", gymclaw.json_util.obj_val([("x", gymclaw.json_util.i64_val(43))]), now) {
+                gymclaw.json_util.null_val()
+            }?
+            ""
+        } catch {
+            e => e.code()
+        }
+        assert conflict == "IDEMPOTENCY_CONFLICT"
+    }
+}

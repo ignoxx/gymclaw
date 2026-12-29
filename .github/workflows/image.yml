@@ -1,7 +1,7 @@
 name: Image
 
 # Builds deploy/Dockerfile once Tests pass on a push to main and pushes it to GHCR, so self-hosted
-# installs can pull the image without compiling Rust. workflow_run can't filter by path, so a
+# installs can pull the image without compiling Blood. workflow_run can't filter by path, so a
 # docs-only push rebuilds too (cached, cheap); skipping it by diff could drop a code push whose
 # Tests run a later push cancelled.
 on:
@@ -51,6 +51,6 @@ jobs:
           labels: org.opencontainers.image.revision=${{ env.SHA }}
           # Stamped on every agent turn in the turn log.
           build-args: GYMCLAW_COMMIT=${{ env.SHA }}
-          # mode=max keeps the cargo-chef dependency layer, so source-only pushes skip compiling deps.
+          # mode=max keeps the Blood dependency fetch layer, so source-only pushes skip re-fetching deps.
           cache-from: type=gha
           cache-to: type=gha,mode=max

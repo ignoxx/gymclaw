@@ -1,22 +1,13 @@
 name: Tests
 
-# Feature branches run once, via their PR. main runs again after a merge; a pass publishes the image (image.yml).
 on:
   push:
     branches: [main]
   pull_request:
 
-# A newer push to the same branch/PR supersedes the run in flight.
 concurrency:
   group: tests-${{ github.ref }}
   cancel-in-progress: true
-
-env:
-  # Debug info is never read in CI; skipping it shortens every compile and shrinks the cache.
-  CARGO_PROFILE_DEV_DEBUG: 0
-  CARGO_INCREMENTAL: 0
-  # lld links the test binary much faster than GNU ld.
-  RUSTFLAGS: -C link-arg=-fuse-ld=lld
 
 permissions:
   contents: read
@@ -26,11 +17,6 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt
-      - run: cargo fmt --check
-      # Every shell script: deploy, the egress proxy, the hooks and the bash scripts in scripts/.
       - run: shellcheck -S warning deploy/*.sh deploy/egress/*.sh .githooks/* $(grep -lx '#!/usr/bin/env bash' scripts/*)
       - uses: actions/cache@v4
         with:
@@ -41,44 +27,56 @@ jobs:
           node --check web/app.js && node --check web/sw.js
           npx --yes oxlint@1 --deny-warnings web/app.js web/sw.js
 
-  clippy:
+  blood:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
-      # libheif >= 1.17 plus the HEVC decoder for HEIC photos (the `heic` feature), and lld.
-      - uses: awalsh128/cache-apt-pkgs-action@v2
-        with:
-          packages: libheif-dev libheif-plugin-libde265 lld
-          version: "1.0"
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy
-      - uses: Swatinem/rust-cache@v2
-        with:
-          cache-on-failure: true
-      - run: cargo clippy --all-targets --all-features --locked -- -D warnings
+      - name: Install system deps (clang, lld, libsqlite3-dev, libheif)
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends clang lld libsqlite3-dev libheif-dev libheif-plugin-libde265
+      - name: Install pinned Blood v0.0.26 toolchain
+        run: |
+          set -eu
+          BLOOD_VERSION=0.0.26
+          SHA=48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6
+          TARBALL="blood-${BLOOD_VERSION}-linux-x86_64.tar.gz"
+          curl -fsSL "https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/${TARBALL}" -o "/tmp/${TARBALL}"
+          echo "${SHA}  /tmp/${TARBALL}" | sha256sum -c -
+          mkdir -p "$HOME/.blood/v${BLOOD_VERSION}"
+          tar -xzf "/tmp/${TARBALL}" -C "$HOME/.blood/v${BLOOD_VERSION}"
+          rm -f "/tmp/${TARBALL}"
+          echo "$HOME/.blood/v${BLOOD_VERSION}" >> "$GITHUB_PATH"
+      - name: Check, lint, test, and build
+        run: |
+          blood pkg fetch
+          blood check --frozen
+          blood lint --frozen
+          blood test --frozen
+          blood build --frozen gymclaw_cli.main -o gymclaw
 
-  test:
+  docker:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
-      # Same package list as clippy so both jobs share one apt cache entry.
-      - uses: awalsh128/cache-apt-pkgs-action@v2
+      - uses: docker/setup-buildx-action@v4
+      - name: Verify deploy/Dockerfile builds cleanly
+        uses: docker/build-push-action@v7
         with:
-          packages: libheif-dev libheif-plugin-libde265 lld
-          version: "1.0"
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-        with:
-          cache-on-failure: true
-      # Inline #[cfg(test)] tests only; skips empty doc-tests (~2.5s saved).
-      - run: cargo test --locked --all-features --lib --bins
+          context: .
+          file: deploy/Dockerfile
+          push: false
+          load: true
+          tags: gymclaw:ci-test
+          build-args: GYMCLAW_COMMIT=${{ github.sha }}
+      - name: Smoke-test container binary, dynamic libs, migrate, and tools output
+        run: |
+          docker run --rm --entrypoint /usr/local/bin/gymclaw gymclaw:ci-test tools | grep -q '"workout_started"'
+          docker run --rm --entrypoint /bin/sh gymclaw:ci-test -c 'ldd /usr/local/bin/gymclaw && GYMCLAW_DB_PATH=/tmp/smoke.db /usr/local/bin/gymclaw migrate'
 
   secrets:
     runs-on: ubuntu-24.04
     permissions:
       contents: read
-      pull-requests: read  # gitleaks-action lists the PR's commits
+      pull-requests: read
     steps:
       - uses: actions/checkout@v7
         with:

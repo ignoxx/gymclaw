@@ -1,0 +1,695 @@
+/// Workouts the owner did without the bot (forgot to start it, another gym), logged afterwards.
+namespace gymclaw.domain.past
+
+priv const SET_SPACING_NS: i64 = 3 * 60 * 1_000_000_000
+priv const REP_SLACK: i64 = 2
+
+@derive(Eq, Show)
+pub struct PastSet {
+    /// Exercise ID, guide_id or exact name.
+    pub exercise: str
+    pub reps: i64
+    /// kg; 0 or omitted for bodyweight.
+    pub weight: f64
+    /// Timed set duration in minutes (replaces reps).
+    pub minutes: Option<f64>
+    /// Distance set length in meters (replaces reps).
+    pub meters: Option<f64>
+}
+
+priv fn in_seconds(minutes: f64) -> i64 {
+    std.f64.round(minutes * 60.0).to_i64()
+}
+
+priv fn validate_set(s: PastSet) -> bool {
+    if s.exercise.is_empty() { return false }
+    if !std.f64.is_finite(s.weight) || s.weight < 0.0 || s.reps < 0 { return false }
+    match (s.minutes, s.meters) {
+        (.Some(m), .None) => {
+            if !std.f64.is_finite(m) { return false }
+            let sec = in_seconds(m)
+            sec >= 1 && sec <= 6 * 3600
+        }
+        (.None, .Some(d)) => std.f64.is_finite(d) && d > 0.0 && d <= 1_000_000.0
+        (.Some(_), .Some(_)) => false
+        (.None, .None) => s.reps > 0
+    }
+}
+
+priv fn past_set_json(s: PastSet) -> std.json.Value {
+    let pairs: Vec<(str, std.json.Value)> = [
+        ("exercise", gymclaw.json_util.str_val(s.exercise)),
+        ("reps", gymclaw.json_util.i64_val(s.reps)),
+        ("weight", gymclaw.json_util.f64_val(s.weight)),
+    ]
+    if s.minutes is .Some(m) {
+        pairs.push(("minutes", gymclaw.json_util.f64_val(m)))
+    }
+    if s.meters is .Some(d) {
+        pairs.push(("meters", gymclaw.json_util.f64_val(d)))
+    }
+    gymclaw.json_util.obj_val(move pairs)
+}
+
+priv fn profile_tz(conn: gymclaw.db.sqlite.Connection) -> time.TimeZone needs { std.sys.Fs, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
+    let tz_name = match conn.query_opt("SELECT timezone FROM user_profile WHERE id = 1", [])? {
+        .Some(row) => row.get_str(0)?
+        .None => "Europe/Berlin"
+    }
+    gymclaw.time.zone(tz_name)?
+}
+
+priv fn profile_rest_seconds(conn: gymclaw.db.sqlite.Connection) -> i64 needs { gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
+    match conn.query_opt("SELECT rest_seconds FROM user_profile WHERE id = 1", [])? {
+        .Some(row) => row.get_i64(0)?
+        .None => 90
+    }
+}
+
+/// Idempotent mutation recorded in `agent_event` (matches `domain::core::mutate`).
+priv fn mutate(
+    conn: gymclaw.db.sqlite.Connection,
+    operation: str,
+    request_id: str,
+    intent: std.json.Value,
+    now: gymclaw.time.Ts,
+    action: () -> std.json.Value from { action } fails E,
+) -> std.json.Value needs { std.sys.Random, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error, E } {
+    if request_id.is_empty() || request_id.len() > 200 {
+        fail gymclaw.error.domain("REQUEST_ID_REQUIRED", "Mutation requires request ID (1–200 characters)")
+    }
+    let request = gymclaw.json_util.obj_val([
+        ("operation", gymclaw.json_util.str_val(operation)),
+        ("intent", intent.clone()),
+    ])
+    let prev = conn.query_opt(
+        "SELECT payload_json FROM agent_event WHERE correlation_id = ?1 LIMIT 1",
+        [gymclaw.db.sqlite.val_text(request_id)],
+    )?
+    if prev is .Some(row) {
+        let payload = row.get_json(0)?
+        let prev_req = match payload.get_view("request") {
+            .Some(v) => v.encode()
+            .None => ""
+        }
+        if prev_req != request.encode() {
+            fail gymclaw.error.domain("IDEMPOTENCY_CONFLICT", "Request ID already used with different intent")
+        }
+        if payload.get_view("result") is .Some(v) {
+            return v.to_owned()
+        }
+        return gymclaw.json_util.null_val()
+    }
+    let data = action()?
+    let result = gymclaw.json_util.obj_val([("data", data)])
+    let payload = gymclaw.json_util.obj_val([
+        ("request", request),
+        ("result", result.clone()),
+    ])
+    let _ = conn.execute(
+        "INSERT INTO agent_event (id, type, created_at, payload_json, handled_at, correlation_id) VALUES (?1, ?2, ?3, ?4, NULL, ?5)",
+        [
+            gymclaw.db.sqlite.val_text(gymclaw.db.new_id()),
+            gymclaw.db.sqlite.val_text(operation),
+            gymclaw.db.sqlite.val_ts(now),
+            gymclaw.db.sqlite.val_text(payload.encode()),
+            gymclaw.db.sqlite.val_text(request_id),
+        ],
+    )?
+    result
+}
+
+priv fn milli(weight: f64) -> i64 {
+    std.f64.round(weight * 10_000.0).to_i64()
+}
+
+priv fn double_progression(
+    exercise_id: str,
+    target_weight: f64,
+    rep_min: i64,
+    rep_max: i64,
+    required_sets: u64,
+    increment: f64,
+    performance: [gymclaw.domain.trends.PerformanceSet],
+) -> gymclaw.domain.trends.ProgressionDecision {
+    let complete = performance.len() >= required_sets
+    let target = milli(target_weight)
+    let has_managed = false
+    let managed: i64 = 0
+    for i in 0..performance.len() {
+        if performance[i].reps >= rep_min - REP_SLACK {
+            let m = milli(performance[i].weight)
+            if !has_managed || m > managed {
+                managed = m
+                has_managed = true
+            }
+        }
+    }
+    let base = if complete && has_managed { managed } else { target }
+    let stepped_down = complete && base < target
+    let all_met = true
+    for i in 0..performance.len() {
+        if milli(performance[i].weight) < base || performance[i].reps < rep_max {
+            all_met = false
+            break
+        }
+    }
+    let achieved = complete && !stepped_down && all_met
+    let next_milli = if achieved { base + milli(increment) } else { base }
+    let next_weight = next_milli.to_f64() / 10_000.0
+    let reason = if achieved {
+        "threshold_achieved"
+    } else if !complete {
+        "incomplete_volume"
+    } else if base > target {
+        "hold_heavier_than_target"
+    } else if stepped_down {
+        "follow_lighter"
+    } else {
+        "hold_target_not_met"
+    }
+    gymclaw.domain.trends.ProgressionDecision {
+        exercise_id: exercise_id.clone(),
+        previous_weight: target_weight,
+        next_weight,
+        progressed: achieved,
+        reason,
+    }
+}
+
+priv struct ExRow {
+    priv id: str
+    priv exercise_id: str
+    priv name: str
+    priv guide_id: Option<str>
+    priv position: i64
+    priv status: gymclaw.db.models.ExerciseStatus
+    priv planned_working_sets: i64
+    priv rep_min: i64
+    priv rep_max: i64
+    priv target_weight: f64
+    priv rest_seconds: i64
+    priv config_json: std.json.Value
+}
+
+priv fn load_exercises(conn: gymclaw.db.sqlite.Connection, workout_id: str) -> Vec<ExRow> needs { gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
+    let rows = conn.query(
+        "SELECT id, exercise_id, position, status, planned_working_sets, rep_min, rep_max, target_weight, rest_seconds, config_json FROM workout_exercise WHERE workout_session_id = ?1 ORDER BY position, id",
+        [gymclaw.db.sqlite.val_text(workout_id)],
+    )?
+    let out: Vec<ExRow> = []
+    for i in 0..rows.len() {
+        let r = rows[i]
+        let eid = r.get_str(1)?
+        let cfg = r.get_json(9)?
+        let ex_name = gymclaw.json_util.get_str(cfg, "name") ?? eid.clone()
+        let gid = gymclaw.json_util.get_str(cfg, "guide_id")
+        out.push(ExRow {
+            id: r.get_str(0)?,
+            exercise_id: eid,
+            name: ex_name,
+            guide_id: gid,
+            position: r.get_i64(2)?,
+            status: gymclaw.db.models.ExerciseStatus.parse(r.get_str(3)?)?,
+            planned_working_sets: r.get_i64(4)?,
+            rep_min: r.get_i64(5)?,
+            rep_max: r.get_i64(6)?,
+            target_weight: r.get_f64(7)?,
+            rest_seconds: r.get_i64(8)?,
+            config_json: cfg,
+        })
+    }
+    out
+}
+
+priv fn find_exercise_index(rows: [ExRow], query: str) -> Option<u64> {
+    let q = std.text.ascii_lower_str(query.trim())
+    for i in 0..rows.len() {
+        if std.text.ascii_lower_str(rows[i].exercise_id) == q
+            || std.text.ascii_lower_str(rows[i].name) == q
+        {
+            return .Some(i)
+        }
+        if rows[i].guide_id is .Some(g) {
+            if std.text.ascii_lower_str(g) == q {
+                return .Some(i)
+            }
+        }
+    }
+    .None
+}
+
+/// Replay the owner's sets (in the order done) through the normal workout flow, backdated from `at`,
+/// so history, progression and the week's plan count them. Off-plan exercises don't change the saved
+/// plan. Without `template_id` it is that day's planned session (a missed one counts after all).
+pub fn log_past(
+    conn: gymclaw.db.sqlite.Connection,
+    sets: [PastSet],
+    at: gymclaw.time.Ts,
+    template_id: Option<str>,
+    now: gymclaw.time.Ts,
+    request_id: str,
+) -> std.json.Value needs { std.sys.Env, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
+    for i in 0..sets.len() {
+        if !validate_set(sets[i]) {
+            fail gymclaw.error.domain(
+                "INVALID_INPUT",
+                "Each set needs an exercise and reps > 0 with weight ≥ 0, or minutes, or meters",
+            )
+        }
+    }
+    let set_vals: Vec<std.json.Value> = []
+    for i in 0..sets.len() {
+        set_vals.push(past_set_json(sets[i]))
+    }
+    let intent = gymclaw.json_util.obj_val([
+        ("at", gymclaw.json_util.str_val(at.iso())),
+        ("template_id", gymclaw.json_util.opt_str_val(template_id)),
+        ("sets", gymclaw.json_util.list_val(move set_vals)),
+    ])
+    mutate(conn, "workout.logged_past", request_id, intent, now) {
+        if sets.is_empty() {
+            fail gymclaw.error.domain("ARGUMENT_REQUIRED", "Pass at least one set")
+        }
+        if at >= now {
+            fail gymclaw.error.domain("WORKOUT_NOT_PAST", "That time hasn't happened yet; start the workout instead")
+        }
+        // Check no unfinished workout is currently active.
+        if conn.query_opt("SELECT id FROM workout_session WHERE status != 'PLAN_UPDATED' LIMIT 1", [])? is .Some(_) {
+            fail gymclaw.error.domain("WORKOUT_ALREADY_ACTIVE", "Finish existing workout before logging another")
+        }
+
+        let tz = profile_tz(conn)?
+        let day = gymclaw.time.local_datetime(at, tz).date
+
+        // Find a planned session on that local date matching template_id (if given).
+        let planned_id: Option<str> = .None
+        let planned_tpl: Option<str> = .None
+        let planned_was_missed = false
+        let p_rows = conn.query(
+            "SELECT id, workout_template_id, status, planned_start_at FROM planned_session WHERE status IN ('TENTATIVE', 'COMMITTED', 'MISSED')",
+            [],
+        )?
+        for i in 0..p_rows.len() {
+            let pid = p_rows[i].get_str(0)?
+            let ptpl = p_rows[i].get_opt_str(1)?
+            let pstat = p_rows[i].get_str(2)?
+            let pstart = p_rows[i].get_ts(3)?
+            let same_day = gymclaw.time.local_datetime(pstart, tz).date == day
+            let tpl_ok = match (template_id, ptpl) {
+                (.Some(want), .Some(got)) => want == got
+                (.None, .Some(_)) => true
+                _ => false
+            }
+            if same_day && tpl_ok {
+                planned_id = .Some(pid)
+                planned_tpl = ptpl
+                planned_was_missed = pstat == "MISSED"
+                break
+            }
+        }
+
+        let chosen: Option<str> = match template_id {
+            .Some(t) => .Some(t.clone())
+            .None => planned_tpl
+        }
+        if planned_was_missed {
+            if planned_id is .Some(pid) {
+                let _ = conn.execute(
+                    "UPDATE planned_session SET status = 'COMMITTED', updated_at = ?1 WHERE id = ?2",
+                    [gymclaw.db.sqlite.val_ts(at), gymclaw.db.sqlite.val_text(pid)],
+                )?
+            }
+        }
+
+        let span_ns = now.ns - at.ns
+        let per_step = span_ns / (sets.len().to_i64() + 1)
+        let step_ns = if per_step < SET_SPACING_NS { per_step } else { SET_SPACING_NS }
+        let default_rest = profile_rest_seconds(conn)?
+
+        let workout_id = gymclaw.db.new_id()
+        if chosen is .Some(tpl_id) {
+            let .Some(trow) = conn.query_opt(
+                "SELECT definition_json FROM workout_template WHERE id = ?1",
+                [gymclaw.db.sqlite.val_text(tpl_id)],
+            )? else {
+                fail gymclaw.error.domain("TEMPLATE_NOT_FOUND", "Unknown workout template: $tpl_id")
+            }
+            let def = trow.get_json(0)?
+            let _ = conn.execute(
+                "INSERT INTO workout_session (id, planned_session_id, template_id, template_snapshot, last_action_at, started_at, started_by_button, completed_at, status, initial_eta, final_eta, actual_duration_seconds, crowd_feedback, waited_for_equipment_count) VALUES (?1, ?2, ?3, ?4, ?5, ?5, 0, NULL, 'EXERCISE_ACTIVE', NULL, NULL, NULL, NULL, 0)",
+                [
+                    gymclaw.db.sqlite.val_text(workout_id),
+                    gymclaw.db.sqlite.val_opt_text(planned_id),
+                    gymclaw.db.sqlite.val_text(tpl_id),
+                    gymclaw.db.sqlite.val_text(def.encode()),
+                    gymclaw.db.sqlite.val_ts(at),
+                ],
+            )?
+            if planned_id is .Some(pid) {
+                let _ = conn.execute(
+                    "UPDATE planned_session SET status = 'STARTED', updated_at = ?1 WHERE id = ?2",
+                    [gymclaw.db.sqlite.val_ts(at), gymclaw.db.sqlite.val_text(pid)],
+                )?
+            }
+            // Populate workout_exercise rows from template definition.
+            if def.get_view("exercises") is .Some(exs_v) {
+                match exs_v {
+                    .List { items } => {
+                        for idx in 0..items.len() {
+                            let spec = items[idx]
+                            let eid = gymclaw.json_util.get_str(spec, "id") ?? continue
+                            let ws = gymclaw.json_util.get_i64(spec, "working_sets") ?? 3
+                            let rmin = gymclaw.json_util.get_i64(spec, "rep_min") ?? 8
+                            let rmax = gymclaw.json_util.get_i64(spec, "rep_max") ?? 10
+                            let tw = match conn.query_opt(
+                                "SELECT next_weight FROM exercise_progression WHERE exercise_id = ?1",
+                                [gymclaw.db.sqlite.val_text(eid)],
+                            )? {
+                                .Some(pr) => pr.get_f64(0)?
+                                .None => gymclaw.json_util.get_f64(spec, "target_weight") ?? 0.0
+                            }
+                            let rest = gymclaw.json_util.get_i64(spec, "rest_seconds") ?? default_rest
+                            let status = if idx == 0 { "ACTIVE" } else { "PENDING" }
+                            let _ = conn.execute(
+                                "INSERT INTO workout_exercise (id, workout_session_id, exercise_id, position, status, planned_working_sets, rep_min, rep_max, target_weight, rest_seconds, config_json) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                                [
+                                    gymclaw.db.sqlite.val_text(gymclaw.db.new_id()),
+                                    gymclaw.db.sqlite.val_text(workout_id),
+                                    gymclaw.db.sqlite.val_text(eid),
+                                    gymclaw.db.sqlite.val_int(idx.to_i64()),
+                                    gymclaw.db.sqlite.val_text(status),
+                                    gymclaw.db.sqlite.val_int(ws),
+                                    gymclaw.db.sqlite.val_int(rmin),
+                                    gymclaw.db.sqlite.val_int(rmax),
+                                    gymclaw.db.sqlite.val_real(tw),
+                                    gymclaw.db.sqlite.val_int(rest),
+                                    gymclaw.db.sqlite.val_text(spec.encode()),
+                                ],
+                            )?
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        } else {
+            // Ad-hoc/freestyle workout when no template is specified or planned that day.
+            let freestyle = """
+                {"id":"freestyle","name":"Freestyle","exercises":[]}
+                """
+            let _ = conn.execute(
+                "INSERT INTO workout_session (id, planned_session_id, template_id, template_snapshot, last_action_at, started_at, started_by_button, completed_at, status, initial_eta, final_eta, actual_duration_seconds, crowd_feedback, waited_for_equipment_count) VALUES (?1, NULL, NULL, ?2, ?3, ?3, 0, NULL, 'EXERCISE_ACTIVE', NULL, NULL, NULL, NULL, 0)",
+                [
+                    gymclaw.db.sqlite.val_text(workout_id),
+                    gymclaw.db.sqlite.val_text(freestyle),
+                    gymclaw.db.sqlite.val_ts(at),
+                ],
+            )?
+        }
+
+        // Load catalog once for resolving off-plan exercises cleanly.
+        let cat_opt = try {
+            Option<gymclaw.domain.illustrations.Catalog>.Some(gymclaw.domain.illustrations.Catalog.load()?)
+        } catch {
+            _ => Option<gymclaw.domain.illustrations.Catalog>.None
+        }
+
+        // Replay each set in order.
+        let when = at
+        for i in 0..sets.len() {
+            let item = sets[i]
+            let rows = load_exercises(conn, workout_id)?
+            let target_row_id = match find_exercise_index(rows.view_of(), item.exercise) {
+                .Some(idx) => {
+                    if rows[idx].status != gymclaw.db.models.ExerciseStatus.Active {
+                        // Deactivate any currently active exercise (mark DEFERRED if incomplete, else COMPLETED).
+                        for j in 0..rows.len() {
+                            if rows[j].status == gymclaw.db.models.ExerciseStatus.Active {
+                                let cnt = conn.query_i64(
+                                    "SELECT count(*) FROM set_log WHERE workout_exercise_id = ?1 AND set_type = 'WORKING'",
+                                    [gymclaw.db.sqlite.val_text(rows[j].id)],
+                                )?
+                                let next_st = if cnt >= rows[j].planned_working_sets { "COMPLETED" } else { "DEFERRED" }
+                                let _ = conn.execute(
+                                    "UPDATE workout_exercise SET status = ?1 WHERE id = ?2",
+                                    [gymclaw.db.sqlite.val_text(next_st), gymclaw.db.sqlite.val_text(rows[j].id)],
+                                )?
+                            }
+                        }
+                        let _ = conn.execute(
+                            "UPDATE workout_exercise SET status = 'ACTIVE' WHERE id = ?1",
+                            [gymclaw.db.sqlite.val_text(rows[idx].id)],
+                        )?
+                    }
+                    rows[idx].id.clone()
+                }
+                .None => {
+                    // Off-plan exercise: deactivate current active and append a new workout_exercise row
+                    // without modifying the saved workout_template.
+                    for j in 0..rows.len() {
+                        if rows[j].status == gymclaw.db.models.ExerciseStatus.Active {
+                            let cnt = conn.query_i64(
+                                "SELECT count(*) FROM set_log WHERE workout_exercise_id = ?1 AND set_type = 'WORKING'",
+                                [gymclaw.db.sqlite.val_text(rows[j].id)],
+                            )?
+                            let next_st = if cnt >= rows[j].planned_working_sets { "COMPLETED" } else { "DEFERRED" }
+                            let _ = conn.execute(
+                                "UPDATE workout_exercise SET status = ?1 WHERE id = ?2",
+                                [gymclaw.db.sqlite.val_text(next_st), gymclaw.db.sqlite.val_text(rows[j].id)],
+                            )?
+                        }
+                    }
+                    let (ex_id, ex_name, guide_opt) = match cat_opt {
+                        .Some(cat) => match cat.lookup(item.exercise) {
+                            .Some(ci) => (ci.slug.clone(), ci.name.clone(), Option<str>.Some(ci.slug))
+                            .None => (item.exercise.clone(), item.exercise.clone(), Option<str>.None)
+                        }
+                        .None => (item.exercise.clone(), item.exercise.clone(), Option<str>.None)
+                    }
+                    let cfg_pairs: Vec<(str, std.json.Value)> = [
+                        ("id", gymclaw.json_util.str_val(ex_id.clone())),
+                        ("name", gymclaw.json_util.str_val(ex_name)),
+                    ]
+                    if guide_opt is .Some(g) {
+                        cfg_pairs.push(("guide_id", gymclaw.json_util.str_val(g)))
+                    }
+                    let cfg = gymclaw.json_util.obj_val(move cfg_pairs)
+                    let new_row_id = gymclaw.db.new_id()
+                    let next_pos = rows.len().to_i64()
+                    let _ = conn.execute(
+                        "INSERT INTO workout_exercise (id, workout_session_id, exercise_id, position, status, planned_working_sets, rep_min, rep_max, target_weight, rest_seconds, config_json) VALUES (?1, ?2, ?3, ?4, 'ACTIVE', 3, 8, 10, ?5, ?6, ?7)",
+                        [
+                            gymclaw.db.sqlite.val_text(new_row_id),
+                            gymclaw.db.sqlite.val_text(workout_id),
+                            gymclaw.db.sqlite.val_text(ex_id),
+                            gymclaw.db.sqlite.val_int(next_pos),
+                            gymclaw.db.sqlite.val_real(item.weight),
+                            gymclaw.db.sqlite.val_int(default_rest),
+                            gymclaw.db.sqlite.val_text(cfg.encode()),
+                        ],
+                    )?
+                    new_row_id
+                }
+            }
+
+            let set_num = conn.query_i64(
+                "SELECT count(*) FROM set_log WHERE workout_exercise_id = ?1 AND set_type = 'WORKING'",
+                [gymclaw.db.sqlite.val_text(target_row_id)],
+            )? + 1
+            let (w_val, r_val, sec_opt, met_opt): (f64, i64, Option<i64>, Option<f64>) = match (item.minutes, item.meters) {
+                (.Some(m), _) => (0.0, 0i64, Option<i64>.Some(in_seconds(m)), Option<f64>.None)
+                (.None, .Some(d)) => (0.0, 0i64, Option<i64>.None, Option<f64>.Some(d))
+                (.None, .None) => (item.weight, item.reps, Option<i64>.None, Option<f64>.None)
+            }
+            let _ = conn.execute(
+                "INSERT INTO set_log (id, workout_exercise_id, set_number, set_type, weight, reps, logged_at, rest_due_at, seconds, meters) VALUES (?1, ?2, ?3, 'WORKING', ?4, ?5, ?6, NULL, ?7, ?8)",
+                [
+                    gymclaw.db.sqlite.val_text(gymclaw.db.new_id()),
+                    gymclaw.db.sqlite.val_text(target_row_id),
+                    gymclaw.db.sqlite.val_int(set_num),
+                    gymclaw.db.sqlite.val_real(w_val),
+                    gymclaw.db.sqlite.val_int(r_val),
+                    gymclaw.db.sqlite.val_ts(when),
+                    gymclaw.db.sqlite.val_opt_int(sec_opt),
+                    gymclaw.db.sqlite.val_opt_real(met_opt),
+                ],
+            )?
+            when = gymclaw.time.Ts { ns: when.ns + step_ns }
+        }
+
+        // End the workout: finalize exercise statuses, compute double progression + effort sizing,
+        // update `exercise_progression`, mark session `PLAN_UPDATED` and linked planned session `COMPLETED`.
+        let final_rows = load_exercises(conn, workout_id)?
+        for i in 0..final_rows.len() {
+            let ex = final_rows[i]
+            let s_rows = conn.query(
+                "SELECT weight, reps FROM set_log WHERE workout_exercise_id = ?1 AND set_type = 'WORKING' AND seconds IS NULL AND meters IS NULL ORDER BY logged_at, set_number",
+                [gymclaw.db.sqlite.val_text(ex.id)],
+            )?
+            let any_sets = conn.query_i64(
+                "SELECT count(*) FROM set_log WHERE workout_exercise_id = ?1 AND set_type = 'WORKING'",
+                [gymclaw.db.sqlite.val_text(ex.id)],
+            )?
+            let new_status = if any_sets > 0 { "COMPLETED" } else { "SKIPPED" }
+            let _ = conn.execute(
+                "UPDATE workout_exercise SET status = ?1 WHERE id = ?2",
+                [gymclaw.db.sqlite.val_text(new_status), gymclaw.db.sqlite.val_text(ex.id)],
+            )?
+
+            if !s_rows.is_empty() && (gymclaw.json_util.get_str(ex.config_json, "load") ?? "external") != "assisted" {
+                let perf: Vec<gymclaw.domain.trends.PerformanceSet> = []
+                for j in 0..s_rows.len() {
+                    perf.push(gymclaw.domain.trends.PerformanceSet {
+                        weight: s_rows[j].get_f64(0)?,
+                        reps: s_rows[j].get_i64(1)?,
+                    })
+                }
+                let inc = gymclaw.json_util.get_f64(ex.config_json, "increment") ?? 2.5
+                let base_dec = double_progression(
+                    ex.exercise_id,
+                    ex.target_weight,
+                    ex.rep_min,
+                    ex.rep_max,
+                    ex.planned_working_sets.to_u64(),
+                    inc,
+                    perf.view_of(),
+                )
+                let model_ex = gymclaw.db.models.WorkoutExercise {
+                    id: ex.id.clone(),
+                    workout_session_id: workout_id.clone(),
+                    exercise_id: ex.exercise_id.clone(),
+                    position: ex.position,
+                    status: gymclaw.db.models.ExerciseStatus.Completed,
+                    planned_working_sets: ex.planned_working_sets,
+                    rep_min: ex.rep_min,
+                    rep_max: ex.rep_max,
+                    target_weight: ex.target_weight,
+                    rest_seconds: ex.rest_seconds,
+                    substituted_from_exercise_id: .None,
+                    deferred_reason: .None,
+                    config_json: ex.config_json.clone(),
+                }
+                let eff = gymclaw.domain.trends.effort_of(conn, model_ex, perf.view_of())?
+                let sized_dec = gymclaw.domain.trends.sized(base_dec, eff, inc)
+                let _ = conn.execute(
+                    "INSERT INTO exercise_progression (exercise_id, next_weight, updated_at, source_workout_id) VALUES (?1, ?2, ?3, ?4) ON CONFLICT(exercise_id) DO UPDATE SET next_weight = excluded.next_weight, updated_at = excluded.updated_at, source_workout_id = excluded.source_workout_id",
+                    [
+                        gymclaw.db.sqlite.val_text(ex.exercise_id),
+                        gymclaw.db.sqlite.val_real(sized_dec.next_weight),
+                        gymclaw.db.sqlite.val_ts(when),
+                        gymclaw.db.sqlite.val_text(workout_id),
+                    ],
+                )?
+            }
+        }
+
+        let duration_secs = when.diff_secs(at)
+        let _ = conn.execute(
+            "UPDATE workout_session SET status = 'PLAN_UPDATED', completed_at = ?1, last_action_at = ?1, actual_duration_seconds = ?2 WHERE id = ?3",
+            [
+                gymclaw.db.sqlite.val_ts(when),
+                gymclaw.db.sqlite.val_int(duration_secs),
+                gymclaw.db.sqlite.val_text(workout_id),
+            ],
+        )?
+        if planned_id is .Some(pid) {
+            let _ = conn.execute(
+                "UPDATE planned_session SET status = 'COMPLETED', updated_at = ?1 WHERE id = ?2",
+                [gymclaw.db.sqlite.val_ts(when), gymclaw.db.sqlite.val_text(pid)],
+            )?
+        }
+
+        let hl = gymclaw.domain.highlights.workout(conn, workout_id)?
+        let summary = "${hl.name} complete · ${hl.sets} sets"
+        gymclaw.json_util.obj_val([
+            ("workout_id", gymclaw.json_util.str_val(workout_id)),
+            ("template_id", gymclaw.json_util.opt_str_val(chosen)),
+            ("planned_session_id", gymclaw.json_util.opt_str_val(planned_id)),
+            ("sets", gymclaw.json_util.i64_val(sets.len().to_i64())),
+            ("summary", gymclaw.json_util.str_val(summary)),
+        ])
+    }?
+}
+
+test "past workout counts for progression without rewriting the plan" {
+    provide { std.sys.Host, gymclaw.db.sqlite.Sqlite3 } {
+        let conn = gymclaw.db.test_db()?
+        defer conn.close()
+        let tpl = """
+            {"id":"upper","name":"Upper","exercises":[{"id":"bench","name":"Bench","role":"press","guide_id":"bench-press","primary":true,"working_sets":3,"rep_min":8,"rep_max":10,"target_weight":80,"increment":2.5,"warmup_weight":40},{"id":"pec-deck","name":"Pec deck","role":"fly","guide_id":"pec-deck","working_sets":2,"rep_min":8,"rep_max":10,"target_weight":50,"increment":2.5}],"alternatives":[],"set_duration_seconds":40,"transition_seconds":60,"source":"user"}
+            """
+        let _ = conn.execute(
+            "INSERT INTO workout_template (id, definition_json, updated_at) VALUES ('upper', ?1, '2026-10-01 00:00:00.000000')",
+            [gymclaw.db.sqlite.val_text(tpl)],
+        )?
+
+        let base = gymclaw.time.Ts.parse("2026-10-12T10:00:00+00:00", .None)?
+        let sets: Vec<PastSet> = [
+            PastSet { exercise: "bench", reps: 10, weight: 80.0, minutes: .None, meters: .None },
+            PastSet { exercise: "bench", reps: 10, weight: 80.0, minutes: .None, meters: .None },
+            PastSet { exercise: "bench", reps: 10, weight: 80.0, minutes: .None, meters: .None },
+            PastSet { exercise: "face-pull", reps: 15, weight: 20.0, minutes: .None, meters: .None },
+        ]
+        let logged = log_past(conn, sets.view_of(), base, .Some("upper"), base.secs(86400), "tg-9-past")?
+        let .Some(data) = logged.get_view("data") else { assert false; return }
+        assert gymclaw.json_util.get_i64(data.clone(), "sets") == .Some(4)
+        // Idempotent retry returns identical payload.
+        let retry = log_past(conn, sets.view_of(), base, .Some("upper"), base.secs(86400), "tg-9-past")?
+        assert retry.encode() == logged.encode()
+
+        // Progression updated to 82.5 kg.
+        let .Some(prog_row) = conn.query_opt("SELECT next_weight FROM exercise_progression WHERE exercise_id = 'bench'", [])? else {
+            assert false
+            return
+        }
+        assert prog_row.get_f64(0)? == 82.5
+        assert conn.query_i64("SELECT count(*) FROM set_log", [])? == 4
+        assert conn.query_i64("SELECT count(*) FROM notification_job WHERE status = 'PENDING'", [])? == 0
+        // Original template still contains pec-deck (not rewritten by off-plan face-pull).
+        let tpl_after = conn.query_str("SELECT definition_json FROM workout_template WHERE id = 'upper'", [])?
+        assert tpl_after.contains("pec-deck")
+
+        // Ad-hoc/freestyle workout without any template_id or planned session still logs cleanly.
+        let free_sets: Vec<PastSet> = [
+            PastSet { exercise: "pull-up", reps: 10, weight: 0.0, minutes: .None, meters: .None },
+        ]
+        let freestyle = log_past(conn, free_sets.view_of(), base.secs(3600), .None, base.secs(86400), "tg-free")?
+        let .Some(fdata) = freestyle.get_view("data") else { assert false; return }
+        assert gymclaw.json_util.get_i64(fdata.clone(), "sets") == .Some(1)
+        assert gymclaw.json_util.get_str(fdata.clone(), "template_id") is .None
+    }
+}
+
+test "finished workouts size the next weight by effort" {
+    provide { std.sys.Host, gymclaw.db.sqlite.Sqlite3 } {
+        let conn = gymclaw.db.test_db()?
+        defer conn.close()
+        let tpl = """
+            {"id":"short","name":"Short","exercises":[{"id":"bench","name":"Bench","role":"press","guide_id":"bench-press","primary":true,"working_sets":2,"rep_min":8,"rep_max":10,"target_weight":80,"increment":2.5}],"alternatives":[],"set_duration_seconds":40,"transition_seconds":60,"source":"user"}
+            """
+        let _ = conn.execute(
+            "INSERT INTO workout_template (id, definition_json, updated_at) VALUES ('short', ?1, '2026-10-01 00:00:00.000000')",
+            [gymclaw.db.sqlite.val_text(tpl)],
+        )?
+        let base = gymclaw.time.Ts.parse("2026-10-12T10:00:00+00:00", .None)?
+
+        // Short's bench: 2 working sets of 8-10 at 80. Grinding (14, 10 -> drop 4) holds at 80.
+        let grind_sets: Vec<PastSet> = [
+            PastSet { exercise: "bench", reps: 14, weight: 80.0, minutes: .None, meters: .None },
+            PastSet { exercise: "bench", reps: 10, weight: 80.0, minutes: .None, meters: .None },
+        ]
+        let _ = log_past(conn, grind_sets.view_of(), base, .Some("short"), base.mins(60), "past-0")?
+        let .Some(r1) = conn.query_opt("SELECT next_weight FROM exercise_progression WHERE exercise_id = 'bench'", [])? else { assert false; return }
+        assert r1.get_f64(0)? == 80.0
+
+        // Sailing past rep_max (12, 12 -> Easy) jumps two increments to 85.
+        let easy_sets: Vec<PastSet> = [
+            PastSet { exercise: "bench", reps: 12, weight: 80.0, minutes: .None, meters: .None },
+            PastSet { exercise: "bench", reps: 12, weight: 80.0, minutes: .None, meters: .None },
+        ]
+        let day1 = base.secs(86400)
+        let _ = log_past(conn, easy_sets.view_of(), day1, .Some("short"), day1.mins(60), "past-1")?
+        let .Some(r2) = conn.query_opt("SELECT next_weight FROM exercise_progression WHERE exercise_id = 'bench'", [])? else { assert false; return }
+        assert r2.get_f64(0)? == 85.0
+    }
+}
