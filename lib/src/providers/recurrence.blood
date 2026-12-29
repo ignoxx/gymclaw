@@ -1341,7 +1341,7 @@ priv fn format_civil_iso(dt: std.time.DateTime) -> str {
 
 test "recurrence expands to expected occurrences" {
     provide { std.sys.Host } {
-        let raw = std.sys.Fs.read_text("src/providers/testdata/ics/recurrence.json")?
+        let raw = std.sys.Fs.read_text("lib/src/providers/testdata/ics/recurrence.json")?
         let root = std.json.Value.parse(raw)?
         let berlin = gymclaw.time.zone("Europe/Berlin")?
         match root {

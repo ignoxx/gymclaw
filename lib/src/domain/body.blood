@@ -873,11 +873,11 @@ pub fn briefing_line(conn: gymclaw.db.sqlite.Connection, now: gymclaw.time.Ts) -
 test "capture time from exif for jpeg, heic, and plain png" {
     provide { std.sys.Host } {
         let berlin = gymclaw.time.zone("Europe/Berlin")?
-        assert photo_taken_at("src/providers/testdata/photo/offset.jpg", berlin)?.iso() == "2026-10-12T05:41:05+00:00"
-        assert photo_taken_at("src/providers/testdata/photo/local.jpg", berlin)?.iso() == "2026-03-29T04:15:00+00:00"
-        assert photo_taken_at("src/providers/testdata/photo/offset.heic", berlin)?.iso() == "2026-10-12T05:41:05+00:00"
+        assert photo_taken_at("lib/src/providers/testdata/photo/offset.jpg", berlin)?.iso() == "2026-10-12T05:41:05+00:00"
+        assert photo_taken_at("lib/src/providers/testdata/photo/local.jpg", berlin)?.iso() == "2026-03-29T04:15:00+00:00"
+        assert photo_taken_at("lib/src/providers/testdata/photo/offset.heic", berlin)?.iso() == "2026-10-12T05:41:05+00:00"
         let err_code = try {
-            let _ = photo_taken_at("src/providers/testdata/photo/plain.png", berlin)?
+            let _ = photo_taken_at("lib/src/providers/testdata/photo/plain.png", berlin)?
             ""
         } catch {
             e => e.code()

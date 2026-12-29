@@ -313,8 +313,8 @@ priv fn crc32(bytes: [u8]) -> u32 {
 
 test "decodes upright jpeg and downscales png" {
     provide { std.sys.Host, LibHeif } {
-        let offset_jpg = std.sys.Fs.read("src/providers/testdata/photo/offset.jpg")?
-        let plain_png = std.sys.Fs.read("src/providers/testdata/photo/plain.png")?
+        let offset_jpg = std.sys.Fs.read("lib/src/providers/testdata/photo/offset.jpg")?
+        let plain_png = std.sys.Fs.read("lib/src/providers/testdata/photo/plain.png")?
         // EXIF orientation 6: the 64x48 pixels display as 48x64.
         let photo = to_jpeg(offset_jpg.view_of(), MAX_EDGE)?
         assert photo.width == 48u32
@@ -337,7 +337,7 @@ test "decodes upright jpeg and downscales png" {
 
 test "heif decodes upright heic via libheif" {
     provide { std.sys.Host, LibHeif } {
-        let heic = std.sys.Fs.read("src/providers/testdata/photo/offset.heic")?
+        let heic = std.sys.Fs.read("lib/src/providers/testdata/photo/offset.heic")?
         assert is_heif(heic.view_of())
         let photo = to_jpeg(heic.view_of(), MAX_EDGE)?
         assert photo.jpeg.len() >= 2 && photo.jpeg[0] == 0xFF && photo.jpeg[1] == 0xD8
@@ -366,7 +366,7 @@ test "rejects oversized image dimensions before decoding" {
     provide { std.sys.Host, LibHeif } {
         // Patch PLAIN_PNG's IHDR width/height to 10_000 x 10_000 (100 MP) with a valid CRC so the
         // PNG header parses cleanly and decode_raster rejects it before allocating pixel buffers.
-        let bomb = std.sys.Fs.read("src/providers/testdata/photo/plain.png")?
+        let bomb = std.sys.Fs.read("lib/src/providers/testdata/photo/plain.png")?
         let dim: u32 = 10_000u32
         bomb[16] = ((dim >> 24) & 0xFF).to_u8()
         bomb[17] = ((dim >> 16) & 0xFF).to_u8()

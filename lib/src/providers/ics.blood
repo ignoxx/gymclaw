@@ -1025,7 +1025,7 @@ priv fn expand(
 
 test "feeds expand to expected busy times" {
     provide { std.sys.Host } {
-        let raw = std.sys.Fs.read_text("src/providers/testdata/ics/expected.json")?
+        let raw = std.sys.Fs.read_text("lib/src/providers/testdata/ics/expected.json")?
         let root = std.json.Value.parse(raw)?
         match root {
             .List { items } => {
@@ -1037,7 +1037,7 @@ test "feeds expand to expected busy times" {
                     let start_s = gymclaw.json_util.get_str(case, "start") ?? ""
                     let end_s = gymclaw.json_util.get_str(case, "end") ?? ""
                     let zone_s = gymclaw.json_util.get_str(case, "zone") ?? ""
-                    let feed_bytes = std.sys.Fs.read("src/providers/testdata/ics/$feed_name")?
+                    let feed_bytes = std.sys.Fs.read("lib/src/providers/testdata/ics/$feed_name")?
                     let start = gymclaw.time.Ts.parse(start_s, .None)?
                     let end = gymclaw.time.Ts.parse(end_s, .None)?
                     let tz = gymclaw.time.zone(zone_s)?

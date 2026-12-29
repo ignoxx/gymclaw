@@ -226,7 +226,7 @@ pub fn attach(
 
 test "photos reach the model upright" {
     provide { std.sys.Host, gymclaw.providers.photo.LibHeif } {
-        let offset_jpg = std.sys.Fs.read("src/providers/testdata/photo/offset.jpg")?
+        let offset_jpg = std.sys.Fs.read("lib/src/providers/testdata/photo/offset.jpg")?
         let m_jpg = gymclaw.telegram.Media { path: "", mime: "image/jpeg" }
         let Some((mime, jpeg)) = viewable(m_jpg, offset_jpg) else {
             assert false
@@ -252,7 +252,7 @@ test "attach deduplicates identical images and encodes data urls" {
     provide { std.sys.Host, gymclaw.providers.photo.LibHeif } {
         let tmp = std.r#test.TempDir.with_prefix("gymclaw-media-")?
         defer { try { std.r#test.TempDir.close(move tmp)? } catch { _ => {} } }
-        let offset_jpg = std.sys.Fs.read("src/providers/testdata/photo/offset.jpg")?
+        let offset_jpg = std.sys.Fs.read("lib/src/providers/testdata/photo/offset.jpg")?
         let Some(m1) = save(tmp.path(), "img-1", offset_jpg.view_of())? else { assert false; return }
         let Some(m2) = save(tmp.path(), "img-2", offset_jpg.view_of())? else { assert false; return }
 

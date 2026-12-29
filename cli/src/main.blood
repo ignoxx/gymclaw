@@ -1,86 +1,5 @@
 /// CLI entry point for gymclaw (all 13 subcommands: drop-in replacement for the Rust binary).
-namespace gymclaw
-
-/// Adapter layer wiring `gymclaw.runtime.bot.TurnRunner` to `gymclaw.agent.Agent`.
-pub layer AgentTurnRunner(
-    move agent: gymclaw.agent.Agent,
-    move openrouter: gymclaw.agent.openrouter.OpenRouter,
-    move audio_model: str,
-): gymclaw.runtime.bot.TurnRunner needs {
-    gymclaw.agent.ChatModel,
-    http.Client,
-    std.sys.Env,
-    std.sys.Clock,
-    std.sys.Fs,
-    std.sys.Random,
-    gymclaw.db.sqlite.Sqlite3,
-    gymclaw.agent.turnlog.SqliteSession,
-    gymclaw.providers.photo.LibHeif,
-} {
-    fn run_turn(input: gymclaw.runtime.bot.TurnInput) -> gymclaw.runtime.bot.Outcome {
-        let a_in = gymclaw.agent.TurnInput {
-            key: input.key.clone(),
-            images: input.images.clone(),
-            background: input.background,
-            prompt: input.prompt.clone(),
-            scoped_trigger: input.scoped_trigger,
-        }
-        let out = agent.turn(a_in)
-        let reply_msg: Option<gymclaw.runtime.bot.ReplyMessage> = match out.reply.message {
-            .Some(m) => {
-                let btns: Vec<gymclaw.runtime.bot.ReplyButton> = []
-                for b in m.buttons {
-                    btns.push(gymclaw.runtime.bot.ReplyButton {
-                        label: b.label.clone(),
-                        value: b.value.clone(),
-                    })
-                }
-                .Some(gymclaw.runtime.bot.ReplyMessage {
-                    text: m.text.clone(),
-                    buttons: btns,
-                    photo: m.photo.clone(),
-                })
-            }
-            .None => .None
-        }
-        gymclaw.runtime.bot.Outcome {
-            run_id: out.run_id,
-            reply: gymclaw.runtime.bot.Reply {
-                message: reply_msg,
-                react: out.reply.react,
-            },
-            failed: out.failed,
-            actions: out.actions,
-            settles: out.settles,
-        }
-    }
-
-    fn transcribe_audio(audio_bytes: Vec<u8>, mime_type: Option<str>) -> str fails { gymclaw.error.Error } {
-        let fmt = gymclaw.agent.openrouter.audio_format(mime_type) ?? "ogg"
-        gymclaw.agent.openrouter.transcribe(audio_model, audio_bytes.view_of(), fmt)?
-    }
-
-    fn log_event(entry: std.json.Value) {
-        agent.log.log(entry)
-    }
-
-    fn maybe_curate(key: str, owner_texts: Vec<str>, actions: Vec<str>, curate_hint: bool) {
-        if gymclaw.agent.should_curate(owner_texts, actions, curate_hint) {
-            let msgs: Vec<std.json.Value> = []
-            for t in owner_texts {
-                msgs.push(gymclaw.json_util.obj_val([
-                    ("role", gymclaw.json_util.str_val("user")),
-                    ("content", gymclaw.json_util.str_val(t)),
-                ]))
-            }
-            try {
-                let _ = agent.curate_memory(key, msgs.view_of())?
-            } catch {
-                _ => {}
-            }
-        }
-    }
-}
+namespace gymclaw_cli
 
 /// Prints each model step to stderr (used by `gymclaw replay`).
 pub layer TapChatModel(move inner: gymclaw.agent.openrouter.OpenRouter): gymclaw.agent.ChatModel needs {
@@ -371,45 +290,7 @@ priv fn cmd_serve() needs {
     http.Client, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs,
     std.sys.Random, std.sys.Stdio, gymclaw.db.sqlite.Sqlite3, gymclaw.agent.turnlog.SqliteSession, gymclaw.providers.photo.LibHeif,
 } fails { gymclaw.error.Error } {
-    let cfg = gymclaw.config.from_env()?
-    let conn = gymclaw.db.open(cfg.db_path)?
-    gymclaw.db.migrate(conn)?
-    conn.close()
-
-    let started_at = gymclaw.time.Ts.now()
-    let tg_bot = gymclaw.telegram.client.Bot.new(cfg.telegram_token)
-    let or_client = gymclaw.agent.openrouter.OpenRouter.new(cfg.openrouter_key, cfg.provider)
-    let turn_log = gymclaw.agent.turnlog.TurnLog.new(cfg.turn_log_dir)
-    let recipient = "${cfg.owner_id}"
-    let agent = gymclaw.agent.Agent {
-        db_path: cfg.db_path.clone(),
-        data_dir: cfg.data_dir.clone(),
-        recipient: .Some(recipient),
-        chat_model: cfg.model.clone(),
-        vision_model: cfg.model_vision.clone(),
-        audio_model: cfg.model_audio.clone(),
-        curator_model: cfg.model_curator.clone(),
-        log: turn_log,
-        fixed_now: .None,
-        deadline_ms: 90_000,
-    }
-    let opts = gymclaw.runtime.OpenOptions {
-        owner_id: cfg.owner_id,
-        db_path: cfg.db_path,
-        data_dir: cfg.data_dir,
-        crowd_config: cfg.crowd_config,
-        chat_model: cfg.model,
-        audio_model: cfg.model_audio.clone(),
-    }
-    let rt = gymclaw.runtime.open(opts, started_at)
-    let stop = std.sync.Atomic.new(false)
-    provide {
-        gymclaw.telegram.client.BotTelegram(tg_bot),
-        gymclaw.agent.openrouter.OpenRouterChat(or_client.clone()),
-        AgentTurnRunner(move agent, move or_client, cfg.model_audio),
-    } {
-        gymclaw.runtime.run_until_stopped(move rt, stop)
-    }
+    gymclaw.runtime.serve_from_env()?
 }
 
 priv fn dispatch(args: [str]) -> u8 needs {

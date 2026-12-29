@@ -331,7 +331,7 @@ test "week_of, workout_name, allocation, and ICS feed generation" {
         assert not_mon == "INVALID_WEEK_START"
 
         // Seed template & profile address
-        let raw = std.sys.Fs.read_text("src/domain/testdata/template.json")?
+        let raw = std.sys.Fs.read_text("lib/src/domain/testdata/template.json")?
         let tpl = gymclaw.domain.templates.TemplateDef.from_json(gymclaw.json_util.parse(raw)?)?
         let _ = gymclaw.domain.templates.upsert_template(db, tpl)?
         let _ = gymclaw.domain.profile.update_profile(db, gymclaw.json_util.obj_val([

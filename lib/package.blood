@@ -1,6 +1,5 @@
 Package {
     name: "gymclaw"
-    entry: "gymclaw.main"
     deps: [
         Dep { name: "time", source: .Blood, caps: [.Fs] }
         Dep { name: "regex", source: .Blood }
@@ -12,9 +11,6 @@ Package {
     ]
     test_deps: [
         Dep { name: "verify", source: .Blood }
-    ]
-    grants: [
-        Grant { via: ["http", "schedule"], caps: [.Clock] }
     ]
     ffi: Ffi {
         symbols: ["sqlite3_*", "sqlite3session_*", "sqlite3changeset_*", "gymclaw_sqlite_*", "gymclaw_heif_*"]

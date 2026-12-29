@@ -455,7 +455,7 @@ test "sqlite wrapper executes full gymclaw schema and lift_history view" {
     provide { std.sys.Host, Sqlite3 } {
         let conn = Connection.open_memory()?
         defer conn.close()
-        let schema = std.sys.Fs.read_text("src/db/schema.sql")?
+        let schema = std.sys.Fs.read_text("lib/src/db/schema.sql")?
         conn.execute_batch("PRAGMA foreign_keys=ON;")?
         conn.execute_batch(schema)?
         conn.execute_batch("PRAGMA user_version = 20;")?

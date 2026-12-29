@@ -1085,7 +1085,7 @@ test "template roundtrip, validation, and CRUD" {
     provide { std.sys.Host, gymclaw.db.sqlite.Sqlite3 } {
         let db = gymclaw.db.test_db()?
         defer db.close()
-        let raw = std.sys.Fs.read_text("src/domain/testdata/template.json")?
+        let raw = std.sys.Fs.read_text("lib/src/domain/testdata/template.json")?
         let val = gymclaw.json_util.parse(raw)?
         let tpl = TemplateDef.from_json(val)?
         let _ = upsert_template(db, tpl.clone())?
@@ -1149,7 +1149,7 @@ test "set kind formatting and helpers" {
 
 test "swapped preserves slot and pick detects ambiguity" {
     provide { std.sys.Host } {
-        let raw = std.sys.Fs.read_text("src/domain/testdata/template.json")?
+        let raw = std.sys.Fs.read_text("lib/src/domain/testdata/template.json")?
         let tpl = TemplateDef.from_json(gymclaw.json_util.parse(raw)?)?
         let alt = tpl.alternatives[0].clone()
         let sw = swapped(tpl, 2, alt)

@@ -175,7 +175,7 @@ pub fn compress_template(
 
 test "compress_template fits full template, trims lowest priority first, and protects primary" {
     provide { std.sys.Host } {
-        let raw = std.sys.Fs.read_text("src/domain/testdata/template.json")?
+        let raw = std.sys.Fs.read_text("lib/src/domain/testdata/template.json")?
         let tpl = gymclaw.domain.templates.TemplateDef.from_json(gymclaw.json_util.parse(raw)?)?
         let prof = gymclaw.domain.profile.default_profile()
 

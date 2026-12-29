@@ -1363,7 +1363,7 @@ test "body_log confines photo paths to data/media" {
         gymclaw.db.migrate(db)?
         let media_dir = std.path.join(tmp.path(), "media")
         std.sys.Fs.make_dir_all(media_dir)?
-        let fixture = "src/providers/testdata/photo/offset.jpg"
+        let fixture = "lib/src/providers/testdata/photo/offset.jpg"
         let inside = std.path.join(media_dir, "scale.jpg")
         let outside = std.path.join(tmp.path(), "outside.jpg")
         let _ = std.sys.Fs.copy_file(fixture, inside)?
