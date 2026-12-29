@@ -1614,8 +1614,10 @@ pub fn Bot.tick_coach(
             _ => .None
         }
         if view_opt is .Some(view) {
-            let recorded = try { b.coach.apply(view, .None, .None, now)? } catch { _ => [] }
-            record_coach_cards(b.db_path, recorded, now)
+            if !view.cards.is_empty() {
+                let recorded = try { b.coach.apply(view, .None, .None, now)? } catch { _ => [] }
+                record_coach_cards(b.db_path, recorded, now)
+            }
         }
     }
 }
@@ -1642,10 +1644,11 @@ pub fn Bot.flush_inbox(
 
 /// Background decisions use the same serialized worker as owner chat.
 /// While the owner is mid-conversation (`owner_active`) no background turn runs.
+/// Returns `true` if a background agent turn actually ran.
 pub fn Bot.event_turn(
     mut b: Bot,
     now: gymclaw.time.Ts,
-) needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, gymclaw.telegram.Telegram, TurnRunner } fails { gymclaw.error.Error } {
+) -> bool needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3, gymclaw.telegram.Telegram, TurnRunner } fails { gymclaw.error.Error } {
     let batch_opt: Option<gymclaw.db.models.AgentEvent> = {
         let conn = gymclaw.db.open(b.db_path)?
         defer conn.close()
@@ -1656,7 +1659,7 @@ pub fn Bot.event_turn(
             gymclaw.domain.events.wake_batch(conn, now)?
         }?
     }
-    let Some(batch) = batch_opt else { return }
+    let Some(batch) = batch_opt else { return false }
     let events_val = match batch.payload_json.get_view("events") {
         .Some(ev) => ev.to_owned()
         .None => {
@@ -1693,7 +1696,7 @@ pub fn Bot.event_turn(
         gymclaw.db.in_tx(conn) {
             let _ = gymclaw.domain.events.ack(conn, batch.id, now)?
         }?
-        return
+        return false
     }
     let localized = gymclaw.time.localize_value(events_val, tz)
     let key = "event-${batch.id}"
@@ -1757,6 +1760,7 @@ pub fn Bot.event_turn(
             let _ = gymclaw.domain.events.ack(conn, batch.id, now)?
         }?
     }
+    true
 }
 
 priv fn Bot.setup_finished(mut b: Bot) -> bool needs { std.sys.Fs, gymclaw.db.sqlite.Sqlite3 } {
@@ -2178,7 +2182,7 @@ pub fn run_poll_loop(
         let _ = b.flush_inbox(step_now)
         b.poll_app_views(step_now)
         b.tick_coach(step_now)
-        try { b.event_turn(step_now)? } catch { _ => {} }
+        let _ = try { b.event_turn(step_now)? } catch { _ => false }
         if !stop.load(std.sync.Ordering.Acquire) {
             try { std.tasks.sleep(std.time.Duration { ns: APP_POLL_MS * 1_000_000 })? } catch { _ => break }
         }

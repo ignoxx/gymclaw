@@ -57,6 +57,7 @@ pub fn run_until_stopped(
     let last_tick_at: Option<gymclaw.time.Ts> = .None
     let next_job_at: gymclaw.time.Ts = rt.started_at
 
+    let last_event_turn = gymclaw.time.Ts.from_secs(0)
     while !stop.load(std.sync.Ordering.Acquire) {
         let now = gymclaw.time.Ts.now()
 
@@ -101,13 +102,20 @@ pub fn run_until_stopped(
             }
         }
         let step_now = gymclaw.time.Ts.now()
-        if rt.bot.flush_inbox(step_now) {
+        let flushed = rt.bot.flush_inbox(step_now)
+        if flushed {
             // Wake job loop immediately after an agent turn that may have scheduled jobs/deliveries.
             next_job_at = step_now
         }
         rt.bot.poll_app_views(step_now)
         rt.bot.tick_coach(step_now)
-        try { rt.bot.event_turn(step_now)? } catch { _ => {} }
+        if flushed || step_now.diff_secs(last_event_turn) >= 60i64 {
+            last_event_turn = step_now
+            let ran = try { rt.bot.event_turn(step_now)? } catch { _ => false }
+            if ran {
+                next_job_at = step_now
+            }
+        }
 
         if !stop.load(std.sync.Ordering.Acquire) {
             std.time.sleep(std.time.Duration { ns: gymclaw.runtime.bot.APP_POLL_MS * 1_000_000 })
@@ -187,12 +195,27 @@ pub layer AgentTurnRunner(
 
     fn maybe_curate(key: str, owner_texts: Vec<str>, actions: Vec<str>, curate_hint: bool) {
         if gymclaw.agent.should_curate(owner_texts, actions, curate_hint) {
-            let msgs: Vec<std.json.Value> = []
-            for t in owner_texts {
-                msgs.push(gymclaw.json_util.to_value(CurateUserMessage {
-                    role: "user",
-                    content: t.clone(),
-                }))
+            let msgs: Vec<std.json.Value> = try {
+                let conn = gymclaw.db.open(agent.db_path)?
+                defer conn.close()
+                let hist = gymclaw.agent.context.history(conn)?
+                let start = if hist.len() > 6u64 { hist.len() - 6u64 } else { 0u64 }
+                let slice: Vec<std.json.Value> = []
+                for i in start..hist.len() {
+                    slice.push(hist[i].clone())
+                }
+                slice
+            } catch {
+                _ => {
+                    let fallback: Vec<std.json.Value> = []
+                    for t in owner_texts {
+                        fallback.push(gymclaw.json_util.to_value(CurateUserMessage {
+                            role: "user",
+                            content: t.clone(),
+                        }))
+                    }
+                    fallback
+                }
             }
             try {
                 let _ = agent.curate_memory(key, msgs.view_of())?
