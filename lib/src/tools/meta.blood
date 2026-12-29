@@ -357,9 +357,7 @@ pub fn run_sql_query(
             cx.db
         }
     }
-    qdb.set_readonly_authorizer()?
     defer {
-        qdb.clear_authorizer()
         match ro_conn_opt {
             .Some(c) => c.close()
             .None => {
@@ -368,18 +366,19 @@ pub fn run_sql_query(
         }
     }
 
+    let auth_guard = qdb.enter_readonly_authorizer()?
     let query_res = try {
         Result<(Vec<str>, Vec<gymclaw.db.sqlite.Row>), gymclaw.error.Error>.Ok(qdb.query_with_names(raw_sql, [])?)
     } catch {
         e => Result<(Vec<str>, Vec<gymclaw.db.sqlite.Row>), gymclaw.error.Error>.Err(e)
     }
+    gymclaw.db.sqlite.ReadonlyAuthorizerGuard.release(move auth_guard)
 
     let (columns, rows) = match query_res {
         .Ok(pair) => pair
         .Err(e) => {
             let msg = e.message()
             if msg.contains("no such ") {
-                qdb.clear_authorizer()
                 let hint = schema_hint(qdb, raw_sql)?
                 fail gymclaw.error.domain("SQL_SCHEMA", "$msg. $hint")
             }

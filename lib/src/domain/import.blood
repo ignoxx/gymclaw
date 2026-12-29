@@ -162,78 +162,42 @@ priv fn eq_icase(a: str, b: str) -> bool {
     std.text.ascii_lower_str(a) == std.text.ascii_lower_str(b)
 }
 
-/// RFC 4180 records: quoted fields may hold the delimiter, doubled quotes and newlines.
-/// Delimiter is ',' or ';', whichever the header line has more of.
-priv fn records(raw_text: str) -> Vec<Vec<str>> {
-    let text = if raw_text.starts_with("\u{feff}") {
-        raw_text[3..raw_text.len()]
-    } else {
-        raw_text
-    }
-    let header_end = try {
-        text.find("\n")?
-    } catch {
-        _ => text.len()
-    }
-    let header = text[0..header_end]
+/// RFC 4180 records via Blood's `csv` package: quoted fields may hold the delimiter, doubled
+/// quotes and newlines. Delimiter is ',' or ';', whichever the header line has more of.
+priv fn records(raw_text: str) -> Vec<Vec<str>> fails { gymclaw.error.Error } {
+    let raw_bytes = std.bytes.of_str(raw_text)
+    let bom = csv.bom_len(raw_bytes.view_of())
+    let data = raw_bytes.view_of()[bom..raw_bytes.len()]
     let semis: u64 = 0
     let commas: u64 = 0
-    for i in 0..header.len() {
-        let b = header.byte(i)
+    for i in 0..data.len {
+        let b = data[i]
+        if b == '\n' { break }
         if b == ';' { semis += 1 }
         else if b == ',' { commas += 1 }
     }
     let delim: u8 = if semis > commas { ';' } else { ',' }
-
+    let opts = csv.Options { delimiter: delim, track_lines: false }
     let rows: Vec<Vec<str>> = []
-    let row: Vec<str> = []
-    let field = std.bytes.Bytes.new()
-    let quoted = false
-    let i: u64 = 0
-    let n = text.len()
-    while i < n {
-        let b = text.byte(i)
-        if b == '"' && quoted && i + 1 < n && text.byte(i + 1) == '"' {
-            field.push_byte('"')
-            i += 2
-        } else if b == '"' {
-            quoted = !quoted
-            i += 1
-        } else if b == '\r' && !quoted {
-            i += 1
-        } else if b == '\n' && !quoted {
-            row.push(field.to_str() catch { _ => "" })
-            field.clear()
-            rows.push(std.mem.take(mut row))
-            i += 1
-        } else if b == delim && !quoted {
-            row.push(field.to_str() catch { _ => "" })
-            field.clear()
-            i += 1
-        } else {
-            field.push_byte(b)
-            i += 1
-        }
-    }
-    if !field.is_empty() || !row.is_empty() {
-        row.push(field.to_str() catch { _ => "" })
-        rows.push(move row)
-    }
-    let filtered: Vec<Vec<str>> = []
-    for ri in 0..rows.len() {
-        let r = rows[ri]
-        let any_non_empty = for fi in 0..r.len() {
-            if !r[fi].trim().is_empty() {
-                break true
+    try {
+        csv.for_each_record(data, opts, { _row, rec =>
+            let fields: Vec<str> = Vec.with_capacity(rec.len())
+            let any_non_empty = false
+            for fi in 0..rec.len() {
+                let s = try { std.text.from_utf8_slice(rec.field(fi))? } catch { _ => "" }
+                if !s.trim().is_empty() {
+                    any_non_empty = true
+                }
+                fields.push(move s)
             }
-        } else {
-            false
-        }
-        if any_non_empty {
-            filtered.push(r.clone())
-        }
+            if any_non_empty {
+                rows.push(move fields)
+            }
+        })?
+    } catch {
+        e => fail gymclaw.error.domain("IMPORT_INVALID", "Malformed CSV: $e")
     }
-    filtered
+    rows
 }
 
 /// "1h 5m", "45m", "30s" -> seconds.
@@ -395,7 +359,7 @@ pub fn parse_csv(
     unit: Option<Unit>,
     zone: time.TimeZone,
 ) -> History fails { gymclaw.error.Error } {
-    let rows = records(text)
+    let rows = records(text)?
     if rows.is_empty() {
         fail gymclaw.error.domain("IMPORT_EMPTY", "The file is empty")
     }
@@ -1319,13 +1283,15 @@ pub fn import(
     }?
 }
 
-priv fn csv_quote(text: str) -> str {
-    if text.contains(",") || text.contains("\"") || text.contains("\n") {
-        let escaped = text.replace("\"", "\"\"")
-        "\"$escaped\""
-    } else {
-        text.clone()
+priv fn write_csv_row(mut out: std.bytes.Bytes, fields: [str], opts: csv.Options) {
+    for i in 0..fields.len() {
+        if i > 0 {
+            out.push_byte(opts.delimiter)
+        }
+        let bytes = std.bytes.of_str(fields[i])
+        csv.write_field(mut out, bytes.view_of(), opts)
     }
+    out.push_byte('\n')
 }
 
 priv fn pad2(n: i64) -> str {
@@ -1342,7 +1308,13 @@ pub fn export_csv(
     db: gymclaw.db.sqlite.Connection,
 ) -> str needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let zone = gymclaw.domain.profile.get_profile(db)?.tz()
-    let out = "Date,Workout Name,Duration,Exercise Name,Set Order,Weight,Reps,Distance,Seconds,Notes,Workout Notes,RPE\n"
+    let opts = csv.Options.rfc4180()
+    let out = std.bytes.Bytes.new()
+    write_csv_row(
+        mut out,
+        ["Date", "Workout Name", "Duration", "Exercise Name", "Set Order", "Weight", "Reps", "Distance", "Seconds", "Notes", "Workout Notes", "RPE"],
+        opts,
+    )
     let w_rows = db.query(
         "SELECT id, started_at, template_snapshot, actual_duration_seconds FROM workout_session WHERE status = 'PLAN_UPDATED' AND started_at IS NOT NULL ORDER BY started_at",
         [],
@@ -1382,11 +1354,15 @@ pub fn export_csv(
                     .None => "0"
                 }
                 let w_str = gymclaw.domain.templates.format_g(weight)
-                out.push("$date,${csv_quote(title)},$length,${csv_quote(ename)},$order,$w_str,$reps,$dist_km,$secs,,,\n")
+                write_csv_row(
+                    mut out,
+                    [date.clone(), title.clone(), length.clone(), ename.clone(), order, w_str, "$reps", dist_km, "$secs", "", "", ""],
+                    opts,
+                )
             }
         }
     }
-    out
+    out.to_str() catch { _ => "" }
 }
 
 priv const STRONG_SAMPLE: str = "Date;Workout Name;Duration;Exercise Name;Set Order;Weight;Reps;Distance;Seconds;Notes;Workout Notes;RPE\n\"2026-03-02 18:00:00\";\"Push, heavy\";\"1h 5m\";\"Bench Press (Barbell)\";\"W\";\"40\";\"10\";\"0\";\"0\";\"\";\"\";\"\"\n\"2026-03-02 18:00:00\";\"Push, heavy\";\"1h 5m\";\"Bench Press (Barbell)\";\"1\";\"80\";\"8\";\"0\";\"0\";\"\";\"\";\"\"\n\"2026-03-02 18:00:00\";\"Push, heavy\";\"1h 5m\";\"Bench Press (Barbell)\";\"Rest Timer\";\"0\";\"0\";\"0\";\"90\";\"\";\"\";\"\"\n\"2026-03-02 18:00:00\";\"Push, heavy\";\"1h 5m\";\"Bench Press (Barbell)\";\"2\";\"82.5\";\"8\";\"0\";\"0\";\"\";\"\";\"\"\n\"2026-03-02 18:00:00\";\"Push, heavy\";\"1h 5m\";\"Cable Thing\";\"1\";\"30\";\"12\";\"0\";\"0\";\"\";\"\";\"\"\n\"2026-03-05 07:30:00\";\"Push, heavy\";\"45m\";\"Bench Press (Barbell)\";\"1\";\"85\";\"6\";\"0\";\"0\";\"\";\"\";\"\"\n\"2026-03-05 07:30:00\";\"Push, heavy\";\"45m\";\"Rowing (Machine)\";\"1\";\"0\";\"0\";\"2\";\"600\";\"\";\"\";\"\"\n"
@@ -1396,6 +1372,8 @@ priv const HEVY_SAMPLE: str = "\"title\",\"start_time\",\"end_time\",\"descripti
 test "strong and hevy exports parse to sets in kg" {
     let utc = time.TimeZone.utc()
     let strong = parse_csv(STRONG_SAMPLE, .None, utc)?
+    let bom_strong = parse_csv("\u{feff}$STRONG_SAMPLE", .None, utc)?
+    assert bom_strong == strong
     assert strong.format == Format.Strong
     assert strong.workouts.len() == 2
     assert strong.unit_unknown

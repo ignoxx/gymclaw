@@ -184,82 +184,134 @@ priv fn read_stdin_str() -> str needs { std.sys.Stdio } fails { gymclaw.error.Er
     }
 }
 
-priv fn usage_text() -> str {
-    """
-gymclaw - Private Telegram gym coach (Blood runtime)
-
-Usage: gymclaw <COMMAND> [ARGS]
-
-Commands:
-  serve                              Run the bot (Telegram, agent, scheduler, outbox)
-  migrate                            Create or upgrade the database schema
-  call <TOOL> [ARGS] [--now TS] [--request-id ID]
-  tools                              List tools with their argument schemas
-  backup [DEST]                      Consistent copy of the database
-  replay --at TS [--db PATH] [--key KEY] [--model M] [--provider P]
-  rewind <RUN> [--db PATH] [--turns DIR]
-  eval [--key KEY] [--model M] [--provider P] [--filter SUB]
-  export [PATH]                      Export logged sets as Strong/Hevy CSV
-  illustrations missing              List exercises missing illustrations
-  dashboard [--addr A] [--allowed-host H]
-  doctor                             Verify environment, DB, Telegram and OpenRouter
-  crowd-test                         Test configured gym crowd source once
-  crowd-reset                        Clear bound gym crowd source
-"""
+/// Subcommands for `gymclaw illustrations`.
+@derive(Copy, cli.Command)
+priv enum IllustrationsCmd {
+    /// List exercises missing illustrations
+    Missing,
 }
 
-priv fn opt_flag(args: [str], name: str) -> Option<str> {
-    let i: u64 = 0
-    let prefix = "$name="
-    while i < args.len() {
-        let a = args[i]
-        if a == name && i + 1 < args.len() {
-            return .Some(args[i + 1].clone())
-        }
-        if a.starts_with(prefix) {
-            return .Some(a[prefix.len()..a.len()].clone())
-        }
-        i += 1
+/// Private Telegram gym coach (Blood runtime)
+@derive(cli.Command)
+@cli.Command(name: "gymclaw", about: "Private Telegram gym coach (Blood runtime)")
+priv enum Cli {
+    /// Run the bot (Telegram, agent, scheduler, outbox)
+    Serve,
+    /// Create or upgrade the database schema
+    Migrate,
+    /// Call a tool with optional JSON arguments
+    Call {
+        /// Tool name
+        @cli.Command(positional: true, value_name: "TOOL")
+        tool: str,
+        /// JSON object arguments, or "-" to read from stdin
+        @cli.Command(positional: true, value_name: "ARGS")
+        args: Option<str> = .None,
+        /// Override current timestamp (ISO-8601)
+        @cli.Command(value_name: "TS")
+        now: Option<str> = .None,
+        /// Override request id
+        @cli.Command(value_name: "ID")
+        request_id: Option<str> = .None,
+    },
+    /// List tools with their argument schemas
+    Tools,
+    /// Consistent copy of the database
+    Backup {
+        /// Destination database path
+        @cli.Command(positional: true, value_name: "DEST")
+        dest: Option<str> = .None,
+    },
+    /// Replay a turn at a specific timestamp
+    Replay {
+        /// Replay timestamp (ISO-8601)
+        @cli.Command(value_name: "TS")
+        at: str,
+        /// Database path
+        @cli.Command(value_name: "PATH")
+        db: Option<str> = .None,
+        /// OpenRouter API key
+        @cli.Command(value_name: "KEY")
+        key: Option<str> = .None,
+        /// Model identifier
+        @cli.Command(value_name: "M")
+        model: Option<str> = .None,
+        /// Provider routing override
+        @cli.Command(value_name: "P")
+        provider: Option<str> = .None,
+    },
+    /// Rewind tool calls from a recorded run
+    Rewind {
+        /// Run identifier to rewind
+        @cli.Command(positional: true, value_name: "RUN")
+        run: str,
+        /// Database path
+        @cli.Command(value_name: "PATH")
+        db: Option<str> = .None,
+        /// Turn log directory
+        @cli.Command(value_name: "DIR")
+        turns: Option<str> = .None,
+    },
+    /// Run the agent evaluation suite
+    Eval {
+        /// OpenRouter API key
+        @cli.Command(value_name: "KEY")
+        key: Option<str> = .None,
+        /// Model identifier
+        @cli.Command(value_name: "M")
+        model: Option<str> = .None,
+        /// Provider routing override
+        @cli.Command(value_name: "P")
+        provider: Option<str> = .None,
+        /// Substring filter for eval cases
+        @cli.Command(value_name: "SUB")
+        filter: Option<str> = .None,
+    },
+    /// Export logged sets as Strong/Hevy CSV
+    Export {
+        /// Destination CSV path (writes to stdout if omitted)
+        @cli.Command(positional: true, value_name: "PATH")
+        path: Option<str> = .None,
+    },
+    /// Inspect exercise illustrations
+    Illustrations(IllustrationsCmd),
+    /// Serve the web dashboard
+    Dashboard {
+        /// Listen address
+        @cli.Command(value_name: "A")
+        addr: str = "127.0.0.1:8766",
+        /// Allowed Host header value
+        @cli.Command(value_name: "H")
+        allowed_host: str = "gymclaw.localhost",
+    },
+    /// Verify environment, DB, Telegram and OpenRouter
+    Doctor,
+    /// Test configured gym crowd source once
+    CrowdTest,
+    /// Clear bound gym crowd source
+    CrowdReset,
+    /// Print help message
+    @cli.Command(hidden: true)
+    Help,
+}
+
+priv fn report_usage(move u: cli.Usage) -> u8 needs { std.sys.Stdio } {
+    if u.kind is .Error { err: .MissingSubcommand { cmd } } && cmd == cli.ROOT_CMD {
+        write_stdout(cli.help(cli.describe<Cli>("gymclaw"), cli.ROOT_CMD, .Short))
+        return 0u8
     }
-    .None
+    cli.report(u)
 }
 
-priv fn positional_args(args: [str], value_flags: [str]) -> Vec<str> {
-    let out: Vec<str> = []
-    let i: u64 = 0
-    while i < args.len() {
-        let a = args[i]
-        let is_val_flag = for f in value_flags {
-            if a == f {
-                break true
-            }
-        } else {
-            false
-        }
-        if is_val_flag {
-            i += 2
-        } else if a.starts_with("--") {
-            i += 1
-        } else {
-            out.push(a.clone())
-            i += 1
-        }
-    }
-    out
-}
-
-priv fn cmd_call(sub_args: [str]) -> str needs {
+priv fn cmd_call(
+    tool: str,
+    raw_args: Option<str>,
+    now_flag: Option<str>,
+    req_flag: Option<str>,
+) -> str needs {
     std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio,
     gymclaw.db.sqlite.Sqlite3,
 } fails { gymclaw.error.Error } {
-    let pos = positional_args(sub_args, ["--now", "--request-id"])
-    if pos.is_empty() {
-        fail gymclaw.error.domain("USAGE", "usage: gymclaw call <tool> [args] [--now TS] [--request-id ID]")
-    }
-    let tool = pos[0]
-    let raw_args: Option<str> = if pos.len() >= 2 { .Some(pos[1].clone()) } else { .None }
-    let now_flag = opt_flag(sub_args, "--now")
-    let req_flag = opt_flag(sub_args, "--request-id")
 
     let (data_dir, db_path) = gymclaw.config.paths()
     let conn = gymclaw.db.open(db_path)?
@@ -412,19 +464,17 @@ priv fn cmd_serve() needs {
     gymclaw.runtime.serve_from_env()?
 }
 
-priv fn dispatch(args: [str]) -> u8 needs {
+priv fn dispatch(cmd: Cli) -> u8 needs {
     http.Client, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs,
     std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio,
     gymclaw.db.sqlite.Sqlite3, gymclaw.agent.turnlog.SqliteSession, gymclaw.providers.photo.LibHeif,
 } {
-    if args.is_empty() || args[0] == "-h" || args[0] == "--help" || args[0] == "help" {
-        write_stdout(usage_text())
+    if cmd is .Help {
+        write_stdout(cli.help(cli.describe<Cli>("gymclaw"), cli.ROOT_CMD, .Short))
         return 0u8
     }
-    let cmd = args[0]
-    let rest = args[1..args.len()]
 
-    if cmd == "doctor" {
+    if cmd is .Doctor {
         let report = cmd_doctor()
         let ok = report.ok
         print_json_str(std.json.encode(report))
@@ -433,19 +483,21 @@ priv fn dispatch(args: [str]) -> u8 needs {
 
     let outcome: Option<str> = try {
         match cmd {
-            "serve" => {
+            .Help => Option<str>.None
+            .Doctor => Option<str>.None
+            .Serve => {
                 cmd_serve()?
                 Option<str>.None
             }
-            "migrate" => {
+            .Migrate => {
                 let (_, path) = gymclaw.config.paths()
                 let conn = gymclaw.db.open(path)?
                 defer conn.close()
                 gymclaw.db.migrate(conn)?
                 .Some(std.json.encode(OkDto { ok: true }))
             }
-            "call" => .Some(cmd_call(rest)?)
-            "tools" => {
+            .Call { tool, args, now, request_id } => .Some(cmd_call(tool, args, now, request_id)?)
+            .Tools => {
                 let listed = gymclaw.tools.all()
                 let arr: Vec<ToolDescDto> = [ToolDescDto {
                     name: t.name.clone(),
@@ -454,36 +506,32 @@ priv fn dispatch(args: [str]) -> u8 needs {
                 } for t in listed]
                 .Some(std.json.encode(arr))
             }
-            "backup" => {
+            .Backup { dest: dest_arg } => {
                 let (data_dir, path) = gymclaw.config.paths()
-                let pos = positional_args(rest, [])
-                let dest = if !pos.is_empty() {
-                    pos[0].clone()
-                } else {
-                    let secs = gymclaw.time.Ts.now().unix_secs()
-                    std.path.join(std.path.join(data_dir, "backups"), "manual-$secs.db")
+                let dest = match dest_arg {
+                    .Some(d) => d.clone()
+                    .None => {
+                        let secs = gymclaw.time.Ts.now().unix_secs()
+                        std.path.join(std.path.join(data_dir, "backups"), "manual-$secs.db")
+                    }
                 }
                 let conn = gymclaw.db.open(path)?
                 defer conn.close()
                 gymclaw.db.snapshot(conn, dest)?
                 .Some(std.json.encode(OkPathDto { ok: true, path: dest }))
             }
-            "replay" => {
-                let db_path = opt_flag(rest, "--db") ?? gymclaw.config.paths().1
-                let key = match opt_flag(rest, "--key") {
+            .Replay { at, db: db_arg, key: key_arg, model: model_arg, provider: provider_arg } => {
+                let db_path = db_arg ?? gymclaw.config.paths().1
+                let key = match key_arg {
                     .Some(k) => k
                     .None => match gymclaw.config.openrouter_key() {
                         .Some(k) => k
                         .None => fail gymclaw.error.domain("CONFIG", "OPENROUTER_API_KEY or --key is required")
                     }
                 }
-                let at = match opt_flag(rest, "--at") {
-                    .Some(a) => a
-                    .None => fail gymclaw.error.domain("USAGE", "--at <ISO8601> is required")
-                }
-                let model = opt_flag(rest, "--model") ?? gymclaw.config.model()
-                let provider: Option<str> = match opt_flag(rest, "--provider") {
-                    .Some(p) => .Some(p)
+                let model = model_arg ?? gymclaw.config.model()
+                let provider: Option<str> = match provider_arg {
+                    .Some(p) => .Some(p.clone())
                     .None => gymclaw.config.provider()
                 }
                 let conn = gymclaw.db.open(db_path)?
@@ -528,14 +576,9 @@ priv fn dispatch(args: [str]) -> u8 needs {
                     saved: out.actions,
                 }))
             }
-            "rewind" => {
-                let pos = positional_args(rest, ["--db", "--turns"])
-                if pos.is_empty() {
-                    fail gymclaw.error.domain("USAGE", "usage: gymclaw rewind <run> [--db PATH] [--turns DIR]")
-                }
-                let run_id = pos[0].clone()
-                let db_path = opt_flag(rest, "--db") ?? gymclaw.config.paths().1
-                let turns_dir = match opt_flag(rest, "--turns") {
+            .Rewind { run: run_id, db: db_arg, turns: turns_arg } => {
+                let db_path = db_arg ?? gymclaw.config.paths().1
+                let turns_dir = match turns_arg {
                     .Some(d) => d
                     .None => std.sys.Env.var("GYMCLAW_TURN_LOG_DIR") ?? "data/turns"
                 }
@@ -545,24 +588,23 @@ priv fn dispatch(args: [str]) -> u8 needs {
                 let undone = gymclaw.agent.turnlog.rewind(conn, events, run_id)?
                 .Some(std.json.encode(RewindOutDto {
                     ok: true,
-                    run: run_id,
+                    run: run_id.clone(),
                     tool_calls_undone: undone.to_i64(),
                 }))
             }
-            "eval" => {
-                let key = match opt_flag(rest, "--key") {
+            .Eval { key: key_arg, model: model_arg, provider: provider_arg, filter } => {
+                let key = match key_arg {
                     .Some(k) => k
                     .None => match gymclaw.config.openrouter_key() {
                         .Some(k) => k
                         .None => fail gymclaw.error.domain("CONFIG", "OPENROUTER_API_KEY or --key is required")
                     }
                 }
-                let model = opt_flag(rest, "--model") ?? gymclaw.config.model()
-                let provider: Option<str> = match opt_flag(rest, "--provider") {
-                    .Some(p) => .Some(p)
+                let model = model_arg ?? gymclaw.config.model()
+                let provider: Option<str> = match provider_arg {
+                    .Some(p) => .Some(p.clone())
                     .None => gymclaw.config.provider()
                 }
-                let filter = opt_flag(rest, "--filter")
                 let or_client = gymclaw.agent.openrouter.OpenRouter.new(key, provider)
                 let results = provide { gymclaw.agent.openrouter.OpenRouterChat(or_client) } {
                     gymclaw.agent.eval.run_suite(model, filter)?
@@ -587,45 +629,45 @@ priv fn dispatch(args: [str]) -> u8 needs {
                 print_json_str(std.json.encode(report))
                 return if ok { 0u8 } else { 1u8 }
             }
-            "export" => {
+            .Export { path: path_arg } => {
                 let (_, db_path) = gymclaw.config.paths()
                 let conn = gymclaw.db.open(db_path)?
                 defer conn.close()
                 let csv = gymclaw.domain.import.export_csv(conn)?
-                let pos = positional_args(rest, [])
-                if !pos.is_empty() {
-                    let dest = pos[0].clone()
-                    try {
-                        std.sys.write_text(dest, csv)?
-                    } catch {
-                        e => fail gymclaw.error.io_err("write $dest failed: $e")
+                match path_arg {
+                    .Some(dest) => {
+                        try {
+                            std.sys.write_text(dest, csv)?
+                        } catch {
+                            e => fail gymclaw.error.io_err("write $dest failed: $e")
+                        }
+                        .Some(std.json.encode(OkPathDto { ok: true, path: dest.clone() }))
                     }
-                    .Some(std.json.encode(OkPathDto { ok: true, path: dest }))
-                } else {
-                    write_stdout(csv)
-                    .None
+                    .None => {
+                        write_stdout(csv)
+                        .None
+                    }
                 }
             }
-            "illustrations" => {
-                if rest.is_empty() || rest[0] != "missing" {
-                    fail gymclaw.error.domain("USAGE", "usage: gymclaw illustrations missing")
+            .Illustrations(sub) => {
+                match sub {
+                    .Missing => {
+                        let (_, db_path) = gymclaw.config.paths()
+                        let conn = gymclaw.db.open(db_path)?
+                        defer conn.close()
+                        let miss = gymclaw.domain.illustrations.missing(conn)?
+                        let arr: Vec<MissingIllustrationDto> = [MissingIllustrationDto {
+                            exercise_id: m.exercise_id.clone(),
+                            name: m.name.clone(),
+                            in_plan: m.in_plan,
+                            logged_sets: m.logged_sets,
+                            stand_in: m.stand_in.clone(),
+                        } for m in miss]
+                        .Some(std.json.encode(arr))
+                    }
                 }
-                let (_, db_path) = gymclaw.config.paths()
-                let conn = gymclaw.db.open(db_path)?
-                defer conn.close()
-                let miss = gymclaw.domain.illustrations.missing(conn)?
-                let arr: Vec<MissingIllustrationDto> = [MissingIllustrationDto {
-                    exercise_id: m.exercise_id.clone(),
-                    name: m.name.clone(),
-                    in_plan: m.in_plan,
-                    logged_sets: m.logged_sets,
-                    stand_in: m.stand_in.clone(),
-                } for m in miss]
-                .Some(std.json.encode(arr))
             }
-            "dashboard" => {
-                let addr = opt_flag(rest, "--addr") ?? "127.0.0.1:8766"
-                let allowed = opt_flag(rest, "--allowed-host") ?? "gymclaw.localhost"
+            .Dashboard { addr, allowed_host } => {
                 let auth: Option<gymclaw.web.WebAuth> = match gymclaw.config.telegram_token() {
                     .Some(bot_token) => {
                         let owner_id = gymclaw.config.owner_id()?
@@ -635,15 +677,15 @@ priv fn dispatch(args: [str]) -> u8 needs {
                 }
                 let (data_dir, db_path) = gymclaw.config.paths()
                 gymclaw.web.serve(gymclaw.web.ServeConfig {
-                    addr,
-                    allowed_host: allowed,
+                    addr: addr.clone(),
+                    allowed_host: allowed_host.clone(),
                     db_path,
                     data_dir,
                     auth,
                 })?
                 .None
             }
-            "crowd-test" => {
+            .CrowdTest => {
                 let prov = gymclaw.providers.crowd.from_environment()?
                 let reading = prov.get_reading()?
                 let fresh: Option<i64> = match reading.freshness_seconds {
@@ -657,7 +699,7 @@ priv fn dispatch(args: [str]) -> u8 needs {
                     freshness_seconds: fresh,
                 }))
             }
-            "crowd-reset" => {
+            .CrowdReset => {
                 let (_, path) = gymclaw.config.paths()
                 let conn = gymclaw.db.open(path)?
                 defer conn.close()
@@ -666,7 +708,6 @@ priv fn dispatch(args: [str]) -> u8 needs {
                 }?
                 .Some(std.json.encode(CrowdResetDto { ok: true, cleared }))
             }
-            _ => fail gymclaw.error.domain("USAGE", "Unknown command: $cmd")
         }
     } catch {
         e => {
@@ -693,20 +734,149 @@ pub fn main() -> u8 {
     } {
         let proxy_env = gymclaw.providers.proxy.ProxyEnv.from_env()
         provide { gymclaw.providers.proxy.EnvProxy(proxy_env) } {
-            let args = std.os.args()
-            dispatch(args.view_of())
+            let cmd = try {
+                cli.try_parse_env_as<Cli>("gymclaw", "")?
+            } catch {
+                u => return report_usage(u),
+            }
+            dispatch(cmd)
         }
     }
 }
 
 test "cli arg parsing and tools subcommand" {
-    let args: Vec<str> = ["--now", "2026-10-16T12:00", "get_week", "{\"week\":\"2026-10-12\"}", "--request-id=req1"]
-    assert opt_flag(args.view_of(), "--now") == .Some("2026-10-16T12:00")
-    assert opt_flag(args.view_of(), "--request-id") == .Some("req1")
-    let pos = positional_args(args.view_of(), ["--now", "--request-id"])
-    assert pos.len() == 2
-    assert pos[0] == "get_week"
-    assert pos[1] == "{\"week\":\"2026-10-12\"}"
+    let call_cmd = cli.parse<Cli>(["call", "--now", "2026-10-16T12:00", "get_week", "{\"week\":\"2026-10-12\"}", "--request-id=req1"])?
+    assert call_cmd is .Call {
+        tool: "get_week",
+        args: .Some("{\"week\":\"2026-10-12\"}"),
+        now: .Some("2026-10-16T12:00"),
+        request_id: .Some("req1"),
+    }
+
+    let call_stdin = cli.parse<Cli>(["call", "personal_calendar_connect", "-"])?
+    assert call_stdin is .Call {
+        tool: "personal_calendar_connect",
+        args: .Some("-"),
+        now: .None,
+        request_id: .None,
+    }
+
+    let call_flag_only = cli.parse<Cli>(["call", "get_week", "--request-id=req2"])?
+    assert call_flag_only is .Call {
+        tool: "get_week",
+        args: .None,
+        now: .None,
+        request_id: .Some("req2"),
+    }
+
+    let replay_cmd = cli.parse<Cli>(["replay", "--at", "2026-10-16T12:00", "--db", "/tmp/g.db", "--key", "k", "--model", "m", "--provider", "p"])?
+    assert replay_cmd is .Replay {
+        at: "2026-10-16T12:00",
+        db: .Some("/tmp/g.db"),
+        key: .Some("k"),
+        model: .Some("m"),
+        provider: .Some("p"),
+    }
+
+    let rewind_cmd = cli.parse<Cli>(["rewind", "run-1", "--db", "/tmp/g.db", "--turns", "/tmp/turns"])?
+    assert rewind_cmd is .Rewind {
+        run: "run-1",
+        db: .Some("/tmp/g.db"),
+        turns: .Some("/tmp/turns"),
+    }
+
+    let eval_cmd = cli.parse<Cli>(["eval", "--key", "k", "--model", "m", "--provider", "p", "--filter", "smoke"])?
+    assert eval_cmd is .Eval {
+        key: .Some("k"),
+        model: .Some("m"),
+        provider: .Some("p"),
+        filter: .Some("smoke"),
+    }
+
+    let backup_default = cli.parse<Cli>(["backup"])?
+    assert backup_default is .Backup { dest: .None }
+    let backup_dest = cli.parse<Cli>(["backup", "/tmp/b.db"])?
+    assert backup_dest is .Backup { dest: .Some("/tmp/b.db") }
+
+    let export_stdout = cli.parse<Cli>(["export"])?
+    assert export_stdout is .Export { path: .None }
+    let export_file = cli.parse<Cli>(["export", "/tmp/out.csv"])?
+    assert export_file is .Export { path: .Some("/tmp/out.csv") }
+
+    let illus = cli.parse<Cli>(["illustrations", "missing"])?
+    assert illus is .Illustrations(.Missing)
+
+    let dash_default = cli.parse<Cli>(["dashboard"])?
+    assert dash_default is .Dashboard { addr: "127.0.0.1:8766", allowed_host: "gymclaw.localhost" }
+    let dash_custom = cli.parse<Cli>(["dashboard", "--addr", "0.0.0.0:9000", "--allowed-host", "example.com"])?
+    assert dash_custom is .Dashboard { addr: "0.0.0.0:9000", allowed_host: "example.com" }
+
+    assert cli.parse<Cli>(["serve"])? is .Serve
+    assert cli.parse<Cli>(["migrate"])? is .Migrate
+    assert cli.parse<Cli>(["tools"])? is .Tools
+    assert cli.parse<Cli>(["doctor"])? is .Doctor
+    assert cli.parse<Cli>(["crowd-test"])? is .CrowdTest
+    assert cli.parse<Cli>(["crowd-reset"])? is .CrowdReset
+    assert cli.parse<Cli>(["help"])? is .Help
+
+    let help_code = provide { std.sys.Stdio.Capture } {
+        try {
+            let _ = cli.parse<Cli>(["--help"])?
+            99u8
+        } catch {
+            u => report_usage(u)
+        }
+    }
+    assert help_code == 0u8
+
+    let empty_code = provide { std.sys.Stdio.Capture } {
+        try {
+            let _ = cli.parse<Cli>([])?
+            99u8
+        } catch {
+            u => report_usage(u)
+        }
+    }
+    assert empty_code == 0u8
+
+    let err_code = provide { std.sys.Stdio.Capture } {
+        try {
+            let _ = cli.parse<Cli>(["nonexistent"])?
+            99u8
+        } catch {
+            u => report_usage(u)
+        }
+    }
+    assert err_code == 2u8
+
+    let short_help_code = provide { std.sys.Stdio.Capture } {
+        try {
+            let _ = cli.parse<Cli>(["-h"])?
+            99u8
+        } catch {
+            u => report_usage(u)
+        }
+    }
+    assert short_help_code == 0u8
+
+    let bad_cases: Vec<Vec<str>> = [
+        ["call"],
+        ["replay"],
+        ["rewind"],
+        ["illustrations"],
+        ["illustrations", "unknown"],
+    ]
+    for bad_args in bad_cases {
+        let code = provide { std.sys.Stdio.Capture } {
+            try {
+                let _ = cli.parse<Cli>(bad_args)?
+                99u8
+            } catch {
+                u => report_usage(u)
+            }
+        }
+        assert code == 2u8
+    }
 
     // Verify omit_empty preserves Some(false) and Some(0) while omitting None.
     let db_ok_json = std.json.encode(DoctorDbDto {

@@ -215,6 +215,11 @@ priv fn db_errmsg(handle: u64) -> str needs { Sqlite3 } {
     try { c.to_str()? } catch { _ => "sqlite error" }
 }
 
+/// Compile-time linear guard proving the SQLite read-only authorizer is cleared on every exit path.
+pub linear struct ReadonlyAuthorizerGuard {
+    priv handle: u64
+}
+
 /// Install the SQLite engine-level read-only authorizer (blocks writes, blocks `personal_calendar_state`,
 /// and returns `SQLITE_IGNORE` for `user_profile.ics_token` even through `SELECT *` or CTE renames).
 pub fn Connection.set_readonly_authorizer(c: Connection) needs { Sqlite3 } fails { gymclaw.error.Error } {
@@ -226,6 +231,19 @@ pub fn Connection.set_readonly_authorizer(c: Connection) needs { Sqlite3 } fails
 
 pub fn Connection.clear_authorizer(c: Connection) needs { Sqlite3 } {
     let _ = Sqlite3.clear_authorizer(c.handle)
+}
+
+/// Install the SQLite engine-level read-only authorizer and return a linear guard that must be
+/// consumed via `ReadonlyAuthorizerGuard.release(move g)`.
+pub fn Connection.enter_readonly_authorizer(c: Connection) -> ReadonlyAuthorizerGuard needs { Sqlite3 } fails { gymclaw.error.Error } {
+    c.set_readonly_authorizer()?
+    ReadonlyAuthorizerGuard { handle: c.handle }
+}
+
+/// Consume the linear guard and clear the SQLite authorizer on the connection.
+pub fn ReadonlyAuthorizerGuard.release(move g: ReadonlyAuthorizerGuard) needs { Sqlite3 } {
+    let ReadonlyAuthorizerGuard { handle } = move g
+    let _ = Sqlite3.clear_authorizer(handle)
 }
 
 pub fn Connection.open_flags(path: str, flags: i32) -> Connection needs { Sqlite3 } fails { gymclaw.error.Error } {
@@ -465,5 +483,24 @@ test "sqlite wrapper executes full gymclaw schema and lift_history view" {
         assert conn.query_i64("SELECT count(*) FROM lift_history", [])? == 0
         let n = conn.query_i64("SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'", [])?
         assert n == 25
+    }
+}
+
+test "ReadonlyAuthorizerGuard blocks writes while held and restores writes on release" {
+    provide { Sqlite3 } {
+        let conn = Connection.open_memory()?
+        defer conn.close()
+        conn.execute_batch("CREATE TABLE t (x INTEGER);")?
+        let guard = conn.enter_readonly_authorizer()?
+        let blocked = try {
+            let _ = conn.execute("INSERT INTO t (x) VALUES (1)", [])?
+            false
+        } catch {
+            _ => true
+        }
+        ReadonlyAuthorizerGuard.release(move guard)
+        assert blocked
+        assert conn.execute("INSERT INTO t (x) VALUES (1)", [])? == 1
+        assert conn.query_i64("SELECT count(*) FROM t", [])? == 1
     }
 }
