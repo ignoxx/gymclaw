@@ -51,7 +51,7 @@ jobs:
           blood check --frozen
           blood lint --frozen
           blood test --frozen
-          blood build --frozen -o gymclaw
+          blood build --frozen gymclaw_cli.main -o gymclaw
 
   docker:
     runs-on: ubuntu-24.04

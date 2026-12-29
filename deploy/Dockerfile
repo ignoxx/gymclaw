@@ -25,14 +25,17 @@ RUN set -eu; \
 ENV PATH="/opt/blood:${PATH}"
 
 WORKDIR /src
-COPY package.blood package.lock ./
+COPY workspace.blood package.lock ./
+COPY lib/package.blood ./lib/package.blood
+COPY cli/package.blood ./cli/package.blood
 RUN blood pkg fetch
 
-COPY src ./src
+COPY lib ./lib
+COPY cli ./cli
 COPY web ./web
 ARG GYMCLAW_COMMIT=dev
-RUN printf '/// Build metadata stamped at compile time (`GYMCLAW_COMMIT` in Docker/CI).\nnamespace gymclaw.build_info\n\npub const COMMIT: str = "%s"\n' "${GYMCLAW_COMMIT}" > src/build_info.blood \
-    && BLOOD_CPU=generic blood build --frozen -o /usr/local/bin/gymclaw
+RUN printf '/// Build metadata stamped at compile time (`GYMCLAW_COMMIT` in Docker/CI).\nnamespace gymclaw.build_info\n\npub const COMMIT: str = "%s"\n' "${GYMCLAW_COMMIT}" > lib/src/build_info.blood \
+    && BLOOD_CPU=generic blood build --frozen gymclaw_cli.main -o /usr/local/bin/gymclaw
 
 FROM debian:trixie-slim
 RUN apt-get update && apt-get install -y --no-install-recommends \

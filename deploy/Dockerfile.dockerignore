@@ -1,9 +1,10 @@
 # Build context for deploy/Dockerfile (BuildKit prefers this over the root .dockerignore).
 *
-!package.blood
+!workspace.blood
 !package.lock
 !blood-lint.json
-!src
+!lib
+!cli
 !web
 !assets/workout-guide
 !deploy/entrypoint.sh
