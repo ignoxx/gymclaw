@@ -369,271 +369,85 @@ pub fn run_personal_calendar(
     }
 }
 
-priv fn editable_status_schema(desc: str) -> std.json.Value {
-    gymclaw.json_util.obj_val([
-        ("type", gymclaw.json_util.str_val("string")),
-        ("enum", gymclaw.json_util.list_val([
-            gymclaw.json_util.str_val("TENTATIVE"),
-            gymclaw.json_util.str_val("COMMITTED"),
-            gymclaw.json_util.str_val("CANCELLED"),
-            gymclaw.json_util.str_val("SKIPPED"),
-            gymclaw.json_util.str_val("MISSED"),
-        ])),
-        ("description", gymclaw.json_util.str_val(desc)),
-    ])
-}
-
-priv fn schema_session_fields() -> std.json.Value {
-    gymclaw.json_util.obj_val([
-        ("type", gymclaw.json_util.str_val("object")),
-        ("description", gymclaw.json_util.str_val("Change any combination in one call. Omitted fields stay as saved.")),
-        ("properties", gymclaw.json_util.obj_val([
-            ("start", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("string")), ("description", gymclaw.json_util.str_val("Exact start, owner-local unless an offset is supplied."))])),
-            ("end", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("string")), ("description", gymclaw.json_util.str_val("Exact end. Default: preserve duration."))])),
-            ("template_id", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("string")), ("description", gymclaw.json_util.str_val("A real workout template id."))])),
-            ("status", editable_status_schema("Scheduling status only (use `workout` to start/complete). CANCELLED calls it off; SKIPPED/MISSED are history.")),
-        ])),
-    ])
-}
-
-pub fn schema_get_week() -> std.json.Value {
-    gymclaw.json_util.obj_val([
-        ("type", gymclaw.json_util.str_val("object")),
-        ("properties", gymclaw.json_util.obj_val([
-            ("day", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("string")), ("description", gymclaw.json_util.str_val("Any date in the week (YYYY-MM-DD). Default: this week."))])),
-        ])),
-    ])
-}
-
-pub fn schema_session_create() -> std.json.Value {
-    gymclaw.json_util.obj_val([
-        ("type", gymclaw.json_util.str_val("object")),
-        ("required", gymclaw.json_util.list_val([gymclaw.json_util.str_val("start"), gymclaw.json_util.str_val("template_id")])),
-        ("properties", gymclaw.json_util.obj_val([
-            ("start", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("string")), ("description", gymclaw.json_util.str_val("Exact start, owner-local unless an offset is supplied, e.g. \"2026-10-25T09:00\"."))])),
-            ("template_id", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("string")), ("description", gymclaw.json_util.str_val("A real workout template id, e.g. \"push\" (the workout_template table)."))])),
-            ("end", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("string")), ("description", gymclaw.json_util.str_val("Exact end. Default: start + the profile's workout duration."))])),
-            ("status", editable_status_schema("Default: COMMITTED within 48h, otherwise TENTATIVE.")),
-        ])),
-    ])
-}
-
-pub fn schema_session_update() -> std.json.Value {
-    gymclaw.json_util.obj_val([
-        ("type", gymclaw.json_util.str_val("object")),
-        ("required", gymclaw.json_util.list_val([gymclaw.json_util.str_val("session_id"), gymclaw.json_util.str_val("fields")])),
-        ("properties", gymclaw.json_util.obj_val([
-            ("session_id", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("string")), ("description", gymclaw.json_util.str_val("planned_session.id from sql_query or get_week; a unique prefix works."))])),
-            ("fields", schema_session_fields()),
-        ])),
-    ])
-}
-
-pub fn schema_week_set() -> std.json.Value {
-    let slot = gymclaw.json_util.obj_val([
-        ("type", gymclaw.json_util.str_val("object")),
-        ("required", gymclaw.json_util.list_val([gymclaw.json_util.str_val("start"), gymclaw.json_util.str_val("template_id")])),
-        ("properties", gymclaw.json_util.obj_val([
-            ("start", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("string")), ("description", gymclaw.json_util.str_val("Exact start, owner-local unless an offset is supplied, e.g. \"2026-12-15T12:45\"."))])),
-            ("template_id", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("string")), ("description", gymclaw.json_util.str_val("A real workout template id, e.g. \"push\", \"pull\", \"legs\", \"cardio\"."))])),
-            ("end", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("string")), ("description", gymclaw.json_util.str_val("Optional exact end. Default: start + preferred workout minutes."))])),
-            ("status", editable_status_schema("Optional status (default TENTATIVE, or COMMITTED within 48h).")),
-        ])),
-    ])
-    gymclaw.json_util.obj_val([
-        ("type", gymclaw.json_util.str_val("object")),
-        ("required", gymclaw.json_util.list_val([gymclaw.json_util.str_val("day"), gymclaw.json_util.str_val("sessions")])),
-        ("properties", gymclaw.json_util.obj_val([
-            ("day", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("string")), ("description", gymclaw.json_util.str_val("Any date in the target week (YYYY-MM-DD)."))])),
-            ("sessions", gymclaw.json_util.obj_val([
-                ("type", gymclaw.json_util.str_val("array")),
-                ("description", gymclaw.json_util.str_val("The complete desired upcoming sessions for that week.")),
-                ("items", move slot),
-            ])),
-            ("replace_open", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("boolean")), ("description", gymclaw.json_util.str_val("Cancel existing open unstarted slots in that week before creating the new ones (default true)."))])),
-        ])),
-    ])
-}
-
-pub fn schema_profile_update() -> std.json.Value {
-    gymclaw.json_util.obj_val([
-        ("type", gymclaw.json_util.str_val("object")),
-        ("required", gymclaw.json_util.list_val([gymclaw.json_util.str_val("changes")])),
-        ("properties", gymclaw.json_util.obj_val([
-            ("changes", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("object")), ("description", gymclaw.json_util.str_val("Profile fields to change, e.g. {\"weekly_target_sessions\": 4, \"latest_workout_finish\": \"21:00\"}."))])),
-        ])),
-    ])
-}
-
-pub fn schema_availability() -> std.json.Value {
-    gymclaw.json_util.obj_val([
-        ("type", gymclaw.json_util.str_val("object")),
-        ("required", gymclaw.json_util.list_val([gymclaw.json_util.str_val("action")])),
-        ("properties", gymclaw.json_util.obj_val([
-            ("action", gymclaw.json_util.obj_val([
-                ("type", gymclaw.json_util.str_val("string")),
-                ("enum", gymclaw.json_util.list_val([gymclaw.json_util.str_val("add"), gymclaw.json_util.str_val("remove")])),
-            ])),
-            ("kind", gymclaw.json_util.obj_val([
-                ("type", gymclaw.json_util.str_val("string")),
-                ("enum", gymclaw.json_util.list_val([gymclaw.json_util.str_val("TRAVEL"), gymclaw.json_util.str_val("SICK"), gymclaw.json_util.str_val("UNAVAILABLE")])),
-            ])),
-            ("start", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("string")), ("description", gymclaw.json_util.str_val("Local start (default now). Or `from_date` (YYYY-MM-DD)."))])),
-            ("from_date", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("string"))])),
-            ("end", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("string")), ("description", gymclaw.json_util.str_val("Exclusive local end. Or `through` (inclusive YYYY-MM-DD)."))])),
-            ("through", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("string"))])),
-            ("cancel_sessions", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("boolean")), ("description", gymclaw.json_util.str_val("Cancel open sessions in window (default true)."))])),
-            ("block_id", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("string"))])),
-        ])),
-    ])
-}
-
-pub fn schema_crowd() -> std.json.Value {
-    gymclaw.json_util.obj_val([
-        ("type", gymclaw.json_util.str_val("object")),
-        ("required", gymclaw.json_util.list_val([gymclaw.json_util.str_val("action")])),
-        ("properties", gymclaw.json_util.obj_val([
-            ("action", gymclaw.json_util.obj_val([
-                ("type", gymclaw.json_util.str_val("string")),
-                ("enum", gymclaw.json_util.list_val([gymclaw.json_util.str_val("feedback"), gymclaw.json_util.str_val("status"), gymclaw.json_util.str_val("forecast")])),
-            ])),
-            ("workout_id", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("string"))])),
-            ("rating", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("string")), ("description", gymclaw.json_util.str_val("EMPTY, FINE (\"a few\"), BUSY or PACKED."))])),
-            ("at", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("string")), ("description", gymclaw.json_util.str_val("When (owner-local unless offset). Default: now."))])),
-        ])),
-    ])
-}
-
-pub fn schema_personal_calendar() -> std.json.Value {
-    gymclaw.json_util.obj_val([
-        ("type", gymclaw.json_util.str_val("object")),
-        ("required", gymclaw.json_util.list_val([gymclaw.json_util.str_val("action")])),
-        ("properties", gymclaw.json_util.obj_val([
-            ("action", gymclaw.json_util.obj_val([
-                ("type", gymclaw.json_util.str_val("string")),
-                ("enum", gymclaw.json_util.list_val([gymclaw.json_util.str_val("connect"), gymclaw.json_util.str_val("status"), gymclaw.json_util.str_val("disconnect")])),
-            ])),
-            ("url", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("string")), ("description", gymclaw.json_util.str_val("The owner's published calendar link (webcal:// or https://, e.g. iCloud \"Public Calendar\")."))])),
-        ])),
-    ])
-}
-
-pub fn schema_personal_calendar_connect() -> std.json.Value {
-    gymclaw.json_util.obj_val([
-        ("type", gymclaw.json_util.str_val("object")),
-        ("required", gymclaw.json_util.list_val([gymclaw.json_util.str_val("url")])),
-        ("properties", gymclaw.json_util.obj_val([
-            ("url", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("string")), ("description", gymclaw.json_util.str_val("The owner's published calendar link (webcal:// or https://, e.g. iCloud \"Public Calendar\")."))])),
-        ])),
-    ])
-}
-
-pub fn schema_crowd_feedback() -> std.json.Value {
-    gymclaw.json_util.obj_val([
-        ("type", gymclaw.json_util.str_val("object")),
-        ("required", gymclaw.json_util.list_val([gymclaw.json_util.str_val("workout_id"), gymclaw.json_util.str_val("rating")])),
-        ("properties", gymclaw.json_util.obj_val([
-            ("workout_id", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("string"))])),
-            ("rating", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("string")), ("description", gymclaw.json_util.str_val("EMPTY, FINE (\"a few\"), BUSY or PACKED."))])),
-        ])),
-    ])
-}
-
-pub fn schema_crowd_forecast() -> std.json.Value {
-    gymclaw.json_util.obj_val([
-        ("type", gymclaw.json_util.str_val("object")),
-        ("properties", gymclaw.json_util.obj_val([
-            ("at", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("string")), ("description", gymclaw.json_util.str_val("When (owner-local unless offset). Default: now."))])),
-        ])),
-    ])
-}
-
-priv fn schema_empty() -> std.json.Value {
-    gymclaw.json_util.obj_val([
-        ("type", gymclaw.json_util.str_val("object")),
-        ("properties", gymclaw.json_util.empty_obj()),
-    ])
-}
-
 pub fn tools() -> Vec<gymclaw.tools.ToolDef> {
     [
         gymclaw.tools.ToolDef {
             name: "get_week",
             description: "All planned sessions of a week (any status) with times, workout and crowd forecast, plus personal calendar busy blocks.",
             listed: gymclaw.tools.Listed.Always,
-            schema: schema_get_week(),
+            schema: gymclaw.tools.schemas.require("get_week"),
         },
         gymclaw.tools.ToolDef {
             name: "session_create",
             description: "Create one upcoming session (locks it and schedules reminders; rule breaks return warnings).",
             listed: gymclaw.tools.Listed.Always,
-            schema: schema_session_create(),
+            schema: gymclaw.tools.schemas.require("session_create"),
         },
         gymclaw.tools.ToolDef {
             name: "session_update",
             description: "Edit one session's time, template, or status (CANCELLED/SKIPPED/COMMITTED). Rescheduling a missed/skipped session creates a make-up session. Report warnings.",
             listed: gymclaw.tools.Listed.Always,
-            schema: schema_session_update(),
+            schema: gymclaw.tools.schemas.require("session_update"),
         },
         gymclaw.tools.ToolDef {
             name: "week_set",
             description: "Set a week's upcoming sessions atomically (replaces unlocked open slots when `replace_open` is true; returns warnings).",
             listed: gymclaw.tools.Listed.Always,
-            schema: schema_week_set(),
+            schema: gymclaw.tools.schemas.require("week_set"),
         },
         gymclaw.tools.ToolDef {
             name: "profile_update",
             description: "Change profile fields (validated as a whole). `session_reminders` takes any subset of [\"get_ready\", \"leave\", \"start\", \"no_show\"]. Existing sessions stay saved; `warnings` lists conflicts for you to resolve with session_update.",
             listed: gymclaw.tools.Listed.Always,
-            schema: schema_profile_update(),
+            schema: gymclaw.tools.schemas.require("profile_update"),
         },
         gymclaw.tools.ToolDef {
             name: "availability",
             description: "Pause for travel/sick/holidays (cancels open sessions & reminders; starting a workout auto-resumes) or remove a pause.",
             listed: gymclaw.tools.Listed.Always,
-            schema: schema_availability(),
+            schema: gymclaw.tools.schemas.require("availability"),
         },
         gymclaw.tools.ToolDef {
             name: "crowd",
             description: "Record felt crowd feedback, check gym check-in polling health, or forecast expected crowd at a time.",
             listed: gymclaw.tools.Listed.Always,
-            schema: schema_crowd(),
+            schema: gymclaw.tools.schemas.require("crowd"),
         },
         gymclaw.tools.ToolDef {
             name: "personal_calendar",
             description: "Connect, inspect or disconnect the owner's read-only personal ICS calendar feed (busy time only; never repeat the URL back).",
             listed: gymclaw.tools.Listed.Always,
-            schema: schema_personal_calendar(),
+            schema: gymclaw.tools.schemas.require("personal_calendar"),
         },
         gymclaw.tools.ToolDef {
             name: "personal_calendar_connect",
             description: "Use the owner's personal calendar feed as read-only busy time. Fetches it now and reports affected sessions. Never repeat the URL back.",
             listed: gymclaw.tools.Listed.Never,
-            schema: schema_personal_calendar_connect(),
+            schema: gymclaw.tools.schemas.require("personal_calendar_connect"),
         },
         gymclaw.tools.ToolDef {
             name: "personal_calendar_status",
             description: "Whether a personal calendar feed is connected, its host, last fetch and blocker count.",
             listed: gymclaw.tools.Listed.Never,
-            schema: schema_empty(),
+            schema: gymclaw.tools.schemas.require("personal_calendar_status"),
         },
         gymclaw.tools.ToolDef {
             name: "personal_calendar_disconnect",
             description: "Stop using the personal calendar feed; its blockers are dropped; existing sessions stay saved.",
             listed: gymclaw.tools.Listed.Never,
-            schema: schema_empty(),
+            schema: gymclaw.tools.schemas.require("personal_calendar_disconnect"),
         },
         gymclaw.tools.ToolDef {
             name: "crowd_feedback",
             description: "Record how busy the gym felt during a workout. Future crowd estimates learn from it.",
             listed: gymclaw.tools.Listed.Never,
-            schema: schema_crowd_feedback(),
+            schema: gymclaw.tools.schemas.require("crowd_feedback"),
         },
         gymclaw.tools.ToolDef {
             name: "crowd_forecast",
             description: "Expected crowd at a time: typical check-ins and the owner's felt crowd (Empty/A few/Busy/Packed) with confidence.",
             listed: gymclaw.tools.Listed.Never,
-            schema: schema_crowd_forecast(),
+            schema: gymclaw.tools.schemas.require("crowd_forecast"),
         },
     ]
 }

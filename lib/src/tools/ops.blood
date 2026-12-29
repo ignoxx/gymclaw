@@ -328,126 +328,49 @@ priv fn delivery_status_enum() -> std.json.Value {
     ])
 }
 
-pub fn schema_delivery() -> std.json.Value {
-    gymclaw.json_util.obj_val([
-        ("type", gymclaw.json_util.str_val("object")),
-        ("required", gymclaw.json_util.list_val([gymclaw.json_util.str_val("action")])),
-        ("properties", gymclaw.json_util.obj_val([
-            ("action", gymclaw.json_util.obj_val([
-                ("type", gymclaw.json_util.str_val("string")),
-                ("enum", gymclaw.json_util.list_val([gymclaw.json_util.str_val("list"), gymclaw.json_util.str_val("resolve")])),
-            ])),
-            ("status", delivery_status_enum()),
-            ("delivery_id", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("string"))])),
-            ("outcome", gymclaw.json_util.obj_val([
-                ("type", gymclaw.json_util.str_val("string")),
-                ("enum", gymclaw.json_util.list_val([gymclaw.json_util.str_val("sent"), gymclaw.json_util.str_val("not-sent")])),
-                ("description", gymclaw.json_util.str_val("What the owner saw in Telegram: `sent` (it arrived) or `not-sent` (it didn't; it is queued again).")),
-            ])),
-        ])),
-    ])
-}
-
-pub fn schema_runtime() -> std.json.Value {
-    gymclaw.json_util.obj_val([
-        ("type", gymclaw.json_util.str_val("object")),
-        ("required", gymclaw.json_util.list_val([gymclaw.json_util.str_val("action")])),
-        ("properties", gymclaw.json_util.obj_val([
-            ("action", gymclaw.json_util.obj_val([
-                ("type", gymclaw.json_util.str_val("string")),
-                ("enum", gymclaw.json_util.list_val([gymclaw.json_util.str_val("pause"), gymclaw.json_util.str_val("resume")])),
-            ])),
-            ("owner_asked", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("boolean")), ("description", gymclaw.json_util.str_val("True only when the owner asked for this in their own words in this conversation."))])),
-            ("crowd_polling", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("boolean")), ("description", gymclaw.json_util.str_val("Turn polling the gym's live check-in count on (true) or off (false); omit to leave unchanged."))])),
-        ])),
-    ])
-}
-
-pub fn schema_deliveries() -> std.json.Value {
-    gymclaw.json_util.obj_val([
-        ("type", gymclaw.json_util.str_val("object")),
-        ("properties", gymclaw.json_util.obj_val([
-            ("status", delivery_status_enum()),
-        ])),
-    ])
-}
-
-pub fn schema_delivery_resolve() -> std.json.Value {
-    gymclaw.json_util.obj_val([
-        ("type", gymclaw.json_util.str_val("object")),
-        ("required", gymclaw.json_util.list_val([gymclaw.json_util.str_val("delivery_id"), gymclaw.json_util.str_val("outcome")])),
-        ("properties", gymclaw.json_util.obj_val([
-            ("delivery_id", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("string"))])),
-            ("outcome", gymclaw.json_util.obj_val([
-                ("type", gymclaw.json_util.str_val("string")),
-                ("enum", gymclaw.json_util.list_val([gymclaw.json_util.str_val("sent"), gymclaw.json_util.str_val("not-sent")])),
-                ("description", gymclaw.json_util.str_val("What the owner saw in Telegram: `sent` (it arrived) or `not-sent` (it didn't; it is queued again).")),
-            ])),
-        ])),
-    ])
-}
-
-pub fn schema_empty() -> std.json.Value {
-    gymclaw.json_util.obj_val([
-        ("type", gymclaw.json_util.str_val("object")),
-        ("properties", gymclaw.json_util.empty_obj()),
-    ])
-}
-
-pub fn schema_runtime_resume() -> std.json.Value {
-    gymclaw.json_util.obj_val([
-        ("type", gymclaw.json_util.str_val("object")),
-        ("required", gymclaw.json_util.list_val([gymclaw.json_util.str_val("owner_asked")])),
-        ("properties", gymclaw.json_util.obj_val([
-            ("owner_asked", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("boolean")), ("description", gymclaw.json_util.str_val("True only when the owner asked for this in their own words in this conversation."))])),
-            ("crowd_polling", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("boolean")), ("description", gymclaw.json_util.str_val("Turn polling the gym's live check-in count on (true) or off (false); omit to leave unchanged."))])),
-        ])),
-    ])
-}
-
 pub fn tools() -> Vec<gymclaw.tools.ToolDef> {
     [
         gymclaw.tools.ToolDef {
             name: "delivery",
             description: "Inspect proactive Telegram sends or settle an UNKNOWN delivery after the owner checked Telegram.",
             listed: gymclaw.tools.Listed.Always,
-            schema: schema_delivery(),
+            schema: gymclaw.tools.schemas.require("delivery"),
         },
         gymclaw.tools.ToolDef {
             name: "runtime",
             description: "Pause reminders/planning ticks, or resume them (and toggle crowd polling with owner_asked: true).",
             listed: gymclaw.tools.Listed.Always,
-            schema: schema_runtime(),
+            schema: gymclaw.tools.schemas.require("runtime"),
         },
         gymclaw.tools.ToolDef {
             name: "deliveries",
             description: "Proactive messages (reminders, briefings, alerts) and whether they reached Telegram, newest last (at most 30).",
             listed: gymclaw.tools.Listed.Never,
-            schema: schema_deliveries(),
+            schema: gymclaw.tools.schemas.require("deliveries"),
         },
         gymclaw.tools.ToolDef {
             name: "delivery_resolve",
             description: "Settle an UNKNOWN delivery after the owner checked Telegram.",
             listed: gymclaw.tools.Listed.Never,
-            schema: schema_delivery_resolve(),
+            schema: gymclaw.tools.schemas.require("delivery_resolve"),
         },
         gymclaw.tools.ToolDef {
             name: "runtime_status",
             description: "Whether reminders and briefings are on, crowd-polling authority, open deliveries and the next reminder.",
             listed: gymclaw.tools.Listed.Never,
-            schema: schema_empty(),
+            schema: gymclaw.tools.schemas.require("runtime_status"),
         },
         gymclaw.tools.ToolDef {
             name: "runtime_pause",
             description: "Stop all reminders, briefings and planning ticks until the owner explicitly resumes.",
             listed: gymclaw.tools.Listed.Never,
-            schema: schema_empty(),
+            schema: gymclaw.tools.schemas.require("runtime_pause"),
         },
         gymclaw.tools.ToolDef {
             name: "runtime_resume",
             description: "Turn reminders, briefings and planning ticks back on (or toggle crowd polling). Needs the owner's explicit request.",
             listed: gymclaw.tools.Listed.Never,
-            schema: schema_runtime_resume(),
+            schema: gymclaw.tools.schemas.require("runtime_resume"),
         },
     ]
 }

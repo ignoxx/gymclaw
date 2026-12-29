@@ -208,8 +208,8 @@ pub fn serve_from_env() needs {
     conn.close()
 
     let started_at = gymclaw.time.Ts.now()
-    let tg_bot = gymclaw.telegram.client.Bot.new(cfg.telegram_token)
-    let or_client = gymclaw.agent.openrouter.OpenRouter.new(cfg.openrouter_key, cfg.provider)
+    let tg_bot = gymclaw.telegram.client.Bot.new(cfg.telegram_token.expose())
+    let or_client = gymclaw.agent.openrouter.OpenRouter.new(cfg.openrouter_key.expose(), cfg.provider)
     let turn_log = gymclaw.agent.turnlog.TurnLog.new(cfg.turn_log_dir)
     let recipient = "${cfg.owner_id}"
     let agent = gymclaw.agent.Agent {

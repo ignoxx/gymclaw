@@ -835,107 +835,11 @@ pub fn run_note(
     }
 }
 
-pub fn schema_sql_query() -> std.json.Value {
-    gymclaw.json_util.obj_val([
-        ("type", gymclaw.json_util.str_val("object")),
-        ("required", gymclaw.json_util.list_val([gymclaw.json_util.str_val("sql")])),
-        ("properties", gymclaw.json_util.obj_val([
-            ("sql", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("string"))])),
-        ])),
-    ])
-}
-
-pub fn schema_chat_search() -> std.json.Value {
-    gymclaw.json_util.obj_val([
-        ("type", gymclaw.json_util.str_val("object")),
-        ("required", gymclaw.json_util.list_val([gymclaw.json_util.str_val("query")])),
-        ("properties", gymclaw.json_util.obj_val([
-            ("query", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("string")), ("description", gymclaw.json_util.str_val("Keywords or phrase to search in past owner/coach messages (case-insensitive; space-separated words all match)."))])),
-            ("days", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("integer")), ("description", gymclaw.json_util.str_val("Optional lookback in days (e.g. 30). Omit to search all history."))])),
-        ])),
-    ])
-}
-
 priv fn kind_enum() -> std.json.Value {
     gymclaw.json_util.obj_val([
         ("type", gymclaw.json_util.str_val("string")),
         ("enum", gymclaw.json_util.list_val([gymclaw.json_util.str_val("owner"), gymclaw.json_util.str_val("learned")])),
         ("description", gymclaw.json_util.str_val("`owner`: lasting preferences, constraints or dated exceptions. `learned`: corrections or multi-week behavioral patterns.")),
-    ])
-}
-
-pub fn schema_note_add() -> std.json.Value {
-    gymclaw.json_util.obj_val([
-        ("type", gymclaw.json_util.str_val("object")),
-        ("required", gymclaw.json_util.list_val([gymclaw.json_util.str_val("kind"), gymclaw.json_util.str_val("text")])),
-        ("properties", gymclaw.json_util.obj_val([
-            ("kind", kind_enum()),
-            ("text", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("string")), ("description", gymclaw.json_util.str_val("One concise line."))])),
-            ("expires_at", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("string")), ("description", gymclaw.json_util.str_val("Optional local expiry `YYYY-MM-DD` for temporary exceptions (auto-drops afterwards)."))])),
-        ])),
-    ])
-}
-
-pub fn schema_note_edit() -> std.json.Value {
-    gymclaw.json_util.obj_val([
-        ("type", gymclaw.json_util.str_val("object")),
-        ("required", gymclaw.json_util.list_val([gymclaw.json_util.str_val("id"), gymclaw.json_util.str_val("text")])),
-        ("properties", gymclaw.json_util.obj_val([
-            ("id", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("integer"))])),
-            ("text", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("string"))])),
-            ("expires_at", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("string")), ("description", gymclaw.json_util.str_val("Optional local expiry date `YYYY-MM-DD` (pass `\"\"` to clear expiry; omit to keep current expiry)."))])),
-        ])),
-    ])
-}
-
-pub fn schema_note_delete() -> std.json.Value {
-    gymclaw.json_util.obj_val([
-        ("type", gymclaw.json_util.str_val("object")),
-        ("required", gymclaw.json_util.list_val([gymclaw.json_util.str_val("id")])),
-        ("properties", gymclaw.json_util.obj_val([
-            ("id", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("integer"))])),
-        ])),
-    ])
-}
-
-pub fn schema_note() -> std.json.Value {
-    let op_item = gymclaw.json_util.obj_val([
-        ("type", gymclaw.json_util.str_val("object")),
-        ("required", gymclaw.json_util.list_val([gymclaw.json_util.str_val("op")])),
-        ("properties", gymclaw.json_util.obj_val([
-            ("op", gymclaw.json_util.obj_val([
-                ("type", gymclaw.json_util.str_val("string")),
-                ("enum", gymclaw.json_util.list_val([gymclaw.json_util.str_val("add"), gymclaw.json_util.str_val("edit"), gymclaw.json_util.str_val("delete")])),
-            ])),
-            ("id", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("integer"))])),
-            ("kind", kind_enum()),
-            ("text", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("string"))])),
-            ("expires_at", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("string"))])),
-        ])),
-    ])
-    gymclaw.json_util.obj_val([
-        ("type", gymclaw.json_util.str_val("object")),
-        ("required", gymclaw.json_util.list_val([gymclaw.json_util.str_val("action")])),
-        ("properties", gymclaw.json_util.obj_val([
-            ("action", gymclaw.json_util.obj_val([
-                ("type", gymclaw.json_util.str_val("string")),
-                ("enum", gymclaw.json_util.list_val([
-                    gymclaw.json_util.str_val("add"),
-                    gymclaw.json_util.str_val("edit"),
-                    gymclaw.json_util.str_val("delete"),
-                    gymclaw.json_util.str_val("batch"),
-                ])),
-            ])),
-            ("kind", kind_enum()),
-            ("text", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("string")), ("description", gymclaw.json_util.str_val("One concise line."))])),
-            ("expires_at", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("string")), ("description", gymclaw.json_util.str_val("Optional local expiry `YYYY-MM-DD` for temporary exceptions (auto-drops afterwards)."))])),
-            ("id", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("integer"))])),
-            ("operations", gymclaw.json_util.obj_val([
-                ("type", gymclaw.json_util.str_val("array")),
-                ("description", gymclaw.json_util.str_val("Atomic list of add/edit/delete operations; the char budget is checked once against the final state.")),
-                ("items", move op_item),
-            ])),
-        ])),
     ])
 }
 
@@ -945,37 +849,37 @@ pub fn tools() -> Vec<gymclaw.tools.ToolDef> {
             name: "sql_query",
             description: "Read-only SQL SELECT against the gymclaw DB (max 200 rows; `PRAGMA table_info(<table>)` for columns). Timestamps are UTC in WHERE, localized in results. `lift_history` has finished workouts with reps and e1RM.",
             listed: gymclaw.tools.Listed.Always,
-            schema: schema_sql_query(),
+            schema: gymclaw.tools.schemas.require("sql_query"),
         },
         gymclaw.tools.ToolDef {
             name: "chat_search",
             description: "Search past owner and coach messages (excludes reminders, cards, sets and system events). Use for \"what did I say about…\", past preferences or context that scrolled out of recent chat.",
             listed: gymclaw.tools.Listed.Always,
-            schema: schema_chat_search(),
+            schema: gymclaw.tools.schemas.require("chat_search"),
         },
         gymclaw.tools.ToolDef {
             name: "note",
             description: "Add, edit, delete or atomically batch-update remembered notes included in every prompt (kind owner or learned; ids are shown with the notes). Use `expires_at` (YYYY-MM-DD) for temporary exceptions so they auto-expire, and `batch` to condense and add in one call.",
             listed: gymclaw.tools.Listed.Always,
-            schema: schema_note(),
+            schema: gymclaw.tools.schemas.require("note"),
         },
         gymclaw.tools.ToolDef {
             name: "note_add",
             description: "Remember something for every future conversation (it goes into your instructions). Each kind has a character budget, shown with the notes; when it's full, use `note` action `batch` to condense and add atomically.",
             listed: gymclaw.tools.Listed.Never,
-            schema: schema_note_add(),
+            schema: gymclaw.tools.schemas.require("note_add"),
         },
         gymclaw.tools.ToolDef {
             name: "note_edit",
             description: "Rewrite a note (ids are shown with the notes in your instructions).",
             listed: gymclaw.tools.Listed.Never,
-            schema: schema_note_edit(),
+            schema: gymclaw.tools.schemas.require("note_edit"),
         },
         gymclaw.tools.ToolDef {
             name: "note_delete",
             description: "Forget a note that is wrong or outdated.",
             listed: gymclaw.tools.Listed.Never,
-            schema: schema_note_delete(),
+            schema: gymclaw.tools.schemas.require("note_delete"),
         },
     ]
 }

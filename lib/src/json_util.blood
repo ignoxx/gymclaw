@@ -1,6 +1,16 @@
 /// JSON construction and manipulation helpers built on `std.json.Value`.
 namespace gymclaw.json_util
 
+/// Convert any `@derive(std.Json)` value into a `std.json.Value`.
+pub fn to_value<T: std.Json>(v: T) -> std.json.Value {
+    let encoded = std.json.encode(v)
+    try {
+        parse(encoded)?
+    } catch {
+        _ => std.json.Value.Null
+    }
+}
+
 pub fn null_val() -> std.json.Value {
     std.json.Value.Null
 }

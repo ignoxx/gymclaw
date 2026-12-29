@@ -50,60 +50,13 @@ priv fn parse_past_workout(v: std.json.Value) -> gymclaw.domain.import.PastWorko
     gymclaw.domain.import.PastWorkout { at, title, sets }
 }
 
-pub fn schema_history_import() -> std.json.Value {
-    let set_props = gymclaw.json_util.obj_val([
-        ("exercise", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("string")), ("description", gymclaw.json_util.str_val("Exercise ID, guide_id or exact name."))])),
-        ("reps", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("integer"))])),
-        ("weight", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("number")), ("description", gymclaw.json_util.str_val("kg; 0 or omitted for bodyweight."))])),
-        ("minutes", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("number")), ("description", gymclaw.json_util.str_val("Timed set duration in minutes (replaces reps)."))])),
-        ("meters", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("number")), ("description", gymclaw.json_util.str_val("Distance set length in meters (replaces reps)."))])),
-    ])
-    let workout_props = gymclaw.json_util.obj_val([
-        ("at", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("string"))])),
-        ("title", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("string"))])),
-        ("sets", gymclaw.json_util.obj_val([
-            ("type", gymclaw.json_util.str_val("array")),
-            ("items", gymclaw.json_util.obj_val([
-                ("type", gymclaw.json_util.str_val("object")),
-                ("required", gymclaw.json_util.list_val([gymclaw.json_util.str_val("exercise")])),
-                ("properties", move set_props),
-            ])),
-        ])),
-    ])
-    gymclaw.json_util.obj_val([
-        ("type", gymclaw.json_util.str_val("object")),
-        ("properties", gymclaw.json_util.obj_val([
-            ("file", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("string")), ("description", gymclaw.json_util.str_val("Path of a Strong/Hevy CSV the owner sent."))])),
-            ("workouts", gymclaw.json_util.obj_val([
-                ("type", gymclaw.json_util.str_val("array")),
-                ("description", gymclaw.json_util.str_val("Or workouts read from screenshots or text.")),
-                ("items", gymclaw.json_util.obj_val([
-                    ("type", gymclaw.json_util.str_val("object")),
-                    ("required", gymclaw.json_util.list_val([gymclaw.json_util.str_val("at"), gymclaw.json_util.str_val("sets")])),
-                    ("properties", move workout_props),
-                ])),
-            ])),
-            ("exercises", gymclaw.json_util.obj_val([
-                ("type", gymclaw.json_util.str_val("object")),
-                ("description", gymclaw.json_util.str_val("Source name → plan exercise id or guide_id; null keeps the owner's name. Matching names can be left out.")),
-            ])),
-            ("unit", gymclaw.json_util.obj_val([
-                ("type", gymclaw.json_util.str_val("string")),
-                ("enum", gymclaw.json_util.list_val([gymclaw.json_util.str_val("kg"), gymclaw.json_util.str_val("lb")])),
-                ("description", gymclaw.json_util.str_val("Default kg.")),
-            ])),
-            ("dry_run", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("boolean"))])),
-        ])),
-    ])
-}
-
 pub fn tools() -> Vec<gymclaw.tools.ToolDef> {
     [
         gymclaw.tools.ToolDef {
             name: "history_import",
             description: "Import past workouts from another app (CSV, screenshots, pasted logs) so weights and trends start from real numbers. Dry run first; ask once about unmatched names (buttons: closest matches + \"keep my name\"). Already logged workouts are skipped.",
             listed: gymclaw.tools.Listed.Always,
-            schema: schema_history_import(),
+            schema: gymclaw.tools.schemas.require("history_import"),
         },
     ]
 }

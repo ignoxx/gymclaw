@@ -1,6 +1,12 @@
 /// Events and idempotent mutations, shared by every domain service.
 namespace gymclaw.domain.core
 
+/// Blood refinement types for core domain bounds (validated via `T.check(x)` -> `Option<T>`).
+pub type RestSeconds = i64 where self >= 0 && self <= 3600
+pub type PositiveReps = i64 where self >= 1 && self <= 1000
+pub type WorkingSets = i64 where self >= 1 && self <= 50
+pub type BodyWeightKg = f64 where self >= 20.0 && self <= 400.0
+
 /// Order-independent JSON value equality (matching `serde_json::Value`'s `PartialEq`).
 priv fn json_eq(a: std.json.Value, b: std.json.Value) -> bool {
     match (a, b) {

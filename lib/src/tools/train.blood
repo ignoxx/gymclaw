@@ -1026,184 +1026,6 @@ pub fn run_body(
     }
 }
 
-pub fn schema_workout() -> std.json.Value {
-    gymclaw.json_util.obj_val([
-        ("type", gymclaw.json_util.str_val("object")),
-        ("required", gymclaw.json_util.list_val([gymclaw.json_util.str_val("action")])),
-        ("properties", gymclaw.json_util.obj_val([
-            ("action", gymclaw.json_util.obj_val([
-                ("type", gymclaw.json_util.str_val("string")),
-                ("enum", gymclaw.json_util.list_val([
-                    gymclaw.json_util.str_val("status"),
-                    gymclaw.json_util.str_val("preview"),
-                    gymclaw.json_util.str_val("start"),
-                    gymclaw.json_util.str_val("log"),
-                    gymclaw.json_util.str_val("card"),
-                    gymclaw.json_util.str_val("swap"),
-                    gymclaw.json_util.str_val("switch"),
-                    gymclaw.json_util.str_val("relabel"),
-                    gymclaw.json_util.str_val("rest"),
-                    gymclaw.json_util.str_val("later"),
-                    gymclaw.json_util.str_val("next"),
-                    gymclaw.json_util.str_val("end"),
-                    gymclaw.json_util.str_val("discard"),
-                ])),
-                ("description", gymclaw.json_util.str_val("status | preview (next/given session image) | start (today's or template_id/planned_session_id) | log (text like \"10x40\"/\"25 min\", optional which/workout_id/warmup) | card | swap (3 alternatives) | switch (exercise) | relabel (exercise, optional which/workout_id) | rest (seconds, optional remember) | later | next | end | discard (empty workout).")),
-            ])),
-            ("template_id", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("string"))])),
-            ("text", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("string")), ("description", gymclaw.json_util.str_val("log: set text, e.g. \"10x40\", \"13 reps\", \"25 min\", \"2 km\"."))])),
-            ("planned_session_id", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("string")), ("description", gymclaw.json_util.str_val("start/preview: planned_session.id."))])),
-            ("exercise", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("string")), ("description", gymclaw.json_util.str_val("switch/relabel: guide_id or exact exercise name."))])),
-            ("which", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("string")), ("description", gymclaw.json_util.str_val("log/relabel: target exercise (default current/latest)."))])),
-            ("warmup", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("boolean"))])),
-            ("workout_id", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("string")), ("description", gymclaw.json_util.str_val("relabel/log/discard: past workout_session.id (default running/latest)."))])),
-            ("seconds", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("integer"))])),
-            ("remember", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("boolean"))])),
-        ])),
-    ])
-}
-
-pub fn schema_workout_log_past() -> std.json.Value {
-    let past_set = gymclaw.json_util.obj_val([
-        ("type", gymclaw.json_util.str_val("object")),
-        ("required", gymclaw.json_util.list_val([gymclaw.json_util.str_val("exercise")])),
-        ("properties", gymclaw.json_util.obj_val([
-            ("exercise", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("string"))])),
-            ("reps", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("integer"))])),
-            ("weight", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("number"))])),
-            ("minutes", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("number"))])),
-            ("meters", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("number"))])),
-        ])),
-    ])
-    gymclaw.json_util.obj_val([
-        ("type", gymclaw.json_util.str_val("object")),
-        ("required", gymclaw.json_util.list_val([gymclaw.json_util.str_val("at"), gymclaw.json_util.str_val("sets")])),
-        ("properties", gymclaw.json_util.obj_val([
-            ("at", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("string")), ("description", gymclaw.json_util.str_val("When the workout started (owner-local unless it has an offset), e.g. \"2026-10-12T18:30\"."))])),
-            ("sets", gymclaw.json_util.obj_val([
-                ("type", gymclaw.json_util.str_val("array")),
-                ("description", gymclaw.json_util.str_val("Sets in the order done, e.g. [{\"exercise\":\"bench-press\",\"reps\":8,\"weight\":80}].")),
-                ("items", move past_set),
-            ])),
-            ("template_id", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("string")), ("description", gymclaw.json_util.str_val("Template to log against; default: that day's planned session."))])),
-        ])),
-    ])
-}
-
-pub fn schema_set_edit() -> std.json.Value {
-    gymclaw.json_util.obj_val([
-        ("type", gymclaw.json_util.str_val("object")),
-        ("properties", gymclaw.json_util.obj_val([
-            ("set_id", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("string")), ("description", gymclaw.json_util.str_val("set_log.id (optional if `which` + `set` are given)."))])),
-            ("which", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("string")), ("description", gymclaw.json_util.str_val("Exercise name or guide_id, when naming the set by number instead of `set_id`."))])),
-            ("set", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("integer")), ("description", gymclaw.json_util.str_val("1-based working set number for `which` (e.g. 1 for set 1)."))])),
-            ("workout_id", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("string")), ("description", gymclaw.json_util.str_val("Past workout (workout_session.id); default the running or latest one."))])),
-            ("weight", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("number"))])),
-            ("reps", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("integer"))])),
-            ("minutes", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("number"))])),
-            ("meters", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("number"))])),
-            ("warmup", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("boolean")), ("description", gymclaw.json_util.str_val("true: it was a warm-up; false: a working set."))])),
-            ("exercise", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("string")), ("description", gymclaw.json_util.str_val("The exercise of the same workout it was really for (guide_id or name)."))])),
-            ("delete", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("boolean")), ("description", gymclaw.json_util.str_val("The set never happened (double log, typo); pass alone."))])),
-        ])),
-    ])
-}
-
-pub fn schema_template() -> std.json.Value {
-    gymclaw.json_util.obj_val([
-        ("type", gymclaw.json_util.str_val("object")),
-        ("required", gymclaw.json_util.list_val([gymclaw.json_util.str_val("action")])),
-        ("properties", gymclaw.json_util.obj_val([
-            ("action", gymclaw.json_util.obj_val([
-                ("type", gymclaw.json_util.str_val("string")),
-                ("enum", gymclaw.json_util.list_val([
-                    gymclaw.json_util.str_val("get"),
-                    gymclaw.json_util.str_val("import"),
-                    gymclaw.json_util.str_val("edit_exercise"),
-                    gymclaw.json_util.str_val("add_exercise"),
-                    gymclaw.json_util.str_val("remove_exercise"),
-                ])),
-            ])),
-            ("template_id", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("string"))])),
-            ("template", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("object")), ("description", gymclaw.json_util.str_val("Whole template JSON: `{id, name, exercises: [...], alternatives?: [...]}`. Every exercise needs a catalog `guide_id`."))])),
-            ("exercise", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("string")), ("description", gymclaw.json_util.str_val("The exercise: ID, guide_id or name."))])),
-            ("changes", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("object"))])),
-            ("fields", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("object"))])),
-            ("position", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("integer")), ("description", gymclaw.json_util.str_val("0-based place in the order."))])),
-        ])),
-    ])
-}
-
-pub fn schema_template_edit_exercise() -> std.json.Value {
-    gymclaw.json_util.obj_val([
-        ("type", gymclaw.json_util.str_val("object")),
-        ("required", gymclaw.json_util.list_val([gymclaw.json_util.str_val("template_id"), gymclaw.json_util.str_val("exercise")])),
-        ("properties", gymclaw.json_util.obj_val([
-            ("template_id", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("string"))])),
-            ("exercise", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("string")), ("description", gymclaw.json_util.str_val("The exercise: ID, guide_id or name."))])),
-            ("changes", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("object"))])),
-            ("position", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("integer")), ("description", gymclaw.json_util.str_val("0-based new place in the order."))])),
-        ])),
-    ])
-}
-
-pub fn schema_catalog_search() -> std.json.Value {
-    gymclaw.json_util.obj_val([
-        ("type", gymclaw.json_util.str_val("object")),
-        ("properties", gymclaw.json_util.obj_val([
-            ("query", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("string")), ("description", gymclaw.json_util.str_val("English exercise-name words, e.g. \"incline db press\". Leave empty to browse by muscle and equipment."))])),
-            ("muscle", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("string")), ("description", gymclaw.json_util.str_val("Exact primary muscle, e.g. \"Chest\"."))])),
-            ("equipment", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("string")), ("description", gymclaw.json_util.str_val("Exact equipment, e.g. \"Cable\"."))])),
-            ("limit", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("integer")), ("description", gymclaw.json_util.str_val("Default 8."))])),
-        ])),
-    ])
-}
-
-pub fn schema_empty() -> std.json.Value {
-    gymclaw.json_util.obj_val([
-        ("type", gymclaw.json_util.str_val("object")),
-        ("properties", gymclaw.json_util.empty_obj()),
-    ])
-}
-
-pub fn schema_onboarding_answer() -> std.json.Value {
-    gymclaw.json_util.obj_val([
-        ("type", gymclaw.json_util.str_val("object")),
-        ("required", gymclaw.json_util.list_val([gymclaw.json_util.str_val("answers")])),
-        ("properties", gymclaw.json_util.obj_val([
-            ("answers", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("object")), ("description", gymclaw.json_util.str_val("Question key → the owner's words, e.g. {\"goal\": \"Lose fat and build muscle\"}. Keys: goal, routine, locale."))])),
-            ("profile", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("object")), ("description", gymclaw.json_util.str_val("Profile fields backing those answers."))])),
-        ])),
-    ])
-}
-
-pub fn schema_plan_set() -> std.json.Value {
-    gymclaw.json_util.obj_val([
-        ("type", gymclaw.json_util.str_val("object")),
-        ("required", gymclaw.json_util.list_val([gymclaw.json_util.str_val("templates")])),
-        ("properties", gymclaw.json_util.obj_val([
-            ("templates", gymclaw.json_util.obj_val([
-                ("type", gymclaw.json_util.str_val("array")),
-                ("items", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("string"))])),
-                ("description", gymclaw.json_util.str_val("Every template in the plan, e.g. [\"push\", \"pull\", \"legs\", \"cardio\"].")),
-            ])),
-            ("plan", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("string")), ("description", gymclaw.json_util.str_val("The plan in the owner's words. Omit to keep the saved text."))])),
-            ("weekly_target_sessions", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("integer")), ("description", gymclaw.json_util.str_val("Target sessions per week (syncs user_profile atomically)."))])),
-            ("rest_days", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("integer")), ("description", gymclaw.json_util.str_val("Minimum full rest days between sessions."))])),
-        ])),
-    ])
-}
-
-pub fn schema_onboarding_finish() -> std.json.Value {
-    gymclaw.json_util.obj_val([
-        ("type", gymclaw.json_util.str_val("object")),
-        ("required", gymclaw.json_util.list_val([gymclaw.json_util.str_val("fingerprint")])),
-        ("properties", gymclaw.json_util.obj_val([
-            ("fingerprint", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("string")), ("description", gymclaw.json_util.str_val("review_fingerprint from onboarding_status."))])),
-        ])),
-    ])
-}
-
 priv fn weigh_in_item_schema() -> std.json.Value {
     gymclaw.json_util.obj_val([
         ("type", gymclaw.json_util.str_val("object")),
@@ -1216,112 +1038,79 @@ priv fn weigh_in_item_schema() -> std.json.Value {
     ])
 }
 
-pub fn schema_body() -> std.json.Value {
-    gymclaw.json_util.obj_val([
-        ("type", gymclaw.json_util.str_val("object")),
-        ("required", gymclaw.json_util.list_val([gymclaw.json_util.str_val("action")])),
-        ("properties", gymclaw.json_util.obj_val([
-            ("action", gymclaw.json_util.obj_val([
-                ("type", gymclaw.json_util.str_val("string")),
-                ("enum", gymclaw.json_util.list_val([gymclaw.json_util.str_val("log"), gymclaw.json_util.str_val("delete")])),
-            ])),
-            ("entries", gymclaw.json_util.obj_val([
-                ("type", gymclaw.json_util.str_val("array")),
-                ("description", gymclaw.json_util.str_val("One weigh-in, or a whole backfill batch.")),
-                ("items", weigh_in_item_schema()),
-            ])),
-            ("entry_id", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("string"))])),
-        ])),
-    ])
-}
-
-pub fn schema_body_log() -> std.json.Value {
-    gymclaw.json_util.obj_val([
-        ("type", gymclaw.json_util.str_val("object")),
-        ("required", gymclaw.json_util.list_val([gymclaw.json_util.str_val("entries")])),
-        ("properties", gymclaw.json_util.obj_val([
-            ("entries", gymclaw.json_util.obj_val([
-                ("type", gymclaw.json_util.str_val("array")),
-                ("description", gymclaw.json_util.str_val("One weigh-in, or a whole backfill batch.")),
-                ("items", weigh_in_item_schema()),
-            ])),
-        ])),
-    ])
-}
-
 pub fn tools() -> Vec<gymclaw.tools.ToolDef> {
     [
         gymclaw.tools.ToolDef {
             name: "workout",
             description: "Drive the live workout in Telegram. Sends exercise cards (image, target, quick buttons) to the owner directly, so after calling it don't repeat the card; reply only if the owner asked a question. The result's `card` is what the owner now sees.",
             listed: gymclaw.tools.Listed.Always,
-            schema: schema_workout(),
+            schema: gymclaw.tools.schemas.require("workout"),
         },
         gymclaw.tools.ToolDef {
             name: "workout_log_past",
             description: "Log a workout the owner did without the bot, afterwards. Counts for history, progression and the week's plan (a missed session that day counts after all). Off-plan exercises don't change the saved plan.",
             listed: gymclaw.tools.Listed.Always,
-            schema: schema_workout_log_past(),
+            schema: gymclaw.tools.schemas.require("workout_log_past"),
         },
         gymclaw.tools.ToolDef {
             name: "set_edit",
             description: "Fix or delete a logged set (weight, reps, minutes, meters, warmup, exercise) by `which` + 1-based working `set` number, or `set_id`. Renumbers sets, recomputes next weights, and updates the live/summary card.",
             listed: gymclaw.tools.Listed.Always,
-            schema: schema_set_edit(),
+            schema: gymclaw.tools.schemas.require("set_edit"),
         },
         gymclaw.tools.ToolDef {
             name: "template",
             description: "Read, import, or edit saved workout templates (get, import, edit_exercise, add_exercise, remove_exercise). History follows the exercise id.",
             listed: gymclaw.tools.Listed.Always,
-            schema: schema_template(),
+            schema: gymclaw.tools.schemas.require("template"),
         },
         gymclaw.tools.ToolDef {
             name: "body",
             description: "Log weigh-ins (from scale photos or typed) or delete a misread weigh-in.",
             listed: gymclaw.tools.Listed.Always,
-            schema: schema_body(),
+            schema: gymclaw.tools.schemas.require("body"),
         },
         gymclaw.tools.ToolDef {
             name: "template_edit_exercise",
             description: "Change one exercise or alternative of a saved plan: name, picture (guide_id), weight, sets, reps, time, distance, rest, superset group, or its place in the order. History and next weight follow the exercise id: to rename or fix the picture, keep the id.",
             listed: gymclaw.tools.Listed.Never,
-            schema: schema_template_edit_exercise(),
+            schema: gymclaw.tools.schemas.require("template_edit_exercise"),
         },
         gymclaw.tools.ToolDef {
             name: "catalog_search",
             description: "Find illustrated exercises (guide_id, name, equipment, muscle). When unsure which one the owner means, show the candidates with reply exercises.",
             listed: gymclaw.tools.Listed.Always,
-            schema: schema_catalog_search(),
+            schema: gymclaw.tools.schemas.require("catalog_search"),
         },
         gymclaw.tools.ToolDef {
             name: "onboarding_status",
             description: "Setup progress: step (INTERVIEW, PLAN, REVIEW, READY), the next question, answers so far, and the review fingerprint.",
             listed: gymclaw.tools.Listed.InSetup,
-            schema: schema_empty(),
+            schema: gymclaw.tools.schemas.require("onboarding_status"),
         },
         gymclaw.tools.ToolDef {
             name: "onboarding_answer",
             description: "Save the owner's interview answers (only what they actually said; defaults never count).",
             listed: gymclaw.tools.Listed.InSetup,
-            schema: schema_onboarding_answer(),
+            schema: gymclaw.tools.schemas.require("onboarding_answer"),
         },
         gymclaw.tools.ToolDef {
             name: "plan_set",
             description: "Set the owner's training plan and weekly target: in setup, and whenever the owner changes what they train, how often, or rest-day spacing. Syncs both the plan and profile targets atomically.",
             listed: gymclaw.tools.Listed.Always,
-            schema: schema_plan_set(),
+            schema: gymclaw.tools.schemas.require("plan_set"),
         },
         gymclaw.tools.ToolDef {
             name: "onboarding_finish",
             description: "Finish setup after the owner confirmed the summary. Turns on reminders and weekly planning.",
             listed: gymclaw.tools.Listed.InSetup,
-            schema: schema_onboarding_finish(),
+            schema: gymclaw.tools.schemas.require("onboarding_finish"),
         },
         gymclaw.tools.ToolDef {
             name: "body_log",
             description: "Save weigh-ins (from a scale photo or typed). Old photos sent as files: pass the photo path and its capture date is used. The same time twice is skipped as a duplicate. Echo the number back so a misread scale gets caught.",
             listed: gymclaw.tools.Listed.Never,
-            schema: schema_body_log(),
+            schema: gymclaw.tools.schemas.require("body_log"),
         },
     ]
 }

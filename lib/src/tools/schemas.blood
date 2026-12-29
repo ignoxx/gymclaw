@@ -52,3 +52,8 @@ pub fn for_tool(name: str) -> Option<std.json.Value> {
         .None => .None
     }
 }
+
+/// Return the canonical JSON Schema `parameters` object for `name` (empty object fallback if unknown).
+pub fn require(name: str) -> std.json.Value {
+    for_tool(name) ?? gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("object"))])
+}

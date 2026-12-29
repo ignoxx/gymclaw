@@ -19,104 +19,19 @@ priv fn shown(e: gymclaw.domain.extensions.Extension) -> std.json.Value {
     ])
 }
 
-priv fn schema_when() -> std.json.Value {
-    gymclaw.json_util.obj_val([
-        ("type", gymclaw.json_util.str_val("object")),
-        ("required", gymclaw.json_util.list_val([gymclaw.json_util.str_val("on")])),
-        ("properties", gymclaw.json_util.obj_val([
-            ("on", gymclaw.json_util.obj_val([
-                ("type", gymclaw.json_util.str_val("string")),
-                ("enum", gymclaw.json_util.list_val([
-                    gymclaw.json_util.str_val("daily"),
-                    gymclaw.json_util.str_val("weekly"),
-                    gymclaw.json_util.str_val("once"),
-                    gymclaw.json_util.str_val("session"),
-                    gymclaw.json_util.str_val("workout_started"),
-                    gymclaw.json_util.str_val("workout_finished"),
-                ])),
-            ])),
-            ("at", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("string")), ("description", gymclaw.json_util.str_val("Local time HH:MM."))])),
-            ("day", gymclaw.json_util.obj_val([
-                ("type", gymclaw.json_util.str_val("string")),
-                ("enum", gymclaw.json_util.list_val([
-                    gymclaw.json_util.str_val("mon"),
-                    gymclaw.json_util.str_val("tue"),
-                    gymclaw.json_util.str_val("wed"),
-                    gymclaw.json_util.str_val("thu"),
-                    gymclaw.json_util.str_val("fri"),
-                    gymclaw.json_util.str_val("sat"),
-                    gymclaw.json_util.str_val("sun"),
-                ])),
-            ])),
-            ("date", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("string")), ("description", gymclaw.json_util.str_val("Local date YYYY-MM-DD (for once)."))])),
-            ("minutes", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("integer")), ("description", gymclaw.json_util.str_val("Minutes before/after session."))])),
-            ("workout", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("string")), ("description", gymclaw.json_util.str_val("Optional template id filter."))])),
-        ])),
-    ])
-}
-
-pub fn schema_trigger_save() -> std.json.Value {
-    gymclaw.json_util.obj_val([
-        ("type", gymclaw.json_util.str_val("object")),
-        ("required", gymclaw.json_util.list_val([gymclaw.json_util.str_val("name"), gymclaw.json_util.str_val("when")])),
-        ("properties", gymclaw.json_util.obj_val([
-            ("name", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("string")), ("description", gymclaw.json_util.str_val("Short stable name, e.g. \"vitamins\" or \"weigh-in\". Saving the same name creates a new version."))])),
-            ("when", schema_when()),
-            ("message", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("string")), ("description", gymclaw.json_util.str_val("Fixed text sent directly via outbox with 0 LLM tokens (preferred for plain reminders)."))])),
-            ("instruction", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("string")), ("description", gymclaw.json_util.str_val("Instruction for the agent when a decision/check is needed (required if `message` is omitted)."))])),
-            ("skip_on_workout_day", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("boolean")), ("description", gymclaw.json_util.str_val("For direct `message` triggers: skip on days with a planned or finished workout."))])),
-            ("mid_workout", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("boolean")), ("description", gymclaw.json_util.str_val("Fire even during a live workout (default false: waits until workout ends)."))])),
-        ])),
-    ])
-}
-
-pub fn schema_extension_edit() -> std.json.Value {
-    gymclaw.json_util.obj_val([
-        ("type", gymclaw.json_util.str_val("object")),
-        ("required", gymclaw.json_util.list_val([gymclaw.json_util.str_val("id")])),
-        ("properties", gymclaw.json_util.obj_val([
-            ("id", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("integer"))])),
-            ("enabled", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("boolean")), ("description", gymclaw.json_util.str_val("Turn it off, or back on (only when the owner asks)."))])),
-            ("restore_version", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("integer")), ("description", gymclaw.json_util.str_val("Roll back to this earlier version (history: sql_query extension_version)."))])),
-        ])),
-    ])
-}
-
-pub fn schema_extension() -> std.json.Value {
-    gymclaw.json_util.obj_val([
-        ("type", gymclaw.json_util.str_val("object")),
-        ("required", gymclaw.json_util.list_val([gymclaw.json_util.str_val("action")])),
-        ("properties", gymclaw.json_util.obj_val([
-            ("action", gymclaw.json_util.obj_val([
-                ("type", gymclaw.json_util.str_val("string")),
-                ("enum", gymclaw.json_util.list_val([gymclaw.json_util.str_val("save"), gymclaw.json_util.str_val("edit")])),
-            ])),
-            ("name", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("string")), ("description", gymclaw.json_util.str_val("Short stable name, e.g. \"vitamins\" or \"weigh-in\". Saving the same name creates a new version."))])),
-            ("when", schema_when()),
-            ("message", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("string")), ("description", gymclaw.json_util.str_val("Fixed text sent directly via outbox with 0 LLM tokens (preferred for plain reminders)."))])),
-            ("instruction", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("string")), ("description", gymclaw.json_util.str_val("Instruction for the agent when a decision/check is needed (required if `message` is omitted)."))])),
-            ("skip_on_workout_day", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("boolean")), ("description", gymclaw.json_util.str_val("For direct `message` triggers: skip on days with a planned or finished workout."))])),
-            ("mid_workout", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("boolean")), ("description", gymclaw.json_util.str_val("Fire even during a live workout (default false: waits until workout ends)."))])),
-            ("id", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("integer"))])),
-            ("enabled", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("boolean")), ("description", gymclaw.json_util.str_val("Turn it off, or back on (only when the owner asks)."))])),
-            ("restore_version", gymclaw.json_util.obj_val([("type", gymclaw.json_util.str_val("integer")), ("description", gymclaw.json_util.str_val("Roll back to this earlier version (history: sql_query extension_version)."))])),
-        ])),
-    ])
-}
-
 pub fn tools() -> Vec<gymclaw.tools.ToolDef> {
     [
         gymclaw.tools.ToolDef {
             name: "extension",
             description: "Save or toggle a scheduled reminder trigger (daily/weekly/once/session/workout_finished). Set `message` (+ optional `skip_on_workout_day`) for instant zero-LLM reminders; use `instruction` only when a check/decision is needed.",
             listed: gymclaw.tools.Listed.Always,
-            schema: schema_extension(),
+            schema: gymclaw.tools.schemas.require("extension"),
         },
         gymclaw.tools.ToolDef {
             name: "extension_edit",
             description: "Turn a trigger off or on, or roll it back to an earlier version.",
             listed: gymclaw.tools.Listed.Never,
-            schema: schema_extension_edit(),
+            schema: gymclaw.tools.schemas.require("extension_edit"),
         },
     ]
 }

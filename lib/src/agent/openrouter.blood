@@ -120,6 +120,63 @@ priv fn with_anthropic_cache(messages: [std.json.Value]) -> Vec<std.json.Value> 
     out
 }
 
+@derive(std.Json)
+priv struct ReasoningOpt {
+    pub effort: str
+}
+
+@derive(std.Json)
+priv struct UsageOpt {
+    pub include: bool
+}
+
+@derive(std.Json)
+priv struct ProviderPin {
+    pub order: Vec<str>
+    pub allow_fallbacks: bool
+}
+
+@derive(std.Json)
+priv struct CacheControl {
+    pub r#type: str
+}
+
+@derive(std.Json)
+priv struct ChatRequest {
+    pub model: str
+    pub messages: Vec<std.json.Value>
+    pub max_tokens: i64
+    pub reasoning: ReasoningOpt
+    pub usage: UsageOpt
+    @std.Json(omit_empty)
+    pub tools: Option<Vec<std.json.Value>> = .None
+    @std.Json(omit_empty)
+    pub tool_choice: Option<str> = .None
+    @std.Json(omit_empty)
+    pub provider: Option<ProviderPin> = .None
+    @std.Json(omit_empty)
+    pub cache_control: Option<CacheControl> = .None
+}
+
+@derive(std.Json)
+priv struct PromptTokensDetails {
+    pub cached_tokens: Option<u64>
+}
+
+@derive(std.Json)
+priv struct CompletionTokensDetails {
+    pub reasoning_tokens: Option<u64>
+}
+
+@derive(std.Json)
+priv struct RawUsage {
+    pub prompt_tokens: Option<u64>
+    pub completion_tokens: Option<u64>
+    pub prompt_tokens_details: Option<PromptTokensDetails>
+    pub completion_tokens_details: Option<CompletionTokensDetails>
+    pub cost: Option<f64>
+}
+
 /// Request body. `force_text` asks for a plain answer with no further tool calls.
 pub fn body(
     model: str,
@@ -138,33 +195,27 @@ pub fn body(
         }
         v
     }
-    let pairs: Vec<(str, std.json.Value)> = [
-        ("model", gymclaw.json_util.str_val(model)),
-        ("messages", gymclaw.json_util.list_val(move msgs_vec)),
-        ("max_tokens", gymclaw.json_util.i64_val(MAX_TOKENS)),
-        ("reasoning", gymclaw.json_util.obj_val([("effort", gymclaw.json_util.str_val("minimal"))])),
-        ("usage", gymclaw.json_util.obj_val([("include", gymclaw.json_util.bool_val(true))])),
-    ]
-    if !tools.is_empty() {
-        let tvec: Vec<std.json.Value> = Vec.with_capacity(tools.len())
-        for i in 0..tools.len() {
-            tvec.push(tools[i].clone())
-        }
-        pairs.push(("tools", gymclaw.json_util.list_val(move tvec)))
-        pairs.push(("tool_choice", gymclaw.json_util.str_val(if force_text { "none" } else { "auto" })))
+    let req = ChatRequest {
+        model: model.clone(),
+        messages: move msgs_vec,
+        max_tokens: MAX_TOKENS,
+        reasoning: ReasoningOpt { effort: "minimal" },
+        usage: UsageOpt { include: true },
+        tools: if tools.is_empty() {
+            .None
+        } else {
+            let tvec: Vec<std.json.Value> = Vec.with_capacity(tools.len())
+            for i in 0..tools.len() { tvec.push(tools[i].clone()) }
+            .Some(move tvec)
+        },
+        tool_choice: if tools.is_empty() { .None } else { .Some(if force_text { "none" } else { "auto" }) },
+        provider: match provider {
+            .Some(p) => .Some(ProviderPin { order: [p.clone()], allow_fallbacks: true })
+            .None => .None
+        },
+        cache_control: if is_anthropic { .Some(CacheControl { r#type: "ephemeral" }) } else { .None },
     }
-    if provider is .Some(p) {
-        pairs.push(("provider", gymclaw.json_util.obj_val([
-            ("order", gymclaw.json_util.list_val([gymclaw.json_util.str_val(p)])),
-            ("allow_fallbacks", gymclaw.json_util.bool_val(true)),
-        ])))
-    }
-    if is_anthropic {
-        pairs.push(("cache_control", gymclaw.json_util.obj_val([
-            ("type", gymclaw.json_util.str_val("ephemeral")),
-        ])))
-    }
-    gymclaw.json_util.obj_val(move pairs)
+    gymclaw.json_util.to_value(req)
 }
 
 /// Retry delay (seconds) for pre-generation transient HTTP errors (429, 500, 502, 503, 504, 529).
@@ -198,41 +249,32 @@ pub fn retry_delay(http_status: u16, retry_after: Option<str>) -> Option<u64> {
 }
 
 pub fn parse_usage(usage: std.json.Value) -> Usage {
-    let cached: u64 = match usage.get_view("prompt_tokens_details") {
-        .Some(d) => match d.get_view("cached_tokens") {
-            .Some(v) => v.as_u64() ?? 0u64
-            .None => 0u64
-        }
+    let raw_opt: Option<RawUsage> = try {
+        Option<RawUsage>.Some(std.json.decode<RawUsage>(usage.encode())?)
+    } catch {
+        _ => Option<RawUsage>.None
+    }
+    let Some(raw) = raw_opt else {
+        return Usage { input: .None, output: .None, reasoning: .None, cache_read: .Some(0u64), cost: .None }
+    }
+    let cached = match raw.prompt_tokens_details {
+        .Some(d) => d.cached_tokens ?? 0u64
         .None => 0u64
     }
-    let input: Option<u64> = match usage.get_view("prompt_tokens") {
-        .Some(v) => match v.as_u64() {
-            .Some(p) => .Some(if p > cached { p - cached } else { 0u64 })
-            .None => .None
-        }
+    let input: Option<u64> = match raw.prompt_tokens {
+        .Some(p) => .Some(if p > cached { p - cached } else { 0u64 })
         .None => .None
     }
-    let output: Option<u64> = match usage.get_view("completion_tokens") {
-        .Some(v) => v.as_u64()
-        .None => .None
-    }
-    let reasoning: Option<u64> = match usage.get_view("completion_tokens_details") {
-        .Some(d) => match d.get_view("reasoning_tokens") {
-            .Some(v) => v.as_u64()
-            .None => .None
-        }
-        .None => .None
-    }
-    let cost: Option<f64> = match usage.get_view("cost") {
-        .Some(v) => v.as_f64()
+    let reasoning: Option<u64> = match raw.completion_tokens_details {
+        .Some(d) => d.reasoning_tokens
         .None => .None
     }
     Usage {
         input,
-        output,
+        output: raw.completion_tokens,
         reasoning,
         cache_read: .Some(cached),
-        cost,
+        cost: raw.cost,
     }
 }
 

@@ -538,7 +538,7 @@ priv fn div_euclid(a: i64, b: i64) -> i64 {
 }
 
 priv fn measured_at(entry: WeighIn, now: gymclaw.time.Ts, tz: time.TimeZone) -> gymclaw.time.Ts needs { std.sys.Fs } fails { gymclaw.error.Error } {
-    if !std.f64.is_finite(entry.kg) || entry.kg < 20.0 || entry.kg > 400.0 {
+    if !std.f64.is_finite(entry.kg) || gymclaw.domain.core.BodyWeightKg.check(entry.kg) is .None {
         fail invalid("kg must be 20–400")
     }
     let at = match (entry.photo, entry.at) {

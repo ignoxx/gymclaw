@@ -186,6 +186,36 @@ priv fn json_template_name(plan_json: std.json.Value) -> std.json.Value {
     }
 }
 
+@derive(std.Json)
+priv struct DaySessionDto {
+    pub start: str
+    pub end: str
+    pub status: str
+    pub template: std.json.Value
+    pub crowd: std.json.Value
+    pub count: std.json.Value
+}
+
+@derive(std.Json)
+priv struct DayDto {
+    pub name: str
+    pub date: i64
+    pub today: bool
+    pub session: Option<DaySessionDto>
+}
+
+@derive(std.Json)
+priv struct NextExerciseDto {
+    pub id: str
+    pub name: str
+    pub svg_url: Option<str>
+    pub sets: std.json.Value
+    pub reps: str
+    pub time: Option<str>
+    pub target: str
+    pub last: Option<str>
+}
+
 /// The next seven days from today, each with its session (if any).
 priv fn days(db: gymclaw.db.sqlite.Connection, tz: time.TimeZone, today: std.time.Date) -> Vec<std.json.Value> needs { gymclaw.db.sqlite.Sqlite3 } fails { gymclaw.error.Error } {
     let start = start_of(today, tz)
@@ -202,28 +232,28 @@ priv fn days(db: gymclaw.db.sqlite.Connection, tz: time.TimeZone, today: std.tim
     for offset in 0..7 {
         let day = std.time.add_days(today, offset.to_i64())
         let day_key = std.time.format_date(day)
-        let session_val = match by_day.lookup(day_key) {
+        let session_opt: Option<DaySessionDto> = match by_day.lookup(day_key) {
             .Some(row) => {
                 let forecast_raw = json_field_or_null(row.workout_plan_json, "crowd_forecast")
                 let forecast = if forecast_raw.is_object() { forecast_raw } else { gymclaw.json_util.empty_obj() }
-                gymclaw.json_util.obj_val([
-                    ("start", gymclaw.json_util.str_val(gymclaw.time.local_hm(row.planned_start_at, tz))),
-                    ("end", gymclaw.json_util.str_val(gymclaw.time.local_hm(row.planned_end_at, tz))),
-                    ("status", gymclaw.json_util.str_val(row.status.as_str())),
-                    ("template", json_template_name(row.workout_plan_json)),
-                    ("crowd", json_field_or_null(forecast, "feel")),
-                    ("count", json_field_or_null(forecast, "count")),
-                ])
+                .Some(DaySessionDto {
+                    start: gymclaw.time.local_hm(row.planned_start_at, tz),
+                    end: gymclaw.time.local_hm(row.planned_end_at, tz),
+                    status: row.status.as_str(),
+                    template: json_template_name(row.workout_plan_json),
+                    crowd: json_field_or_null(forecast, "feel"),
+                    count: json_field_or_null(forecast, "count"),
+                })
             }
-            .None => gymclaw.json_util.null_val()
+            .None => .None
         }
         let wd = std.time.weekday_short(std.time.weekday(day))
-        out.push(gymclaw.json_util.obj_val([
-            ("name", gymclaw.json_util.str_val(wd)),
-            ("date", gymclaw.json_util.i64_val(day.day.to_i64())),
-            ("today", gymclaw.json_util.bool_val(offset == 0)),
-            ("session", move session_val),
-        ]))
+        out.push(gymclaw.json_util.to_value(DayDto {
+            name: wd,
+            date: day.day.to_i64(),
+            today: offset == 0,
+            session: move session_opt,
+        }))
     }
     out
 }
@@ -299,24 +329,24 @@ pub fn next_session(
             let from_plan = json_field_or_null(sets_obj, spec.id)
             if from_plan.is_null() { gymclaw.json_util.i64_val(spec.working_sets) } else { from_plan }
         }
-        let time_val = match spec.set_seconds() {
-            .Some(s) => gymclaw.json_util.str_val(gymclaw.domain.templates.format_time(s))
-            .None => gymclaw.json_util.null_val()
+        let time_opt: Option<str> = match spec.set_seconds() {
+            .Some(s) => .Some(gymclaw.domain.templates.format_time(s))
+            .None => .None
         }
-        let last_val = match last {
-            .Some(l) => gymclaw.json_util.str_val(spec.kind().in_unit(unit).set(l.weight, l.reps, l.seconds, l.meters))
-            .None => gymclaw.json_util.null_val()
+        let last_opt: Option<str> = match last {
+            .Some(l) => .Some(spec.kind().in_unit(unit).set(l.weight, l.reps, l.seconds, l.meters))
+            .None => .None
         }
-        exercises.push(gymclaw.json_util.obj_val([
-            ("id", gymclaw.json_util.str_val(spec.id)),
-            ("name", gymclaw.json_util.str_val(spec.name)),
-            ("svg_url", gymclaw.json_util.opt_str_val(svg_url(cat, spec.name, spec.guide_id))),
-            ("sets", move sets_val),
-            ("reps", gymclaw.json_util.str_val(reps)),
-            ("time", move time_val),
-            ("target", gymclaw.json_util.str_val(target_text(spec, next_w, unit))),
-            ("last", move last_val),
-        ]))
+        exercises.push(gymclaw.json_util.to_value(NextExerciseDto {
+            id: spec.id.clone(),
+            name: spec.name.clone(),
+            svg_url: svg_url(cat, spec.name, spec.guide_id),
+            sets: move sets_val,
+            reps,
+            time: time_opt,
+            target: target_text(spec, next_w, unit),
+            last: last_opt,
+        }))
     }
     let today = gymclaw.time.local_date_str(row.planned_start_at, tz) == gymclaw.time.local_date_str(now, tz)
     let can_begin = now.ns >= row.prep_start_at.ns && gymclaw.domain.workout.startable(db, row, now)?

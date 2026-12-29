@@ -3,14 +3,58 @@
 /// enforcing this boundary at compile time without lints or architecture tests.
 namespace gymclaw.config
 
+/// Auto-redacting secret string wrapper backed by `std.crypto.Secret` for zeroizing byte access.
+/// Prints and encodes as `"[REDACTED]"` in `Show` and `std.Json` so tokens can never leak into logs.
+@derive(Eq)
+pub struct SecretText {
+    priv value: str
+}
+
+pub fn SecretText.new(value: str) -> SecretText {
+    SecretText { value: value.clone() }
+}
+
+pub fn SecretText.expose(s: SecretText) -> str {
+    s.value.clone()
+}
+
+/// Borrow secret bytes inside a linear `std.crypto.Secret<Vec<u8>>` that wipes its heap slot on exit.
+pub fn SecretText.with_secret_bytes<R>(s: SecretText, f: |[u8]| -> R from { f }) -> R {
+    let sec = std.crypto.Secret.new(std.bytes.of_str(s.value))
+    let res = std.crypto.Secret.with_bytes(sec, f)
+    std.crypto.Secret.wipe(move sec)
+    res
+}
+
+impl std.Show for SecretText {
+    fn show(_s: SecretText, mut out: str) {
+        out.push("[REDACTED]")
+    }
+}
+
+impl std.Json for SecretText {
+    fn to_json(_s: SecretText, mut out: [u8], mut at: u64) {
+        std.Json.to_json("[REDACTED]", mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> SecretText fails { std.json.Bad } {
+        SecretText { value: std.Json.from_json(bytes, mut at)? }
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> SecretText fails { std.json.Bad } {
+        SecretText { value: std.Json.from_json_at(bytes, mut at, depth)? }
+    }
+    fn absent() -> SecretText fails { std.json.Bad } {
+        SecretText { value: std.Json.absent()? }
+    }
+}
+
 @derive(Show)
 pub struct Config {
     pub data_dir: str
     pub db_path: str
     /// The only Telegram user the bot talks to (DM chat id == user id).
     pub owner_id: i64
-    pub telegram_token: str
-    pub openrouter_key: str
+    pub telegram_token: SecretText
+    pub openrouter_key: SecretText
     /// Conversation model.
     pub model: str
     /// Model that reads photos (scale, plan screenshots).
@@ -116,8 +160,8 @@ pub fn from_env() -> Config needs { std.sys.Env } fails { gymclaw.error.Error } 
         data_dir,
         db_path,
         owner_id: oid,
-        telegram_token: tg,
-        openrouter_key: or_key,
+        telegram_token: SecretText.new(tg),
+        openrouter_key: SecretText.new(or_key),
         model: m,
         model_vision: vision,
         model_audio: audio,
@@ -138,4 +182,14 @@ test "config defaults with isolated Env.Test" {
         assert db == "data/gymclaw.db"
         assert provider() is .None
     }
+}
+
+test "SecretText auto-redacts in Show and Json and wipes via std.crypto.Secret" {
+    let tok = SecretText.new("123456:SUPER_SECRET_BOT_TOKEN")
+    assert "$tok" == "[REDACTED]"
+    assert !("$tok").contains("SUPER_SECRET")
+    assert std.json.encode(tok) == "\"[REDACTED]\""
+    assert tok.expose() == "123456:SUPER_SECRET_BOT_TOKEN"
+    let n = tok.with_secret_bytes(|b: [u8]| -> u64 { b.len() })
+    assert n == 29u64
 }
